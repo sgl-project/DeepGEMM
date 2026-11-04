@@ -5,6 +5,7 @@
 #include <functional>
 #include <limits>
 #include <optional>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -326,6 +327,7 @@ static void mega_moe_m2n_eg(
     const int& expected_num_tokens_per_rank,
     const int& num_experts_per_rank,
     const bool& use_fp8_weights,
+    const std::string& activation,
     const std::optional<float>& activation_clamp_opt,
     const bool& fast_math,
     const int& num_sms,
@@ -333,6 +335,16 @@ static void mega_moe_m2n_eg(
     const std::optional<torch::Tensor>& l1_alphas,
     const std::optional<torch::Tensor>& l2_alphas,
     const std::optional<torch::Tensor>& l2_act_scales) {
+    DG_HOST_ASSERT(activation == "swiglu" or activation == "swigluoai" or activation == "situ");
+    const bool use_swiglu_oai = activation == "swigluoai";
+    const bool use_situ = activation == "situ";
+    DG_HOST_ASSERT(not use_swiglu_oai or (use_fp8_weights and not use_nvfp4));
+    DG_HOST_ASSERT(not use_situ or not use_nvfp4);
+    DG_HOST_ASSERT(not use_situ or not activation_clamp_opt.has_value());
+    DG_HOST_ASSERT(activation == "swiglu" or
+                   (not l1_alphas.has_value() and not l2_alphas.has_value() and
+                    not l2_act_scales.has_value()));
+
     const auto num_lanes = static_cast<int>(sym_buffers.size());
     DG_HOST_ASSERT(num_lanes >= 1 and num_lanes <= 4);
     DG_HOST_ASSERT(sym_buffer_ptrs.size() == sym_buffers.size());
@@ -432,6 +444,8 @@ static void mega_moe_m2n_eg(
             activation_clamp,
             fast_math,
             use_fp8_weights,
+            use_swiglu_oai,
+            use_situ,
             num_sms,
             use_nvfp4,
             l1_alphas.has_value() ? l1_alphas->const_data_ptr<float>() : nullptr,

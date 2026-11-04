@@ -519,6 +519,8 @@ template <
     float kActivationClamp,
     bool kFastMath,
     bool kUseFP8Weights,
+    bool kUseSwiGLUOAI,
+    bool kUseSitu,
     uint32_t kNumLanes,
     bool kUseNVFP4,
     uint32_t kNumRanks = kNumAGRanks + kNumEGRanks,
@@ -576,6 +578,11 @@ sm100_mega_moe_m2n_eg_impl(
     DG_STATIC_ASSERT(kNumEpilogueThreads % 128 == 0, "Invalid number of MMA epilogue threads");
     DG_STATIC_ASSERT(kNumExperts % kNumEGRanks == 0, "Invalid number of experts or EG ranks");
     DG_STATIC_ASSERT(1 <= kNumLanes and kNumLanes <= 4, "M2N EG supports one to four microbatch lanes");
+    DG_STATIC_ASSERT(not kUseSwiGLUOAI or (kUseFP8Weights and not kUseNVFP4),
+                     "SwiGLU-OAI requires MXFP8 weights and FP8 activations");
+    DG_STATIC_ASSERT(not kUseSitu or not kUseNVFP4, "SiTU requires FP8 activations");
+    DG_STATIC_ASSERT(not kUseSitu or kActivationClamp == cute::numeric_limits<float>::infinity(),
+                     "SiTU does not support activation_clamp");
 
     // Thread indices
     const bool is_leader_cta = cute::block_rank_in_cluster() == 0;
@@ -1527,7 +1534,7 @@ sm100_mega_moe_m2n_eg_impl(
                             tmem_empty_barriers[accum_stage_idx]->arrive(0u);
                         }
 
-                        // Apply SwiGLU: silu(gate) * up
+                        // Preserve FP32 -> BF16 -> FP32 rounding before activation.
                         // Gate/up pairs: (0, 2), (1, 3), (4, 6), (5, 7)
                         auto fp32_values = reinterpret_cast<float*>(values);
                         #pragma unroll
@@ -1541,28 +1548,48 @@ sm100_mega_moe_m2n_eg_impl(
                             auto bf16_gate = __float22bfloat162_rn(make_float2(fp32_values[k * 4], fp32_values[k * 4 + 1]));
                             auto bf16_up = __float22bfloat162_rn(make_float2(fp32_values[k * 4 + 2], fp32_values[k * 4 + 3]));
 
-                            if constexpr (kActivationClamp != cute::numeric_limits<float>::infinity()) {
+                            if constexpr (not kUseSitu and kActivationClamp != cute::numeric_limits<float>::infinity()) {
                                 bf16_gate = __hmin2(bf16_gate, {kActivationClamp, kActivationClamp});
                                 bf16_up = __hmax2(bf16_up, {-kActivationClamp, -kActivationClamp});
                                 bf16_up = __hmin2(bf16_up, {kActivationClamp, kActivationClamp});
                             }
 
                             auto gate = __bfloat1622float2(bf16_gate);
+                            constexpr float kSwiGLUAlpha = 1.702f;
+                            const auto sigmoid_in = kUseSwiGLUOAI ?
+                                __fmul2_rn(gate, {kSwiGLUAlpha, kSwiGLUAlpha}) : gate;
                             auto neg_gate_exp = make_float2(
-                                kFastMath ? __expf(-gate.x) : expf(-gate.x),
-                                kFastMath ? __expf(-gate.y) : expf(-gate.y));
+                                kFastMath ? __expf(-sigmoid_in.x) : expf(-sigmoid_in.x),
+                                kFastMath ? __expf(-sigmoid_in.y) : expf(-sigmoid_in.y));
                             const auto denom = __fadd2_rn({1.0f, 1.0f}, neg_gate_exp);
-                            if constexpr (kFastMath) {
+                            auto up = __bfloat1622float2(bf16_up);
+                            if constexpr (kUseSwiGLUOAI) {
+                                const float2 sig = kFastMath ?
+                                    make_float2(math::fast_rcp(denom.x), math::fast_rcp(denom.y)) :
+                                    make_float2(1.0f / denom.x, 1.0f / denom.y);
+                                gate = __fmul2_rn(gate, sig);
+                                up = __fadd2_rn(up, {1.0f, 1.0f});
+                            } else if constexpr (kUseSitu) {
+                                constexpr float kSituBeta = 4.0f;
+                                constexpr float kSituLinearBeta = 25.0f;
+                                const float2 sig = kFastMath ?
+                                    make_float2(math::fast_rcp(denom.x), math::fast_rcp(denom.y)) :
+                                    make_float2(1.0f / denom.x, 1.0f / denom.y);
+                                gate = {kSituBeta * tanhf(gate.x / kSituBeta) * sig.x,
+                                        kSituBeta * tanhf(gate.y / kSituBeta) * sig.y};
+                                up = {kSituLinearBeta * tanhf(up.x / kSituLinearBeta),
+                                      kSituLinearBeta * tanhf(up.y / kSituLinearBeta)};
+                            } else if constexpr (kFastMath) {
                                 gate = __fmul2_rn(gate, {math::fast_rcp(denom.x), math::fast_rcp(denom.y)});
                             } else {
                                 gate = {gate.x / denom.x, gate.y / denom.y};
                             }
-                            const auto up = __bfloat1622float2(bf16_up);
                             auto activated = __fmul2_rn(gate, up);
                             if constexpr (kUseNVFP4) {
                                 // CuTeDSL quantizes the BF16 SiLU output before applying routing weights.
                                 activated = __bfloat1622float2(__float22bfloat162_rn(activated));
                             }
+                            // FP8 route weights precede quantization; NVFP4 routing is applied by AG.
                             swiglu_values[i * 2 + k] = __fmul2_rn(activated, weights);
                         }
 

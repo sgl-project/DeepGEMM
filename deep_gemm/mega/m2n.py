@@ -8,6 +8,9 @@ import torch.distributed as dist
 from .. import _C
 from ..utils.math import align
 
+# Explicit capability for callers using optional M2N activations.
+SUPPORTED_ACTIVATIONS = ("swiglu", "swigluoai", "situ")
+
 
 class MegaMoEM2NSymmBuffer:
     """Symmetric storage shared by AG ranks followed by EG ranks.
@@ -227,6 +230,7 @@ def mega_moe_m2n_eg(
     expected_num_tokens_per_rank: int,
     num_experts_per_rank: int,
     use_fp8_weights: bool = True,
+    activation: str = "swiglu",
     activation_clamp: Optional[float] = None,
     fast_math: bool = True,
     num_sms: int = 0,
@@ -236,15 +240,39 @@ def mega_moe_m2n_eg(
 ) -> None:
     """Run persistent EG receive, expert MLP, and response for one to four lanes.
 
+    ``activation="swigluoai"`` implements MiniMax-M3's fixed alpha=1.702 and
+    beta=1 with FP8 activations and MXFP8 weights. Pass ``activation_clamp=7``
+    for M3's limit. NVFP4 and its scaling tables are not supported for OAI.
+
+    ``activation="situ"`` implements Kimi-K3's fixed beta=4 and linear_beta=25
+    with FP8 activations and MXFP4 or FP8 weights. It cannot be combined with
+    ``activation_clamp`` or NVFP4 scaling tables.
+
     NVFP4 requires contiguous CUDA FP32 tables: ``l1_alphas`` [layers, experts, 2]
     for gate/up, and ``l2_alphas`` / ``l2_act_scales`` [layers, experts]. Alphas
     multiply the FP32 accumulators; ``l2_act_scales`` multiplies SwiGLU before
     quantization, and its inverse must be folded into ``l2_alphas``.
     """
+    if activation not in SUPPORTED_ACTIVATIONS:
+        raise ValueError(f"Unsupported M2N activation: {activation}")
+    if activation == "swigluoai":
+        if not use_fp8_weights:
+            raise ValueError("SwiGLU-OAI requires M2N MXFP8 weights")
+        if any(scale is not None for scale in (l1_alphas, l2_alphas, l2_act_scales)):
+            raise ValueError("SwiGLU-OAI does not support NVFP4 scaling tables")
+    if activation == "situ":
+        if activation_clamp is not None:
+            raise ValueError("SiTU does not support activation_clamp")
+        if any(scale is not None for scale in (l1_alphas, l2_alphas, l2_act_scales)):
+            raise ValueError("SiTU does not support NVFP4 scaling tables")
     if not 1 <= len(sym_buffers) <= 4:
         raise ValueError("sym_buffers must contain between one and four lanes")
 
     first = sym_buffers[0]
+    if activation == "swigluoai" and first.mma_type != "fp8xfp4":
+        raise ValueError("SwiGLU-OAI requires M2N FP8 activations (mma_type='fp8xfp4')")
+    if activation == "situ" and first.mma_type != "fp8xfp4":
+        raise ValueError("SiTU requires M2N FP8 activations (mma_type='fp8xfp4')")
     for sym_buffer in sym_buffers[1:]:
         if (
             sym_buffer.group is not first.group
@@ -276,6 +304,7 @@ def mega_moe_m2n_eg(
         int(expected_num_tokens_per_rank),
         int(num_experts_per_rank),
         bool(use_fp8_weights),
+        activation,
         activation_clamp,
         bool(fast_math),
         int(num_sms),

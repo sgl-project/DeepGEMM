@@ -170,6 +170,8 @@ public:
         float activation_clamp;
         bool fast_math;
         bool use_fp8_weights;
+        bool use_swiglu_oai;
+        bool use_situ;
         bool use_nvfp4;
         const float* l1_alphas;
         const float* l2_alphas;
@@ -232,6 +234,8 @@ static void __instantiate_kernel() {{
         {},
         {},
         {},
+        {},
+        {},
         {}, {}
     >);
 }};
@@ -251,6 +255,8 @@ static void __instantiate_kernel() {{
     to_string(args.activation_clamp),
     args.fast_math ? "true" : "false",
     args.use_fp8_weights ? "true" : "false",
+    args.use_swiglu_oai ? "true" : "false",
+    args.use_situ ? "true" : "false",
     args.num_lanes,
     args.use_nvfp4 ? "true" : "false");
     }
@@ -355,6 +361,8 @@ static void sm100_mega_moe_m2n_eg(
     const float& activation_clamp,
     const bool& fast_math,
     const bool& use_fp8_weights,
+    const bool& use_swiglu_oai,
+    const bool& use_situ,
     const int& num_sms_opt,
     const bool& use_nvfp4,
     const float* l1_alphas,
@@ -485,6 +493,8 @@ static void sm100_mega_moe_m2n_eg(
         .activation_clamp = activation_clamp,
         .fast_math = fast_math,
         .use_fp8_weights = use_fp8_weights,
+        .use_swiglu_oai = use_swiglu_oai,
+        .use_situ = use_situ,
         .use_nvfp4 = use_nvfp4,
         .l1_alphas = l1_alphas,
         .l2_alphas = l2_alphas,
