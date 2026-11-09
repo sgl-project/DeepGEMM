@@ -15,9 +15,8 @@
 //     into the source AG rank combine buffers.  Sources no tokens and does
 //     no local combine reduction.
 //
-// Both role kernels execute a compatible NVLink barrier sequence so the
-// union-wide phase counter stays aligned.  The per-expert receive-count
-// high-32 convention is changed: each AG rank's SM0 pushes
+// Role-specific notifications protect output readiness and buffer reuse.
+// For the per-expert receive-count high-32 convention, each AG rank's SM0 pushes
 // `(1 << 32) | count` once, so EG waits for `high32 == kNumAGRanks`
 // (decoupled from SM counts).
 
@@ -42,13 +41,7 @@
 
 namespace deep_gemm {
 
-// NVLink barrier tags shared by both role kernels (must match in order)
 namespace m2n_detail {
-// Per layer the protocol is: [deferred tag-3 wait from the previous layer] ->
-// count push (release per source rank; no pre-pull barrier) -> tag-2 full
-// barrier (combine readiness) -> tag-3 arrive (cleanup signal).
-constexpr uint32_t kBeforeCombineReduceBarrierTag = 2;
-constexpr uint32_t kAfterWorkspaceCleanBarrierTag = 3;
 constexpr uint32_t kDispatchGridSyncIndex = 0;
 constexpr uint32_t kEpilogueGridSyncIndex = 1;
 
@@ -181,15 +174,9 @@ sm100_mega_moe_m2n_ag_impl(void* y,
 
     using namespace m2n_detail;
 
-    // ---- deferred cleanup-barrier wait -----------------------------------
-    // The previous layer's tag-3 barrier is split: its signals were sent at
-    // the end of the previous kernel (arrive); the wait is consumed HERE so
-    // the inter-layer attention window hides the cross-rank latency.  It must
-    // complete before this launch overwrites x/sf/weights that the EG ranks may
-    // still be pulling, and before any remote workspace write.
-    comm::nvlink_barrier_wait<kNumRanks, kNumSMs, kNumThreads,
-                              kDispatchGridSyncIndex, kAfterWorkspaceCleanBarrierTag>(
-        workspace, sym_buffer, sm_idx, thread_idx,
+    // Every EG must finish reading and cleaning this lane before it is reused.
+    comm::m2n_wait_for_eg<kNumEGRanks, kNumSMs, kDispatchGridSyncIndex>(
+        workspace, workspace.get_eg_credit_ptr(), sm_idx, thread_idx,
         [=]() { __syncthreads(); }
     );
 
@@ -367,28 +354,17 @@ sm100_mega_moe_m2n_ag_impl(void* y,
             for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads)
                 *workspace.get_expert_send_count_ptr(i) = 0;
         }
-
-        // Cleanup barrier: signal-only (arrive).  The matching wait is
-        // deferred into the next kernel launch, where the inter-layer gap
-        // has already hidden the cross-rank latency.
-        comm::nvlink_barrier_arrive<kNumRanks, kNumSMs, kNumDispatchThreads,
-                                    kDispatchGridSyncIndex, kAfterWorkspaceCleanBarrierTag>(
-            workspace, sym_buffer, sm_idx, thread_idx,
-            [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); },
-            true
-        );
     } else {
         // ---- combine warps: wait expert outputs + reduce top-k ---------------
         const auto combine_warp_idx = warp_idx - kNumDispatchWarps;
         const auto combine_thread_idx = combine_warp_idx * 32 + lane_idx;
 
-        // Joint sync A (dispatch finished the tag-1 barrier)
+        // Joint sync A (dispatch published the counts)
         ptx::sync_unaligned(kNumDispatchThreads + kNumCombineThreads, kDispatchWithEpilogueBarrierIdx);
 
         // Wait until every EG rank has pushed all combine rows
-        comm::nvlink_barrier<kNumRanks, kNumSMs, kNumCombineThreads,
-                             kEpilogueGridSyncIndex, kBeforeCombineReduceBarrierTag>(
-            workspace, sym_buffer, sm_idx, combine_thread_idx,
+        comm::m2n_wait_for_eg<kNumEGRanks, kNumSMs, kEpilogueGridSyncIndex>(
+            workspace, workspace.get_eg_completion_ptr(), sm_idx, combine_thread_idx,
             [&]() { ptx::sync_aligned(kNumCombineThreads, kEpilogueFullBarrierIdx); }
         );
 
@@ -576,6 +552,8 @@ sm100_mega_moe_m2n_eg_impl(
     DG_STATIC_ASSERT(kNumDispatchThreads % 128 == 0, "Invalid number of dispatch threads");
     DG_STATIC_ASSERT(kNumNonEpilogueThreads == 128, "Invalid number of MMA non-epilogue threads");
     DG_STATIC_ASSERT(kNumEpilogueThreads % 128 == 0, "Invalid number of MMA epilogue threads");
+    DG_STATIC_ASSERT(kNumAGRanks <= kNumDispatchThreads and kNumAGRanks <= kNumEpilogueThreads,
+                     "Insufficient threads to notify AG ranks");
     DG_STATIC_ASSERT(kNumExperts % kNumEGRanks == 0, "Invalid number of experts or EG ranks");
     DG_STATIC_ASSERT(1 <= kNumLanes and kNumLanes <= 4, "M2N EG supports one to four microbatch lanes");
     DG_STATIC_ASSERT(not kUseSwiGLUOAI or (kUseFP8Weights and not kUseNVFP4),
@@ -927,19 +905,9 @@ sm100_mega_moe_m2n_eg_impl(
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumDispatchRegisters>();
 
-        // Deferred tag-3 wait from the previous layer (signals were sent at
-        // the previous kernel's end; this consumes the phase nearly for
-        // free).  Pulls themselves are gated by the per-expert recv-count
-        // spins, so no pre-pull barrier is needed.
-        comm::nvlink_barrier_wait<kNumRanks, kNumSMs, kNumDispatchThreads,
-                                  kDispatchGridSyncIndex, kAfterWorkspaceCleanBarrierTag>(
-            workspace, sym_buffer, sm_idx, thread_idx,
-            [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); }
-        );
-        // Release the free-running GEMM warps (TMA-A/TMA-B/MMA) for this
-        // iteration: the deferred wait above globally orders the previous
-        // iteration's workspace cleanup, so their count fetches can no
-        // longer observe stale (pre-cleanup) values.
+        // The previous cleanup grid sync precedes its credits. New AG counts
+        // arrive only after those credits, so no cross-rank cleanup wait is needed.
+        // Retain the per-block rendezvous before reusing scheduler state.
         ptx::sync_unaligned(kNumSchedFetchThreads, kSchedFetchBarrierIdx);
 
         // Ensure the epilogue barrier cannot run with the pull barrier
@@ -1191,14 +1159,10 @@ sm100_mega_moe_m2n_eg_impl(
             }
         }
 
-        // Cleanup barrier: signal-only (arrive).  The matching wait is
-        // deferred into the next kernel launch, where the inter-layer gap
-        // has already hidden the cross-rank latency.
-        comm::nvlink_barrier_arrive<kNumRanks, kNumSMs, kNumDispatchThreads,
-                                    kDispatchGridSyncIndex, kAfterWorkspaceCleanBarrierTag>(
-            workspace, sym_buffer, sm_idx, thread_idx,
-            [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); },
-            true
+        // Return input-slot credits only after all CTAs finished cleanup.
+        comm::m2n_notify_ag<kNumAGRanks, kNumRanks, kNumSMs, kDispatchGridSyncIndex>(
+            workspace, sym_buffer, workspace.get_eg_credit_ptr(), sm_idx, thread_idx,
+            [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); }
         );
     } else if (warp_idx == kNumDispatchWarps) {
         // Wait until dispatch warps have reached the scheduler-fetch point.
@@ -1806,9 +1770,8 @@ sm100_mega_moe_m2n_eg_impl(
             Allocator().free(0, kNumTmemCols);
 
         // Signal the AG ranks that all combine rows have been pushed
-        comm::nvlink_barrier<kNumRanks, kNumSMs, kNumEpilogueThreads,
-                             kEpilogueGridSyncIndex, kBeforeCombineReduceBarrierTag>(
-            workspace, sym_buffer, sm_idx, epilogue_thread_idx,
+        comm::m2n_notify_ag<kNumAGRanks, kNumRanks, kNumSMs, kEpilogueGridSyncIndex>(
+            workspace, sym_buffer, workspace.get_eg_completion_ptr(), sm_idx, epilogue_thread_idx,
             [&]() { ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx); }
         );
 

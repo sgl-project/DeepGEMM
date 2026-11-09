@@ -49,7 +49,7 @@ def test_layout(capacity: int = 132, use_nvfp4: bool = False) -> None:
         use_nvfp4,
     )
     buffer = torch.zeros(int(num_bytes), dtype=torch.int8, device="cuda")
-    _C.initialize_symm_buffer_for_mega_moe_m2n(buffer, ag_size + eg_size)
+    _C.initialize_symm_buffer_for_mega_moe_m2n(buffer, eg_size)
     views = tuple(map(torch.from_dlpack, slice_buffers(buffer)))
     x, x_sf, topk_ids, topk_weights, l1, l1_sf, l2, l2_sf = views
 
@@ -72,7 +72,7 @@ def test_layout(capacity: int = 132, use_nvfp4: bool = False) -> None:
     assert all(view.data_ptr() % 16 == 0 for view in views)
     seeded_words = buffer.view(torch.int32)
     assert torch.count_nonzero(seeded_words).item() == 1
-    assert seeded_words.max().item() == ag_size + eg_size
+    assert seeded_words.max().item() == eg_size
 
 
 def _nvfp4_quantize(x):
@@ -411,30 +411,35 @@ def run_distributed(use_fp8_weights: bool = False, use_nvfp4: bool = False) -> N
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             run()
-        for layer_outputs in outputs:
-            for output in layer_outputs:
-                output.fill_(float("nan"))
-        graph.replay()
-        torch.cuda.synchronize()
-        dist.barrier()
-        if rank < 2:
-            for layer in range(2):
-                for lane in range(num_lanes):
-                    data = inputs[layer][lane]
-                    expected = _reference(
-                        *data,
-                        layers[layer][1],
-                        OUTPUT_SCALES[layer],
-                        clamp,
-                        nvfp4_scales[layer],
-                    )
-                    _check_output(
-                        outputs[layer][lane],
-                        expected,
-                        data[1],
-                        f"rank={rank} phase={phase} layer={layer} lane={lane}",
-                    )
-        dist.barrier()
+        for replay in range(3):
+            # Different data each round exposes premature completion/stale output.
+            for layer_inputs in inputs:
+                for data in layer_inputs:
+                    data[0].neg_()
+            for layer_outputs in outputs:
+                for output in layer_outputs:
+                    output.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
+            dist.barrier()
+            if rank < 2:
+                for layer in range(2):
+                    for lane in range(num_lanes):
+                        data = inputs[layer][lane]
+                        expected = _reference(
+                            *data,
+                            layers[layer][1],
+                            OUTPUT_SCALES[layer],
+                            clamp,
+                            nvfp4_scales[layer],
+                        )
+                        _check_output(
+                            outputs[layer][lane],
+                            expected,
+                            data[1],
+                            f"rank={rank} phase={phase} replay={replay} layer={layer} lane={lane}",
+                        )
+            dist.barrier()
 
     torch.cuda.synchronize()
     for buffer in buffers:

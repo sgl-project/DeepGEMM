@@ -109,9 +109,9 @@ dg_get_symm_buffer_size_for_mega_moe_m2n(
 }
 
 void dg_initialize_symm_buffer_for_mega_moe_m2n(
-    TensorView sym_buffer, int64_t num_ranks) {
+    TensorView sym_buffer, int64_t num_eg_ranks) {
     mega_m2n::initialize_symm_buffer_for_mega_moe_m2n(
-        convert_to_torch_tensor(sym_buffer), static_cast<int>(num_ranks));
+        convert_to_torch_tensor(sym_buffer), static_cast<int>(num_eg_ranks));
 }
 
 void dg_mega_moe_m2n_ag(

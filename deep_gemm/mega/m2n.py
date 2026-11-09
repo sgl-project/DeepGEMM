@@ -93,7 +93,7 @@ class MegaMoEM2NSymmBuffer:
             for rank in range(group.size())
         ]
         self.buffer.zero_()
-        _C.initialize_symm_buffer_for_mega_moe_m2n(self.buffer, self.group.size())
+        _C.initialize_symm_buffer_for_mega_moe_m2n(self.buffer, self.eg_size)
         self.group.barrier().wait()
         torch.cuda.synchronize()
 

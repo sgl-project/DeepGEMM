@@ -202,18 +202,18 @@ get_symm_buffer_size_for_mega_moe_m2n(
 }
 
 static void initialize_symm_buffer_for_mega_moe_m2n(
-    const torch::Tensor& sym_buffer, const int& num_ranks) {
+    const torch::Tensor& sym_buffer, const int& num_eg_ranks) {
     constexpr auto signal_offset =
-        layout::WorkspaceM2N::get_nvl_barrier_signal_offset(0);
+        layout::WorkspaceM2N::get_eg_credit_offset();
     DG_HOST_ASSERT(sym_buffer.is_cuda());
     DG_HOST_ASSERT(sym_buffer.scalar_type() == torch::kInt8);
     DG_HOST_ASSERT(sym_buffer.is_contiguous());
     DG_HOST_ASSERT(sym_buffer.nbytes() >= signal_offset + sizeof(int));
-    DG_HOST_ASSERT(num_ranks > 0);
+    DG_HOST_ASSERT(num_eg_ranks > 0);
     sym_buffer
         .narrow(0, static_cast<int64_t>(signal_offset), sizeof(int))
         .view(torch::kInt32)
-        .fill_(num_ranks);
+        .fill_(num_eg_ranks);
 }
 
 static void mega_moe_m2n_ag(

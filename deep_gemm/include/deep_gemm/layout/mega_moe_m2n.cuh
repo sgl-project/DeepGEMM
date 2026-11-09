@@ -24,15 +24,14 @@ struct WorkspaceM2N {
     uint32_t num_max_pool_blocks;
 
     // The last two reserved grid-sync slots hold EG task counters. Keep the
-    // header size and NVLink signal offsets identical on AG and EG ranks.
+    // header size and notification offsets identical on AG and EG ranks.
     static constexpr uint64_t kNumBarrierSignalBytes = 32;
     static constexpr uint32_t kNumMaxGridSyncCounters = 4;
 
     CUTLASS_HOST_DEVICE
-    static constexpr uint64_t get_nvl_barrier_signal_offset(
-        const uint32_t& phase) {
-        return (kNumMaxGridSyncCounters + 1) * sizeof(uint32_t) +
-               phase * sizeof(int);
+    static constexpr uint64_t get_eg_credit_offset() {
+        // Preserve the symmetric-buffer layout used by existing allocations.
+        return (kNumMaxGridSyncCounters + 1) * sizeof(uint32_t);
     }
 
     CUTLASS_HOST_DEVICE
@@ -107,13 +106,13 @@ struct WorkspaceM2N {
     }
 
     CUTLASS_DEVICE
-    uint32_t* get_nvl_barrier_counter_ptr() const {
-        return static_cast<uint32_t*>(base) + kNumMaxGridSyncCounters;
+    int* get_eg_credit_ptr() const {
+        return math::advance_ptr<int>(base, get_eg_credit_offset());
     }
 
     CUTLASS_DEVICE
-    int* get_nvl_barrier_signal_ptr(const uint32_t& phase) const {
-        return math::advance_ptr<int>(base, get_nvl_barrier_signal_offset(phase));
+    int* get_eg_completion_ptr() const {
+        return get_eg_credit_ptr() + 1;
     }
 
     CUTLASS_DEVICE
