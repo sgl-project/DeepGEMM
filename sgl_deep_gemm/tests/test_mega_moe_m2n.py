@@ -223,6 +223,10 @@ def _make_input(rank, layer, lane, count, phase):
         # Fill the per-source expert slots, including the final input row.
         first.fill_(layer)
     ids = torch.stack((first, (first + EXPERTS // 2) % EXPERTS), dim=1).int()
+    if phase == 5:
+        # Each lane selects only one EG, leaving the other free to notify late.
+        ids = torch.stack((first, first + 1), dim=1).int() % (EXPERTS // 2)
+        ids += ((layer + lane) % 2) * (EXPERTS // 2)
     weights = (
         torch.rand((x.shape[0], TOPK), generator=generator, device="cuda") * 0.75
         + 0.125
@@ -353,6 +357,7 @@ def run_distributed(use_fp8_weights: bool = False, use_nvfp4: bool = False) -> N
         ((0,), (0,)),
         ((1, 0, 33), (9, 0, 17)),
         ((16, 8), (13, 0)),
+        ((17, 9), (11, 5)),
     )
     for phase, counts in enumerate(phases):
         num_lanes = len(counts[0])
@@ -416,9 +421,16 @@ def run_distributed(use_fp8_weights: bool = False, use_nvfp4: bool = False) -> N
             for layer_inputs in inputs:
                 for data in layer_inputs:
                     data[0].neg_()
+                    if phase == 5:
+                        ids = data[1]
+                        ids.copy_(
+                            torch.where(ids >= 0, (ids + EXPERTS // 2) % EXPERTS, ids)
+                        )
             for layer_outputs in outputs:
                 for output in layer_outputs:
                     output.fill_(float("nan"))
+            if phase == 5 and rank == 2 + replay % 2:
+                torch.cuda._sleep(2_000_000)
             graph.replay()
             torch.cuda.synchronize()
             dist.barrier()

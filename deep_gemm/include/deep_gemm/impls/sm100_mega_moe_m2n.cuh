@@ -180,6 +180,13 @@ sm100_mega_moe_m2n_ag_impl(void* y,
         [=]() { __syncthreads(); }
     );
 
+    // Credits order all previous ready writes before this reset. The dispatch
+    // grid sync publishes it before any EG can consume the next input.
+    if (sm_idx == 0) {
+        for (uint32_t i = thread_idx; i < kNumEGRanks; i += kNumThreads)
+            *workspace.get_eg_ready_ptr(i) = 0;
+    }
+
     // ---- fused activation quant + route metadata staging ----------------
     // BF16 -> FP8/UE8M0 per K32 or packed NVFP4/E4M3 per K16
     // in the LOCAL symmetric buffer, and the top-k weights staged next
@@ -255,7 +262,6 @@ sm100_mega_moe_m2n_ag_impl(void* y,
     // Intra-SM named barrier indices
     constexpr uint32_t kDispatchBarrierIdx = 0;
     constexpr uint32_t kDispatchWithEpilogueBarrierIdx = 1;
-    constexpr uint32_t kEpilogueFullBarrierIdx = 2;
 
     using namespace m2n_detail;
 
@@ -340,12 +346,7 @@ sm100_mega_moe_m2n_ag_impl(void* y,
         // No barrier before EG pulls: the per-rank release on the count push
         // plus the EG side's per-expert count spin (acquire) order the data;
         // EG pulls from each source as soon as its counts arrive.
-        // Joint sync A with combine warps
-        ptx::sync_unaligned(kNumDispatchThreads + kNumCombineThreads, kDispatchWithEpilogueBarrierIdx);
-
-        // No pull phase on AG ranks.
-
-        // Joint sync B (combine warps reach this after the combine-ready wait)
+        // Let combine warps proceed after dispatch has published the counts.
         ptx::sync_unaligned(kNumDispatchThreads + kNumCombineThreads, kDispatchWithEpilogueBarrierIdx);
 
         // Clean own send counters for the next call (overlaps combine reduce)
@@ -357,18 +358,8 @@ sm100_mega_moe_m2n_ag_impl(void* y,
     } else {
         // ---- combine warps: wait expert outputs + reduce top-k ---------------
         const auto combine_warp_idx = warp_idx - kNumDispatchWarps;
-        const auto combine_thread_idx = combine_warp_idx * 32 + lane_idx;
 
-        // Joint sync A (dispatch published the counts)
-        ptx::sync_unaligned(kNumDispatchThreads + kNumCombineThreads, kDispatchWithEpilogueBarrierIdx);
-
-        // Wait until every EG rank has pushed all combine rows
-        comm::m2n_wait_for_eg<kNumEGRanks, kNumSMs, kEpilogueGridSyncIndex>(
-            workspace, workspace.get_eg_completion_ptr(), sm_idx, combine_thread_idx,
-            [&]() { ptx::sync_aligned(kNumCombineThreads, kEpilogueFullBarrierIdx); }
-        );
-
-        // Joint sync B with dispatch warps (they clean the workspace next)
+        // Dispatch published the counts and can now clean its send counters.
         ptx::sync_unaligned(kNumDispatchThreads + kNumCombineThreads, kDispatchWithEpilogueBarrierIdx);
 
         // Combine: reduce top-k results and write back (same as the symmetric kernel)
@@ -396,6 +387,12 @@ sm100_mega_moe_m2n_ag_impl(void* y,
                 ? static_cast<int>(__ldg(route_ids + token_idx * kNumTopk + lane_idx))
                 : -1;
             const uint32_t total_mask = __ballot_sync(0xffffffff, expert_idx >= 0);
+
+            const auto ready_ptr = workspace.get_eg_ready_ptr(
+                expert_idx >= 0 ? static_cast<uint32_t>(expert_idx) / kNumExpertsPerEGRank : 0);
+            comm::wait_until(
+                [&]() { return __all_sync(0xffffffff, expert_idx < 0 or ptx::ld_acq_sys(ready_ptr) == 1); },
+                [&]() { printf("DeepGEMM M2N combine timeout: rank=%u, token=%u\n", sym_buffer.rank_idx, token_idx); });
 
             for (uint32_t chunk = 0; chunk < kNumChunks; ++ chunk) {
                 const uint32_t chunk_byte_offset = chunk * kNumChunkBytes;
@@ -1769,11 +1766,14 @@ sm100_mega_moe_m2n_eg_impl(
         if (layer_i == num_layers - 1 and lane_i == kNumLanes - 1 and epilogue_warp_idx == 0)
             Allocator().free(0, kNumTmemCols);
 
-        // Signal the AG ranks that all combine rows have been pushed
-        comm::m2n_notify_ag<kNumAGRanks, kNumRanks, kNumSMs, kEpilogueGridSyncIndex>(
-            workspace, sym_buffer, workspace.get_eg_completion_ptr(), sm_idx, epilogue_thread_idx,
+        // Publish only this EG's readiness after all local combine writes.
+        comm::grid_sync<kNumSMs, kEpilogueGridSyncIndex>(
+            workspace, sm_idx, epilogue_thread_idx,
             [&]() { ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx); }
         );
+        if (sm_idx == 0 and epilogue_thread_idx < kNumAGRanks)
+            ptx::st_rel_sys(sym_buffer.map(
+                workspace.get_eg_ready_ptr(sym_buffer.rank_idx - kNumAGRanks), epilogue_thread_idx), 1);
 
         // Barrier with dispatch warps, so that they can clean the workspace.
         // No local combine reduction on EG ranks.

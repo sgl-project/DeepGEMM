@@ -35,6 +35,11 @@ struct WorkspaceM2N {
     }
 
     CUTLASS_HOST_DEVICE
+    uint64_t get_num_barrier_signal_bytes() const {
+        return math::align<uint64_t>(kNumBarrierSignalBytes + num_eg_ranks * sizeof(uint64_t), 16);
+    }
+
+    CUTLASS_HOST_DEVICE
     WorkspaceM2N(void* base,
                  const uint32_t& num_ag_ranks,
                  const uint32_t& num_eg_ranks,
@@ -56,7 +61,7 @@ struct WorkspaceM2N {
         uint64_t num_bytes = 0;
 
         // Barrier
-        num_bytes += kNumBarrierSignalBytes;
+        num_bytes += get_num_barrier_signal_bytes();
 
         // Expert send/recv count
         num_bytes += num_experts * sizeof(uint64_t);
@@ -111,13 +116,13 @@ struct WorkspaceM2N {
     }
 
     CUTLASS_DEVICE
-    int* get_eg_completion_ptr() const {
-        return get_eg_credit_ptr() + 1;
+    uint64_t* get_eg_ready_ptr(const uint32_t& eg_rank_idx) const {
+        return math::advance_ptr<uint64_t>(base, kNumBarrierSignalBytes) + eg_rank_idx;
     }
 
     CUTLASS_DEVICE
     uint64_t* get_expert_send_count_ptr(const uint32_t& expert_idx = 0) const {
-        return math::advance_ptr<uint64_t>(base, kNumBarrierSignalBytes) + expert_idx;
+        return math::advance_ptr<uint64_t>(base, get_num_barrier_signal_bytes()) + expert_idx;
     }
 
     // Per-(source AG rank, local expert) receive counts on EG ranks
