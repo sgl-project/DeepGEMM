@@ -67,10 +67,13 @@ template <
     uint32_t kNumAGRanks, uint32_t kNumEGRanks,
     bool kTopkIdxIs64,
     bool kUseNVFP4,
+    uint32_t kAGPhase = 0,
     uint32_t kNumRanks = kNumAGRanks + kNumEGRanks,
     uint32_t kNumDispatchWarps = kNumDispatchThreads / 32,
     uint32_t kNumCombineWarps = kNumCombineThreads / 32,
-    uint32_t kNumThreads = kNumDispatchThreads + kNumCombineThreads,
+    uint32_t kNumThreads = kAGPhase == 1 ? kNumDispatchThreads :
+                          kAGPhase == 2 ? kNumCombineThreads :
+                          kNumDispatchThreads + kNumCombineThreads,
     uint32_t kNumTokensPerWarp = 32 / kNumTopk,
     uint32_t kNumExpertsPerEGRank = kNumExperts / kNumEGRanks
 >
@@ -86,6 +89,7 @@ sm100_mega_moe_m2n_ag_impl(void* y,
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
 
+    DG_STATIC_ASSERT(kAGPhase <= 2, "Invalid AG phase");
     DG_STATIC_ASSERT(kNumDispatchThreads % 128 == 0, "Invalid number of dispatch threads");
     DG_STATIC_ASSERT(kNumCombineThreads % 128 == 0, "Invalid number of combine threads");
     DG_STATIC_ASSERT(kNumExperts % kNumEGRanks == 0, "Invalid number of experts or EG ranks");
@@ -152,20 +156,24 @@ sm100_mega_moe_m2n_ag_impl(void* y,
     constexpr uint32_t SMEM_EXPERT_COUNT_SIZE = math::constexpr_align<uint32_t>(
         kNumExperts * sizeof(uint32_t), kSharedMemoryAlignment);
 
-    const auto smem_expert_count = reinterpret_cast<uint32_t*>(smem_buffer + SMEM_CHUNK_SIZE);
+    const auto smem_expert_count = reinterpret_cast<uint32_t*>(
+        smem_buffer + (kAGPhase == 1 ? 0 : SMEM_CHUNK_SIZE));
     auto barrier_start_ptr = reinterpret_cast<Barrier*>(
-        smem_buffer + SMEM_CHUNK_SIZE + SMEM_EXPERT_COUNT_SIZE);
+        smem_buffer + SMEM_CHUNK_SIZE + (kAGPhase == 2 ? 0 : SMEM_EXPERT_COUNT_SIZE));
     auto combine_barriers = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + i; });
 
     // Initialization
-    if (warp_idx == 0) {
-        if (cute::elect_one_sync())
+    if constexpr (kAGPhase != 2) {
+        if (warp_idx == 0 and cute::elect_one_sync())
             ptx::st_shared_bulk(smem_expert_count, kNumExperts * sizeof(uint32_t));
-    } else if (warp_idx == 1) {
-        #pragma unroll
-        for (uint32_t i = lane_idx; i < kNumCombineWarps * 2; i += 32)
-            combine_barriers[i]->init(1);
-        cutlass::arch::fence_barrier_init();
+    }
+    if constexpr (kAGPhase != 1) {
+        if (warp_idx == 1) {
+            #pragma unroll
+            for (uint32_t i = lane_idx; i < kNumCombineWarps * 2; i += 32)
+                combine_barriers[i]->init(1);
+            cutlass::arch::fence_barrier_init();
+        }
     }
     __syncthreads();
 
@@ -174,89 +182,92 @@ sm100_mega_moe_m2n_ag_impl(void* y,
 
     using namespace m2n_detail;
 
-    // Every EG must finish reading and cleaning this lane before it is reused.
-    comm::m2n_wait_for_eg<kNumEGRanks, kNumSMs, kDispatchGridSyncIndex>(
-        workspace, workspace.get_eg_credit_ptr(), sm_idx, thread_idx,
-        [=]() { __syncthreads(); }
-    );
+    if constexpr (kAGPhase != 2) {
+        // Every EG must finish reading and cleaning this lane before it is reused.
+        comm::m2n_wait_for_eg<kNumEGRanks, kNumSMs, kDispatchGridSyncIndex>(
+            workspace, workspace.get_eg_credit_ptr(), sm_idx, thread_idx,
+            [=]() { __syncthreads(); }
+        );
 
-    // Credits order all previous ready writes before this reset. The dispatch
-    // grid sync publishes it before any EG can consume the next input.
-    if (sm_idx == 0) {
-        for (uint32_t i = thread_idx; i < kNumEGRanks; i += kNumThreads)
-            *workspace.get_eg_ready_ptr(i) = 0;
-    }
-
-    // ---- fused activation quant + route metadata staging ----------------
-    // BF16 -> FP8/UE8M0 per K32 or packed NVFP4/E4M3 per K16
-    // in the LOCAL symmetric buffer, and the top-k weights staged next
-    // to them. The grid sync before count publication orders all quantization
-    // writes before EG reads these regions remotely.
-    {
-        constexpr uint32_t kNumGroups = kHidden / kGranK;
-        const auto x_base = input_token_buffer.get_base_ptr<uint8_t>();
-        const auto sf_base = input_sf_buffer.get_base_ptr<uint8_t>();
-        const auto w_base = input_topk_weights_buffer.get_base_ptr<float>();
-        // Spread independent quantization groups across the grid, including small batches.
-        for (uint32_t g = sm_idx * kNumThreads + thread_idx;
-             g < num_tokens * kNumGroups;
-             g += kNumSMs * kNumThreads) {
-            uint4 raw[kGranK / 8];
-            const auto src_vec = reinterpret_cast<const uint4*>(hidden_bf16 + g * kGranK);
-            #pragma unroll
-            for (uint32_t j = 0; j < kGranK / 8; ++ j)
-                raw[j] = __ldg(src_vec + j);
-            float vals[kGranK];
-            #pragma unroll
-            for (uint32_t j = 0; j < kGranK / 8; ++ j) {
-                const auto h = reinterpret_cast<const nv_bfloat16*>(raw + j);
-                #pragma unroll
-                for (uint32_t k = 0; k < 8; ++ k)
-                    vals[j * 8 + k] = __bfloat162float(h[k]);
-            }
-            float amax = kUseNVFP4 ? 0.0f : 1e-4f;
-            #pragma unroll
-            for (uint32_t k = 0; k < kGranK; ++ k) {
-                if constexpr (kUseNVFP4)
-                    vals[k] *= __ldg(input_scale);
-                amax = fmaxf(amax, fabsf(vals[k]));
-            }
-            if constexpr (kUseNVFP4) {
-                float2 sf, sf_inv;
-                uint2 sf_bits;
-                math::get_nvfp4_sf_and_sf_inv({amax, amax}, sf, sf_inv, sf_bits);
-                sf_base[g] = static_cast<uint8_t>(sf_bits.x);
-                uint2 packed = {};
-                #pragma unroll
-                for (uint32_t k = 0; k < kGranK / 2; ++ k) {
-                    reinterpret_cast<uint8_t*>(&packed)[k] = static_cast<uint8_t>(
-                        math::cvt_pack_f32_to_e2m1x2(vals[k * 2] * sf_inv.x, vals[k * 2 + 1] * sf_inv.x));
-                }
-                reinterpret_cast<uint2*>(x_base)[g] = packed;
-            } else {
-                // ceil-to-UE8M0 of (amax / 448): bump the exponent when any
-                // mantissa bit is set, then scale by the exact power of two.
-                const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
-                const uint32_t e = ((bits >> 23) & 0xffu) + ((bits & 0x7fffffu) ? 1u : 0u);
-                sf_base[g] = static_cast<uint8_t>(e);
-                const float inv_scale = __uint_as_float((254u - e) << 23);
-                uint32_t packed[8];
-                #pragma unroll
-                for (uint32_t k = 0; k < 16; ++ k) {
-                    reinterpret_cast<__nv_fp8x2_storage_t*>(packed)[k] = __nv_cvt_float2_to_fp8x2(
-                        make_float2(vals[2 * k] * inv_scale, vals[2 * k + 1] * inv_scale),
-                        __NV_SATFINITE, __NV_E4M3);
-                }
-                const auto dst_vec = reinterpret_cast<uint4*>(x_base + g * 32);
-                dst_vec[0] = *reinterpret_cast<uint4*>(packed);
-                dst_vec[1] = *reinterpret_cast<uint4*>(packed + 4);
-            }
+        // Credits order all previous ready writes before this reset. The dispatch
+        // grid sync publishes it before any EG can consume the next input.
+        if (sm_idx == 0) {
+            for (uint32_t i = thread_idx; i < kNumEGRanks; i += kNumThreads)
+                *workspace.get_eg_ready_ptr(i) = 0;
         }
-        for (uint32_t i = sm_idx * kNumThreads + thread_idx;
-             i < num_tokens * kNumTopk;
-             i += kNumSMs * kNumThreads)
-            w_base[i] = __ldg(topk_weights_in + i);
-        __syncthreads();
+
+        // ---- fused activation quant + route metadata staging ----------------
+        // BF16 -> FP8/UE8M0 per K32 or packed NVFP4/E4M3 per K16
+        // in the LOCAL symmetric buffer, and the top-k weights staged next
+        // to them. The grid sync before count publication orders all quantization
+        // writes before EG reads these regions remotely.
+        {
+            constexpr uint32_t kNumGroups = kHidden / kGranK;
+            const auto x_base = input_token_buffer.get_base_ptr<uint8_t>();
+            const auto sf_base = input_sf_buffer.get_base_ptr<uint8_t>();
+            const auto w_base = input_topk_weights_buffer.get_base_ptr<float>();
+            // Spread independent quantization groups across the grid, including small batches.
+            for (uint32_t g = sm_idx * kNumThreads + thread_idx;
+                 g < num_tokens * kNumGroups;
+                 g += kNumSMs * kNumThreads) {
+                uint4 raw[kGranK / 8];
+                const auto src_vec = reinterpret_cast<const uint4*>(hidden_bf16 + g * kGranK);
+                #pragma unroll
+                for (uint32_t j = 0; j < kGranK / 8; ++ j)
+                    raw[j] = __ldg(src_vec + j);
+                float vals[kGranK];
+                #pragma unroll
+                for (uint32_t j = 0; j < kGranK / 8; ++ j) {
+                    const auto h = reinterpret_cast<const nv_bfloat16*>(raw + j);
+                    #pragma unroll
+                    for (uint32_t k = 0; k < 8; ++ k)
+                        vals[j * 8 + k] = __bfloat162float(h[k]);
+                }
+                float amax = kUseNVFP4 ? 0.0f : 1e-4f;
+                #pragma unroll
+                for (uint32_t k = 0; k < kGranK; ++ k) {
+                    if constexpr (kUseNVFP4)
+                        vals[k] *= __ldg(input_scale);
+                    amax = fmaxf(amax, fabsf(vals[k]));
+                }
+                if constexpr (kUseNVFP4) {
+                    float2 sf, sf_inv;
+                    uint2 sf_bits;
+                    math::get_nvfp4_sf_and_sf_inv({amax, amax}, sf, sf_inv, sf_bits);
+                    sf_base[g] = static_cast<uint8_t>(sf_bits.x);
+                    uint2 packed = {};
+                    #pragma unroll
+                    for (uint32_t k = 0; k < kGranK / 2; ++ k) {
+                        reinterpret_cast<uint8_t*>(&packed)[k] = static_cast<uint8_t>(
+                            math::cvt_pack_f32_to_e2m1x2(vals[k * 2] * sf_inv.x, vals[k * 2 + 1] * sf_inv.x));
+                    }
+                    reinterpret_cast<uint2*>(x_base)[g] = packed;
+                } else {
+                    // ceil-to-UE8M0 of (amax / 448): bump the exponent when any
+                    // mantissa bit is set, then scale by the exact power of two.
+                    const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
+                    const uint32_t e = ((bits >> 23) & 0xffu) + ((bits & 0x7fffffu) ? 1u : 0u);
+                    sf_base[g] = static_cast<uint8_t>(e);
+                    const float inv_scale = __uint_as_float((254u - e) << 23);
+                    uint32_t packed[8];
+                    #pragma unroll
+                    for (uint32_t k = 0; k < 16; ++ k) {
+                        reinterpret_cast<__nv_fp8x2_storage_t*>(packed)[k] = __nv_cvt_float2_to_fp8x2(
+                            make_float2(vals[2 * k] * inv_scale, vals[2 * k + 1] * inv_scale),
+                            __NV_SATFINITE, __NV_E4M3);
+                    }
+                    const auto dst_vec = reinterpret_cast<uint4*>(x_base + g * 32);
+                    dst_vec[0] = *reinterpret_cast<uint4*>(packed);
+                    dst_vec[1] = *reinterpret_cast<uint4*>(packed + 4);
+                }
+            }
+            for (uint32_t i = sm_idx * kNumThreads + thread_idx;
+                 i < num_tokens * kNumTopk;
+                 i += kNumSMs * kNumThreads)
+                w_base[i] = __ldg(topk_weights_in + i);
+            __syncthreads();
+        }
+
     }
 
     // Intra-SM named barrier indices
@@ -265,7 +276,7 @@ sm100_mega_moe_m2n_ag_impl(void* y,
 
     using namespace m2n_detail;
 
-    if (warp_idx < kNumDispatchWarps) {
+    if (kAGPhase != 2 and warp_idx < kNumDispatchWarps) {
         // ---- dispatch warps: route + push indices + counts -------------------
         constexpr uint32_t kNumActivateLanes = kNumTokensPerWarp * kNumTopk;
         const auto read_topk_idx = [&](const auto& process) {
@@ -347,7 +358,8 @@ sm100_mega_moe_m2n_ag_impl(void* y,
         // plus the EG side's per-expert count spin (acquire) order the data;
         // EG pulls from each source as soon as its counts arrive.
         // Let combine warps proceed after dispatch has published the counts.
-        ptx::sync_unaligned(kNumDispatchThreads + kNumCombineThreads, kDispatchWithEpilogueBarrierIdx);
+        if constexpr (kAGPhase == 0)
+            ptx::sync_unaligned(kNumDispatchThreads + kNumCombineThreads, kDispatchWithEpilogueBarrierIdx);
 
         // Clean own send counters for the next call (overlaps combine reduce)
         if (sm_idx == 0) {
@@ -355,12 +367,13 @@ sm100_mega_moe_m2n_ag_impl(void* y,
             for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads)
                 *workspace.get_expert_send_count_ptr(i) = 0;
         }
-    } else {
+    } else if constexpr (kAGPhase != 1) {
         // ---- combine warps: wait expert outputs + reduce top-k ---------------
-        const auto combine_warp_idx = warp_idx - kNumDispatchWarps;
+        const auto combine_warp_idx = kAGPhase == 2 ? warp_idx : warp_idx - kNumDispatchWarps;
 
         // Dispatch published the counts and can now clean its send counters.
-        ptx::sync_unaligned(kNumDispatchThreads + kNumCombineThreads, kDispatchWithEpilogueBarrierIdx);
+        if constexpr (kAGPhase == 0)
+            ptx::sync_unaligned(kNumDispatchThreads + kNumCombineThreads, kDispatchWithEpilogueBarrierIdx);
 
         // Combine: reduce top-k results and write back (same as the symmetric kernel)
         constexpr uint32_t kNumElemsPerUint4 = sizeof(uint4) / sizeof(nv_bfloat162);
@@ -380,9 +393,17 @@ sm100_mega_moe_m2n_ag_impl(void* y,
 
         uint32_t combine_phase = 0;
         uint32_t load_stage_idx = 0;
-        for (uint32_t token_idx = sm_idx * kNumCombineWarps + combine_warp_idx;
-             token_idx < num_tokens;
-             token_idx += kNumSMs * kNumCombineWarps) {
+        // Only standalone combine spreads token chunks across CTAs.
+        constexpr uint32_t kNumItemsPerToken = kAGPhase == 2 ? kNumChunks : 1;
+        constexpr uint32_t kNumChunksPerItem = kAGPhase == 2 ? 1 : kNumChunks;
+        const uint32_t first_item = kAGPhase == 2
+            ? combine_warp_idx * kNumSMs + sm_idx
+            : sm_idx * kNumCombineWarps + combine_warp_idx;
+        for (uint32_t item_idx = first_item;
+             item_idx < num_tokens * kNumItemsPerToken;
+             item_idx += kNumSMs * kNumCombineWarps) {
+            const uint32_t token_idx = item_idx / kNumItemsPerToken;
+            const uint32_t first_chunk = kAGPhase == 2 ? item_idx % kNumChunks : 0;
             const auto expert_idx = lane_idx < kNumTopk
                 ? static_cast<int>(__ldg(route_ids + token_idx * kNumTopk + lane_idx))
                 : -1;
@@ -394,8 +415,8 @@ sm100_mega_moe_m2n_ag_impl(void* y,
                 [&]() { return __all_sync(0xffffffff, expert_idx < 0 or ptx::ld_acq_sys(ready_ptr) == 1); },
                 [&]() { printf("DeepGEMM M2N combine timeout: rank=%u, token=%u\n", sym_buffer.rank_idx, token_idx); });
 
-            for (uint32_t chunk = 0; chunk < kNumChunks; ++ chunk) {
-                const uint32_t chunk_byte_offset = chunk * kNumChunkBytes;
+            for (uint32_t chunk = 0; chunk < kNumChunksPerItem; ++ chunk) {
+                const uint32_t chunk_byte_offset = (first_chunk + chunk) * kNumChunkBytes;
 
                 float2 reduced[kNumUint4PerLane * kNumElemsPerUint4] = {};
                 float combine_weights[2];
@@ -463,6 +484,24 @@ sm100_mega_moe_m2n_ag_impl(void* y,
                     output_ptr[j * 32 + lane_idx] = casted;
                 }
             }
+        }
+    }
+
+    if constexpr (kAGPhase == 1) {
+        // Other CTAs can exit: only this dispatch CTA waits for EG outputs,
+        // without reserving the combine shared memory or registers.
+        if (sm_idx == 0 and warp_idx == 0) {
+            comm::wait_until(
+                [&]() {
+                    bool ready = true;
+                    for (uint32_t rank = lane_idx; rank < kNumEGRanks; rank += 32)
+                        ready &= ptx::ld_acq_sys(workspace.get_eg_ready_ptr(rank)) == 1;
+                    return __all_sync(0xffffffff, ready);
+                },
+                [&]() {
+                    if (lane_idx == 0)
+                        printf("DeepGEMM M2N dispatch ready timeout: rank=%u\n", sym_buffer.rank_idx);
+                });
         }
     }
 #else

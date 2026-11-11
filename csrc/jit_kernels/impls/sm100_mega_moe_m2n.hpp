@@ -30,6 +30,7 @@ public:
         int num_sms;
         bool topk_idx_is_64;
         bool use_nvfp4;
+        int ag_phase;
         const float* input_scale;
 
         void* y;
@@ -59,7 +60,7 @@ static void __instantiate_kernel() {{
         {}, {},
         {},
         {}, {},
-        {}, {}
+        {}, {}, {}
     >);
 }};
 )", args.num_max_tokens_per_rank,
@@ -71,7 +72,8 @@ static void __instantiate_kernel() {{
     args.num_sms,
     args.num_ag_ranks, args.num_eg_ranks,
     args.topk_idx_is_64 ? "true" : "false",
-    args.use_nvfp4 ? "true" : "false");
+    args.use_nvfp4 ? "true" : "false",
+    args.ag_phase);
     }
 
     static void launch(const std::shared_ptr<deep_jit::cuda::Kernel>& kernel, const Args& args) {
@@ -90,7 +92,7 @@ static void __instantiate_kernel() {{
 
 static std::tuple<int, int> get_ag_combine_smem_config_m2n(
     const int& hidden, const int& num_experts,
-    const int& num_combine_threads) {
+    const int& num_combine_threads, const int& ag_phase) {
     constexpr int kSmemAlignment = 1024;
     const int num_combine_warps = num_combine_threads / 32;
     const int num_hidden_bytes = hidden * 2;
@@ -100,7 +102,9 @@ static std::tuple<int, int> get_ag_combine_smem_config_m2n(
     const int smem_chunks = align(2 * num_combine_warps * chunk_bytes, kSmemAlignment);
     const int smem_expert_count = align(num_experts * static_cast<int>(sizeof(uint32_t)), kSmemAlignment);
     const int smem_barriers = num_combine_warps * 2 * 8;
-    return {num_chunks, smem_chunks + smem_expert_count + smem_barriers};
+    const int smem_size = (ag_phase == 1 ? 0 : smem_chunks + smem_barriers) +
+                          (ag_phase == 2 ? 0 : smem_expert_count);
+    return {num_chunks, smem_size};
 }
 
 static void sm100_mega_moe_m2n_ag(
@@ -118,14 +122,16 @@ static void sm100_mega_moe_m2n_ag(
     const float& output_scale,
     const int& num_sms_opt,
     const bool& use_nvfp4,
-    const float* input_scale) {
+    const float* input_scale,
+    const bool& split) {
     constexpr int kNumDispatchThreads = 128;
     constexpr int kNumCombineThreads = 256;
     const auto num_sms = num_sms_opt > 0
         ? std::min(num_sms_opt, jit->device.get_num_sms())
         : jit->device.get_num_sms();
+    const int ag_phase = split ? 1 : 0;
     const auto [num_chunks, smem_size] = get_ag_combine_smem_config_m2n(
-        hidden, num_experts, kNumCombineThreads);
+        hidden, num_experts, kNumCombineThreads, ag_phase);
 
     const SM100MegaMoEM2NAGRuntime::Args args = {
         .num_max_tokens_per_rank = num_max_tokens_per_rank,
@@ -139,6 +145,7 @@ static void sm100_mega_moe_m2n_ag(
         .num_sms = num_sms,
         .topk_idx_is_64 = topk_ids.scalar_type() == torch::kInt64,
         .use_nvfp4 = use_nvfp4,
+        .ag_phase = ag_phase,
         .input_scale = input_scale,
         .y = y.data_ptr(),
         .hidden_ptr = hidden_states.data_ptr(),
@@ -148,13 +155,28 @@ static void sm100_mega_moe_m2n_ag(
         .output_scale = output_scale,
         .sym_buffer_ptrs = layout::SymBuffer<>(sym_buffer_ptrs, rank_idx),
         .launch_options = make_launch_options(num_sms,
-                                  kNumDispatchThreads + kNumCombineThreads,
+                                  split ? kNumDispatchThreads : kNumDispatchThreads + kNumCombineThreads,
                                   smem_size, 1)
     };
 
     const auto code = SM100MegaMoEM2NAGRuntime::generate_impl(args);
     const auto kernel = jit->compile("sm100_mega_moe_m2n_ag", code);
+    auto combine_args = args;
+    std::shared_ptr<deep_jit::cuda::Kernel> combine_kernel;
+    if (split) {
+        // Compile both phases before dispatch publishes work to EG.
+        combine_args.ag_phase = 2;
+        const auto combine_smem = std::get<1>(get_ag_combine_smem_config_m2n(
+            hidden, num_experts, kNumCombineThreads, 2));
+        combine_args.launch_options = make_launch_options(
+            num_sms, kNumCombineThreads, combine_smem, 1);
+        combine_kernel = jit->compile("sm100_mega_moe_m2n_ag",
+            SM100MegaMoEM2NAGRuntime::generate_impl(combine_args));
+    }
+
     SM100MegaMoEM2NAGRuntime::launch(kernel, args);
+    if (split)
+        SM100MegaMoEM2NAGRuntime::launch(combine_kernel, combine_args);
 }
 
 // ---------------------------------------------------------------------------

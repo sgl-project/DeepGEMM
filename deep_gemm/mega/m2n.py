@@ -172,8 +172,12 @@ def mega_moe_m2n_ag(
     output_scale: float = 1.0,
     num_sms: int = 0,
     input_scale: Optional[torch.Tensor] = None,
+    split: bool = True,
 ) -> None:
-    """Run fused AG quantize, dispatch, combine, and output reduction.
+    """Run AG quantize, dispatch, combine, and output reduction.
+
+    ``split=True`` keeps one lightweight dispatch CTA waiting for all EG outputs,
+    then launches combine. Other dispatch CTAs exit while it waits.
 
     NVFP4 requires a CUDA FP32 scalar ``input_scale`` multiplying the input
     before quantization; its inverse must be folded into EG ``l1_alphas``.
@@ -196,6 +200,7 @@ def mega_moe_m2n_ag(
         int(num_sms),
         sym_buffer.mma_type == "nvfp4xnvfp4",
         input_scale,
+        split,
     )
 
 

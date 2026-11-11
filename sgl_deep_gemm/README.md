@@ -48,7 +48,7 @@ Create one process group containing the AG ranks first, followed by the EG ranks
 
 - `get_symm_buffer_for_mega_moe_m2n` allocates a communication buffer collectively across the group.
 - `make_m2n_weight_descs` builds one layer's weight descriptors from weights prepared with `deep_gemm.transform_weights_for_mega_moe`.
-- `mega_moe_m2n_ag` runs quantization, dispatch, combine, and output reduction for one layer on an AG rank.
+- `mega_moe_m2n_ag` runs quantization, dispatch, combine, and output reduction for one layer on an AG rank. By default, dispatch keeps one lightweight CTA waiting for all EG outputs, then launches a separate combine kernel with token-by-chunk work distribution. Pass `split=False` to use the fused dispatch/combine path.
 - `mega_moe_m2n_eg` runs the expert layers on an EG rank. It accepts one to four buffer lanes, all with the same layout and process group.
 
 All ranks must construct buffers in the same order and keep them alive through kernel execution and CUDA graph replay. Call `buffer.destroy()` collectively before destroying the process group. A failed buffer construction requires restarting the whole group.
