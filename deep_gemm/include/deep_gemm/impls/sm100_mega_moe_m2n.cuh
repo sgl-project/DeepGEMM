@@ -15,10 +15,9 @@
 //     into the source AG rank combine buffers.  Sources no tokens and does
 //     no local combine reduction.
 //
+// Each AG publishes one dispatch-ready flag to each EG after writing its
+// counts and indices. Each EG then sums the per-expert counts locally.
 // Role-specific notifications protect output readiness and buffer reuse.
-// For the per-expert receive-count high-32 convention, each AG rank's SM0 pushes
-// `(1 << 32) | count` once, so EG waits for `high32 == kNumAGRanks`
-// (decoupled from SM counts).
 
 #include <cstdint>
 #include <type_traits>
@@ -44,12 +43,6 @@ namespace deep_gemm {
 namespace m2n_detail {
 constexpr uint32_t kDispatchGridSyncIndex = 0;
 constexpr uint32_t kEpilogueGridSyncIndex = 1;
-
-// Acquire fence for the volatile per-expert count spins: orders the
-// subsequent remote src-idx / token reads after the observed releases.
-CUTLASS_DEVICE void fence_acquire_sys() {
-    asm volatile("fence.acq_rel.sys;" ::: "memory");
-}
 
 }  // namespace m2n_detail
 
@@ -323,14 +316,15 @@ sm100_mega_moe_m2n_ag_impl(void* y,
             *sym_buffer.map(dst_ptr, dst_rank_idx) = token_topk_idx;
         });
 
-        // Grid sync
+        // Hand off the peer index stores before the ready publisher's release.
+        asm volatile("" ::: "memory");
         comm::grid_sync<kNumSMs, kDispatchGridSyncIndex>(
             workspace, sm_idx, thread_idx,
             [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); }
         );
+        asm volatile("" ::: "memory");
 
-        // Write expert counts to the owner EG ranks.  The high 32 bits are
-        // re-packed to 1 per source rank, so EG waits for `kNumAGRanks`.
+        // Overwrite every expert count, including zero counts from empty AGs.
         if (sm_idx == 0) {
             #pragma unroll
             for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads) {
@@ -341,23 +335,20 @@ sm100_mega_moe_m2n_ag_impl(void* y,
                     workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, dst_local_expert_idx),
                     dst_rank_idx) = expert_status & 0xffffffff;
             }
-            asm volatile("fence.release.sys;" ::: "memory");
-            #pragma unroll
-            for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads) {
-                const auto dst_rank_idx = kNumAGRanks + i / kNumExpertsPerEGRank;
-                const auto dst_local_expert_idx = i % kNumExpertsPerEGRank;
-                const auto expert_status = *workspace.get_expert_send_count_ptr(i);
-                asm volatile("red.relaxed.sys.global.add.u64 [%0], %1;" ::
-                    "l"(sym_buffer.map(workspace.get_expert_recv_count_sum_ptr(dst_local_expert_idx), dst_rank_idx)),
-                    "l"((1ull << 32) | (expert_status & 0xffffffff)) : "memory");
+            // The count writers and ready publishers may be different threads.
+            asm volatile("" ::: "memory");
+            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+            if (thread_idx < kNumEGRanks) {
+                // The peer reads the same allocation through its own mapping.
+                asm volatile("fence.proxy.alias;" ::: "memory");
+                ptx::st_rel_sys(sym_buffer.map(
+                    workspace.get_dispatch_ready_ptr(sym_buffer.rank_idx), kNumAGRanks + thread_idx), 1);
             }
         }
         ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
 
-        // No barrier before EG pulls: the per-rank release on the count push
-        // plus the EG side's per-expert count spin (acquire) order the data;
-        // EG pulls from each source as soon as its counts arrive.
-        // Let combine warps proceed after dispatch has published the counts.
+        // Let combine warps proceed after dispatch publishes ready.
+        // EG acquires these flags independently of AG combine.
         if constexpr (kAGPhase == 0)
             ptx::sync_unaligned(kNumDispatchThreads + kNumCombineThreads, kDispatchWithEpilogueBarrierIdx);
 
@@ -784,10 +775,7 @@ sm100_mega_moe_m2n_eg_impl(
     comm::cluster_sync_with_relaxed_arrive();
 
     // Initialization
-    if (warp_idx == 0) {
-        if (cute::elect_one_sync())
-            ptx::st_shared_bulk(smem_expert_count, kNumExperts * sizeof(uint32_t));
-    } else if (warp_idx == 1) {
+    if (warp_idx == 1) {
         #pragma unroll
         for (uint32_t i = lane_idx; i < kNumDispatchBarrierSlots; i += 32)
             dispatch_barriers[i]->init(1);
@@ -907,8 +895,7 @@ sm100_mega_moe_m2n_eg_impl(
         L2_SHAPE_N / BLOCK_N,
         L1_SHAPE_N / (BLOCK_N * 2),
         L2_SHAPE_N / (BLOCK_N * 2),
-        layout::WorkspaceM2N,
-        /* kRecvCountHighTarget = */ kNumAGRanks>(
+        layout::WorkspaceM2N>(
             workspace, task_info_full_barriers[0], task_info_empty_barriers[0], task_infos);
     scheduler.sched_stage_idx = sched_stage_idx;
     scheduler.sched_phase = sched_phase;
@@ -918,10 +905,8 @@ sm100_mega_moe_m2n_eg_impl(
     constexpr uint32_t kDispatchWithEpilogueBarrierIdx = 1;
     constexpr uint32_t kEpilogueFullBarrierIdx = 2;
     constexpr uint32_t kEpilogueWGBarrierStartIdx = 3;
-    // Gates the GEMM and scheduler warps' per-iteration
-    // scheduler fetch on the dispatch warps' per-iteration release point.
-    // Without it they can read the PREVIOUS layer's expert counts, since the
-    // count spin target is already satisfied before cleanup zeroes the sums.
+    // Publishes the current round's local count sums from the dispatch warps
+    // to the GEMM and scheduler warps.
     constexpr uint32_t kSchedFetchBarrierIdx = 8;
     constexpr uint32_t kNumSchedFetchThreads = kNumDispatchThreads + 4 * 32;
 
@@ -941,25 +926,38 @@ sm100_mega_moe_m2n_eg_impl(
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumDispatchRegisters>();
 
-        // The previous cleanup grid sync precedes its credits. New AG counts
-        // arrive only after those credits, so no cross-rank cleanup wait is needed.
-        // Retain the per-block rendezvous before reusing scheduler state.
+        // The previous cleanup clears ready before returning its credits.
+        // AGs consume those credits before publishing the next round.
+        // One warp per CTA acquires all source publications and sums counts
+        // in parallel over experts. Reuse the existing CTA scheduler barrier
+        // so the pull and scheduler warps read the same shared counts.
+        if (warp_idx == 0) {
+            for (uint32_t src = lane_idx; src < kNumAGRanks; src += 32) {
+                const auto ready = workspace.get_dispatch_ready_ptr(src);
+                comm::wait_until(
+                    [=]() { return ptx::ld_acq_sys(ready) == 1; },
+                    [=]() { printf("M2N dispatch timeout: EG rank=%u AG rank=%u\n", sym_buffer.rank_idx, src); });
+            }
+            __syncwarp();
+            #pragma unroll
+            for (uint32_t expert = lane_idx; expert < kNumExpertsPerRank; expert += 32) {
+                uint32_t count = 0;
+                #pragma unroll
+                for (uint32_t src = 0; src < kNumAGRanks; ++ src)
+                    count += static_cast<uint32_t>(*workspace.get_expert_recv_count_ptr(src, expert));
+                ptx::st_shared(smem_expert_count + expert, count);
+            }
+        }
+        asm volatile("" ::: "memory");
         ptx::sync_unaligned(kNumSchedFetchThreads, kSchedFetchBarrierIdx);
+        asm volatile("" ::: "memory");
 
         // Ensure the epilogue barrier cannot run with the pull barrier
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
-        // Pull token data and SF from AG ranks into the local L1 buffer.
-        // Each dispatch warp owns two pull stages so the next remote TMA load
-        // can run while the current token's SF/weight/local-store work drains.
-
-        // Cache expert token counts in registers (same pattern as scheduler);
-        // the spin is volatile, so add an acquire fence before reading the
-        // remotely-written src indices / token data it gates.
-        scheduler.fetch_expert_recv_count();
-        fence_acquire_sys();
-        // Share each lane's acquired expert metadata with the whole pull warp.
-        __syncwarp();
+        // Carry the acquired AG publication into the asynchronous TMA loads.
+        asm volatile("fence.proxy.async.global;" ::: "memory");
+        scheduler.template fetch_expert_recv_count<true>(smem_expert_count);
 
         uint32_t expert_pool_block_offset = 0;
 
@@ -1165,26 +1163,20 @@ sm100_mega_moe_m2n_eg_impl(
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
         DG_STATIC_ASSERT(kNumSMs > 1, "Invalid SM count");
-        if (sm_idx == 0 and thread_idx == 0) {
-            *workspace.get_l1_task_count_ptr() = 0;
-            *workspace.get_l2_task_count_ptr() = 0;
-        } else if (sm_idx != 0) {
+        if (sm_idx == 0) {
+            if (thread_idx == 0) {
+                *workspace.get_l1_task_count_ptr() = 0;
+                *workspace.get_l2_task_count_ptr() = 0;
+            }
+            // The cleanup signal below precedes the next AG publication.
+            for (uint32_t src = thread_idx; src < kNumAGRanks; src += kNumDispatchThreads)
+                *workspace.get_dispatch_ready_ptr(src) = 0;
+        } else {
             for (uint32_t i = sm_idx - 1; i < kNumExpertsPerRank; i += kNumSMs - 1) {
-                const auto num_recv_tokens = static_cast<uint32_t>(
-                    *workspace.get_expert_recv_count_sum_ptr(i));
+                const auto num_recv_tokens = scheduler.get_num_tokens(i);
                 const auto num_recv_m_blocks = math::ceil_div(num_recv_tokens, BLOCK_M);
 
                 expert_pool_block_offset = scheduler.get_pool_block_offset(i);
-
-                ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
-
-                if (warp_idx == 0)
-                    *workspace.get_expert_recv_count_sum_ptr(i) = 0;
-
-                // Clean per-source-rank token count
-                for (uint32_t j = thread_idx; j < kNumAGRanks; j += kNumDispatchThreads)
-                    *workspace.get_expert_recv_count_ptr(j, i) = 0;
-                __syncwarp();
 
                 // Clean L1 and L2 arrival stuffs
                 for (uint32_t j = thread_idx; j < num_recv_m_blocks; j += kNumDispatchThreads) {
@@ -1195,7 +1187,9 @@ sm100_mega_moe_m2n_eg_impl(
             }
         }
 
-        // Return input-slot credits only after all CTAs finished cleanup.
+        // Return input-slot credits only after all CTAs finished cleanup,
+        // including clearing this round's dispatch-ready flags.
+        asm volatile("" ::: "memory");
         comm::m2n_notify_ag<kNumAGRanks, kNumRanks, kNumSMs, kDispatchGridSyncIndex>(
             workspace, sym_buffer, workspace.get_eg_credit_ptr(), sm_idx, thread_idx,
             [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); }
@@ -1426,12 +1420,13 @@ sm100_mega_moe_m2n_eg_impl(
         }
     } else if (warp_idx == kNumDispatchWarps + 3) {
         ptx::sync_unaligned(kNumSchedFetchThreads, kSchedFetchBarrierIdx);
+        asm volatile("" ::: "memory");
 
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
         if (is_leader_cta)
-            scheduler.mainloop(0);
+            scheduler.template mainloop<true>(0, smem_expert_count);
 
     } else if (warp_idx >= kNumDispatchWarps + kNumMMANonEpilogueWarps) {
         // Adjust registers

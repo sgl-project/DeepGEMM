@@ -67,8 +67,8 @@ struct WorkspaceM2N {
         num_bytes += num_experts * sizeof(uint64_t);
         num_bytes += num_ag_ranks * num_experts_per_rank * sizeof(uint64_t);
 
-        // Expert recv count sum
-        num_bytes += num_experts_per_rank * sizeof(uint64_t);
+        // Dispatch ready, one slot per AG source on each EG.
+        num_bytes += num_ag_ranks * sizeof(uint64_t);
 
         // L1 arrival count (padded to even entry count for `uint64_t` alignment of L2 mask)
         num_bytes += math::align(num_max_pool_blocks, 2u) * sizeof(uint32_t);
@@ -133,13 +133,13 @@ struct WorkspaceM2N {
     }
 
     CUTLASS_DEVICE
-    uint64_t* get_expert_recv_count_sum_ptr(const uint32_t& expert_idx = 0) const {
-        return get_expert_recv_count_ptr(num_ag_ranks) + expert_idx;
+    uint64_t* get_dispatch_ready_ptr(const uint32_t& rank_idx = 0) const {
+        return get_expert_recv_count_ptr(num_ag_ranks) + rank_idx;
     }
 
     CUTLASS_DEVICE
     uint32_t* get_l1_arrival_count_ptr(const uint32_t& pool_block_idx = 0) const {
-        const auto base = get_expert_recv_count_sum_ptr(num_experts_per_rank);
+        const auto base = get_dispatch_ready_ptr(num_ag_ranks);
         return reinterpret_cast<uint32_t*>(base) + pool_block_idx;
     }
 
