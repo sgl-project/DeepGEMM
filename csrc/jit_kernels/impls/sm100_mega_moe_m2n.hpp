@@ -401,7 +401,6 @@ static void sm100_mega_moe_m2n_eg(
         : jit->device.get_num_sms();
     num_sms = std::max(num_sms / 2 * 2, 4);
 
-    // Keep fixed M64 while the task scheduler interleaves L1 and L2.
     const auto config = get_mega_moe_m2n_config(
         num_ag_ranks, num_experts, num_experts_per_rank,
         num_max_tokens_per_rank, expected_num_tokens_per_rank, num_topk,

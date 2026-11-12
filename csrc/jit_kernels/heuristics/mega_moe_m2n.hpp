@@ -128,10 +128,23 @@ static MegaMoEM2NConfig get_mega_moe_m2n_config(
     const int& hidden, const int& intermediate_hidden,
     const int& num_padded_sf_pool_tokens,
     const bool& use_nvfp4) {
-    // Keep the existing M2N tiling and full activation pool while scheduling
-    // L1/L2 tasks dynamically.
-    const int block_m = 64;
-    const int store_block_m = 32;
+    const float tokens_per_expert =
+        static_cast<float>(num_tokens) * num_ranks * num_topk / num_experts;
+    // Small tiles reduce padding at low occupancy; larger tiles amortize
+    // weight loads as each expert receives more tokens within a lane.
+    const int block_m = [&] {
+        if (tokens_per_expert <= 6)
+            return 32;
+        // Larger M regresses at high NVFP4 load; retain the baseline there.
+        if (tokens_per_expert <= 48 or (use_nvfp4 and tokens_per_expert > 128))
+            return 64;
+        if (tokens_per_expert <= 96)
+            return 96;
+        if (tokens_per_expert <= 192)
+            return 128;
+        return 192;
+    }();
+    const int store_block_m = std::min(block_m / 2, 32);
     const int num_epilogue_threads = 128;
     const int num_dispatch_pull_stages = 1;
     const int block_n = 128;
