@@ -250,6 +250,7 @@ static void __instantiate_kernel() {{
         {},
         {},
         {}, {}, {},
+        {}, {},
         {},
         {}, {},
         {},
@@ -258,7 +259,7 @@ static void __instantiate_kernel() {{
         {},
         {},
         {},
-        {}, {}
+        {}
     >);
 }};
 )", args.num_max_tokens_per_rank,
@@ -271,7 +272,7 @@ static void __instantiate_kernel() {{
     args.config.num_padded_sf_pool_tokens,
     args.config.num_stages,
     args.config.num_dispatch_threads, args.config.num_non_epilogue_threads, args.config.num_epilogue_threads,
-    args.config.num_dispatch_pull_stages,
+    args.config.num_dispatch_pull_stages, args.config.num_pull_warps,
     args.launch_options.grid_dim->x,
     args.num_ag_ranks, args.num_eg_ranks,
     to_string(args.activation_clamp),

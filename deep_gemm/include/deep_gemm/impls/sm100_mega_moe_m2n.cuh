@@ -516,7 +516,7 @@ template <
     uint32_t kNumStages,
     uint32_t kNumDispatchThreads, uint32_t kNumNonEpilogueThreads,
     uint32_t kNumEpilogueThreads,
-    uint32_t kNumDispatchPullStages,
+    uint32_t kNumDispatchPullStages, uint32_t kNumPullWarps,
     uint32_t kNumSMs,
     uint32_t kNumAGRanks, uint32_t kNumEGRanks,
     float kActivationClamp,
@@ -698,7 +698,10 @@ sm100_mega_moe_m2n_eg_impl(
 
     constexpr uint32_t L1_OUT_BLOCK_N = BLOCK_N / 2;
     constexpr uint32_t L1_OUT_BLOCK_N_BYTES = L1_OUT_BLOCK_N / kPacking;
-    constexpr uint32_t kNumDispatchBarrierSlots = kNumDispatchWarps * kNumDispatchPullStages;
+    // Only activation pulls shrink; the full dispatch warpgroup still synchronizes and cleans up.
+    DG_STATIC_ASSERT(kNumPullWarps > 0 and kNumPullWarps <= kNumDispatchWarps, "Invalid number of pull warps");
+    DG_STATIC_ASSERT(not kUseNVFP4 or kNumPullWarps == kNumDispatchWarps, "NVFP4 requires all dispatch warps");
+    constexpr uint32_t kNumDispatchBarrierSlots = kNumPullWarps * kNumDispatchPullStages;
     constexpr uint32_t SMEM_EXPERT_COUNT_SIZE =
         math::constexpr_align<uint32_t>(kNumExperts * sizeof(uint32_t), kSharedMemoryAlignment);
     constexpr uint32_t SMEM_SEND_BUFFER_SIZE =
@@ -730,7 +733,7 @@ sm100_mega_moe_m2n_eg_impl(
     // Assign shared memory for dispatch warps
     const auto smem_expert_count = reinterpret_cast<uint32_t*>(smem_buffer);
     const auto smem_send_buffers = layout::Buffer(
-        fp8_token_layout, kNumDispatchWarps, kNumDispatchPullStages,
+        fp8_token_layout, kNumPullWarps, kNumDispatchPullStages,
         math::advance_ptr(smem_buffer, SMEM_EXPERT_COUNT_SIZE));
 
     // GEMM shared memory: C/D, A, B
@@ -967,7 +970,7 @@ sm100_mega_moe_m2n_eg_impl(
         uint32_t stored_rank_count[kNumRanksPerLane] = {};
         uint32_t expert_start_idx = 0, expert_end_idx = 0;
 
-        constexpr uint32_t kNumGlobalWarps = kNumSMs * kNumDispatchWarps;
+        constexpr uint32_t kNumGlobalWarps = kNumSMs * kNumPullWarps;
 
         struct PullTokenRecord {
             bool valid;
@@ -1130,32 +1133,34 @@ sm100_mega_moe_m2n_eg_impl(
             __syncwarp();
         };
 
-        PullTokenRecord current_record = {};
-        PullTokenRecord next_record = {};
-        uint32_t current_pull_stage = 0;
-        uint32_t next_token_idx = sm_idx * kNumDispatchWarps + warp_idx;
-        prepare_pull_token(next_token_idx, current_record);
-        next_token_idx += kNumGlobalWarps;
-        issue_pull_token(current_record, current_pull_stage);
+        if (warp_idx < kNumPullWarps) {
+            PullTokenRecord current_record = {};
+            PullTokenRecord next_record = {};
+            uint32_t current_pull_stage = 0;
+            uint32_t next_token_idx = sm_idx * kNumPullWarps + warp_idx;
+            prepare_pull_token(next_token_idx, current_record);
+            next_token_idx += kNumGlobalWarps;
+            issue_pull_token(current_record, current_pull_stage);
 
-        if constexpr (kNumDispatchPullStages == 1) {
-            while (current_record.valid) {
-                finish_pull_token(current_record, current_pull_stage);
-                prepare_pull_token(next_token_idx, next_record);
-                next_token_idx += kNumGlobalWarps;
-                issue_pull_token(next_record, current_pull_stage);
-                current_record = next_record;
-            }
-        } else {
-            while (current_record.valid) {
-                const uint32_t next_pull_stage =
-                    current_pull_stage + 1 == kNumDispatchPullStages ? 0 : current_pull_stage + 1;
-                prepare_pull_token(next_token_idx, next_record);
-                next_token_idx += kNumGlobalWarps;
-                issue_pull_token(next_record, next_pull_stage);
-                finish_pull_token(current_record, current_pull_stage);
-                current_record = next_record;
-                current_pull_stage = next_pull_stage;
+            if constexpr (kNumDispatchPullStages == 1) {
+                while (current_record.valid) {
+                    finish_pull_token(current_record, current_pull_stage);
+                    prepare_pull_token(next_token_idx, next_record);
+                    next_token_idx += kNumGlobalWarps;
+                    issue_pull_token(next_record, current_pull_stage);
+                    current_record = next_record;
+                }
+            } else {
+                while (current_record.valid) {
+                    const uint32_t next_pull_stage =
+                        current_pull_stage + 1 == kNumDispatchPullStages ? 0 : current_pull_stage + 1;
+                    prepare_pull_token(next_token_idx, next_record);
+                    next_token_idx += kNumGlobalWarps;
+                    issue_pull_token(next_record, next_pull_stage);
+                    finish_pull_token(current_record, current_pull_stage);
+                    current_record = next_record;
+                    current_pull_stage = next_pull_stage;
+                }
             }
         }
 
