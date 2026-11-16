@@ -10,7 +10,7 @@
 //     then waits for the EG combine write-back and reduces top-k locally.
 //     No GEMM, no TMEM, no cluster.
 //   - EG kernel (`sm100_mega_moe_m2n_eg_impl`): recv + experts + send.
-//     Pulls quantized tokens/SF/weights from AG ranks via NVLink TMA, runs the
+//     Pulls quantized tokens/SF/weights from AG ranks via NVLink SIMT loads, runs the
 //     block-scaled L1/L2 grouped GEMM pipeline, and pushes BF16 expert outputs
 //     into the source AG rank combine buffers.  Sources no tokens and does
 //     no local combine reduction.
@@ -516,7 +516,7 @@ template <
     uint32_t kNumStages,
     uint32_t kNumDispatchThreads, uint32_t kNumNonEpilogueThreads,
     uint32_t kNumEpilogueThreads,
-    uint32_t kNumDispatchPullStages, uint32_t kNumPullWarps,
+    uint32_t kNumPullWarps,
     uint32_t kNumSMs,
     uint32_t kNumAGRanks, uint32_t kNumEGRanks,
     float kActivationClamp,
@@ -701,11 +701,8 @@ sm100_mega_moe_m2n_eg_impl(
     // Only activation pulls shrink; the full dispatch warpgroup still synchronizes and cleans up.
     DG_STATIC_ASSERT(kNumPullWarps > 0 and kNumPullWarps <= kNumDispatchWarps, "Invalid number of pull warps");
     DG_STATIC_ASSERT(not kUseNVFP4 or kNumPullWarps == kNumDispatchWarps, "NVFP4 requires all dispatch warps");
-    constexpr uint32_t kNumDispatchBarrierSlots = kNumPullWarps * kNumDispatchPullStages;
     constexpr uint32_t SMEM_EXPERT_COUNT_SIZE =
         math::constexpr_align<uint32_t>(kNumExperts * sizeof(uint32_t), kSharedMemoryAlignment);
-    constexpr uint32_t SMEM_SEND_BUFFER_SIZE =
-        math::constexpr_align(fp8_token_layout.get_num_bytes() * kNumDispatchBarrierSlots, kSharedMemoryAlignment);
     constexpr uint32_t SMEM_A_SIZE_PER_STAGE = LOAD_BLOCK_M * BLOCK_K_BYTES * sizeof(a_dtype_t);
     constexpr uint32_t SMEM_B_SIZE_PER_STAGE = LOAD_BLOCK_N * BLOCK_K_BYTES * sizeof(b_dtype_t);
     constexpr uint32_t SMEM_SFA_SIZE_PER_STAGE = SF_BLOCK_M * sizeof(uint32_t) * (BLOCK_K / kSFChunkK);
@@ -732,13 +729,9 @@ sm100_mega_moe_m2n_eg_impl(
 
     // Assign shared memory for dispatch warps
     const auto smem_expert_count = reinterpret_cast<uint32_t*>(smem_buffer);
-    const auto smem_send_buffers = layout::Buffer(
-        fp8_token_layout, kNumPullWarps, kNumDispatchPullStages,
-        math::advance_ptr(smem_buffer, SMEM_EXPERT_COUNT_SIZE));
 
     // GEMM shared memory: C/D, A, B
-    auto smem_gemm_base = math::advance_ptr(
-        smem_buffer, SMEM_EXPERT_COUNT_SIZE + SMEM_SEND_BUFFER_SIZE);
+    auto smem_gemm_base = math::advance_ptr(smem_buffer, SMEM_EXPERT_COUNT_SIZE);
 
     auto smem_cd = utils::PatternVisitor([=](const uint32_t& i) {
         return math::advance_ptr<uint8_t>(smem_gemm_base, i * SMEM_CD_L1_SIZE_PER_STAGE);
@@ -765,25 +758,19 @@ sm100_mega_moe_m2n_eg_impl(
     // Task payloads, barriers and tensor memory pointer
     auto task_infos = reinterpret_cast<task_info_t*>(smem_amax_reduction + STORE_BLOCK_M * kNumEpilogueWarps / 2);
     auto barrier_start_ptr = reinterpret_cast<Barrier*>(task_infos + kNumScheduleStages);
-    auto dispatch_barriers      = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + (i); });
-    auto full_barriers          = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + (kNumDispatchBarrierSlots + i); });
-    auto empty_barriers         = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + (kNumDispatchBarrierSlots + kNumStages + i); });
-    auto tmem_full_barriers     = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + (kNumDispatchBarrierSlots + kNumStages * 2 + i); });
-    auto tmem_empty_barriers    = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + (kNumDispatchBarrierSlots + kNumStages * 2 + kNumEpilogueStages + i); });
-    auto task_info_full_barriers = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + (kNumDispatchBarrierSlots + kNumStages * 2 + kNumEpilogueStages * 2 + i); });
-    auto task_info_empty_barriers = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + (kNumDispatchBarrierSlots + kNumStages * 2 + kNumEpilogueStages * 2 + kNumScheduleStages + i); });
+    auto full_barriers          = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + (i); });
+    auto empty_barriers         = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + (kNumStages + i); });
+    auto tmem_full_barriers     = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + (kNumStages * 2 + i); });
+    auto tmem_empty_barriers    = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + (kNumStages * 2 + kNumEpilogueStages + i); });
+    auto task_info_full_barriers = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + (kNumStages * 2 + kNumEpilogueStages * 2 + i); });
+    auto task_info_empty_barriers = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + (kNumStages * 2 + kNumEpilogueStages * 2 + kNumScheduleStages + i); });
     auto tmem_ptr_in_smem       = reinterpret_cast<uint32_t*>(task_info_empty_barriers[kNumScheduleStages]);
 
     // A cluster sync is essential for 2CTA tensor memory allocation
     comm::cluster_sync_with_relaxed_arrive();
 
     // Initialization
-    if (warp_idx == 1) {
-        #pragma unroll
-        for (uint32_t i = lane_idx; i < kNumDispatchBarrierSlots; i += 32)
-            dispatch_barriers[i]->init(1);
-        cutlass::arch::fence_barrier_init();
-    } else if (warp_idx == 2) {
+    if (warp_idx == 2) {
         if (cute::elect_one_sync()) {
             #pragma unroll
             for (uint32_t i = 0; i < kNumStages; ++ i) {
@@ -817,7 +804,6 @@ sm100_mega_moe_m2n_eg_impl(
 
     // Cross-lane persistent phase counters (the mbarrier/TMEM phases carry
     // across the lane loop; resetting them would deadlock the pipelines)
-    uint32_t pull_mbarrier_phase[kNumDispatchPullStages] = {};
     uint32_t mma_iter_idx = 0, epi_iter_idx = 0;
     uint32_t sched_stage_idx = 0, sched_phase = 0;
 
@@ -958,8 +944,6 @@ sm100_mega_moe_m2n_eg_impl(
         // Ensure the epilogue barrier cannot run with the pull barrier
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
-        // Carry the acquired AG publication into the asynchronous TMA loads.
-        asm volatile("fence.proxy.async.global;" ::: "memory");
         scheduler.template fetch_expert_recv_count<true>(smem_expert_count);
 
         uint32_t expert_pool_block_offset = 0;
@@ -1073,94 +1057,66 @@ sm100_mega_moe_m2n_eg_impl(
             record.pool_block_idx = expert_pool_block_offset + token_idx_in_expert / BLOCK_M;
         };
 
-        auto issue_pull_token = [&](const PullTokenRecord& record, const uint32_t& pull_stage_idx) {
-            const auto pull_buffer = smem_send_buffers.get_rank_buffer(warp_idx).get_data_buffer(pull_stage_idx);
-            const auto pull_mbarrier = dispatch_barriers[warp_idx * kNumDispatchPullStages + pull_stage_idx];
+        auto pull_token = [&](const PullTokenRecord& record) {
+            constexpr uint32_t kNumUint4PerLane = kHidden / kPacking / (16 * 32);
+            constexpr uint32_t kNumSFUint32 = kHidden / (kGranK * 4);
+            constexpr uint32_t kNumSFUint32PerLane = math::constexpr_ceil_div(kNumSFUint32, 32u);
+            DG_STATIC_ASSERT(kHidden / kPacking % (16 * 32) == 0, "Invalid hidden for SIMT pull");
+            const auto src_token_ptr = sym_buffer.map(
+                input_token_buffer.get_data_buffer(record.src_token_idx).get_base_ptr<uint4>(),
+                record.rank_idx);
+            const auto src_sf_ptr = sym_buffer.map(
+                input_sf_buffer.get_data_buffer(record.src_token_idx).get_base_ptr<uint32_t>(),
+                record.rank_idx);
 
-            if (record.valid and cute::elect_one_sync()) {
-                ptx::tma_load_1d(
-                    pull_buffer.get_base_ptr(),
-                    sym_buffer.map(input_token_buffer.get_data_buffer(record.src_token_idx).get_base_ptr(),
-                                   record.rank_idx),
-                    pull_mbarrier, kHidden / kPacking);
-                ptx::mbarrier_arrive_and_set_tx(pull_mbarrier, kHidden / kPacking);
+            // Keep the AG token, scale and weight reads ahead of the local pool stores.
+            uint4 token_data[kNumUint4PerLane];
+            #pragma unroll
+            for (uint32_t j = 0; j < kNumUint4PerLane; ++ j)
+                token_data[j] = __ldcs(src_token_ptr + j * 32 + lane_idx);
+            uint32_t sf_data[kNumSFUint32PerLane];
+            #pragma unroll
+            for (uint32_t i = 0; i < kNumSFUint32PerLane; ++ i) {
+                const uint32_t j = i * 32 + lane_idx;
+                sf_data[i] = j < kNumSFUint32 ? src_sf_ptr[j] : 0;
             }
-            __syncwarp();
-        };
-
-        auto finish_pull_token = [&](const PullTokenRecord& record, const uint32_t& pull_stage_idx) {
-            const auto pull_buffer = smem_send_buffers.get_rank_buffer(warp_idx).get_data_buffer(pull_stage_idx);
-            const auto pull_mbarrier = dispatch_barriers[warp_idx * kNumDispatchPullStages + pull_stage_idx];
-
-            // Overlap the remote top-k weight read with the scale-factor copy.
-            const auto weight = *sym_buffer.map(
+            const auto topk_weight = *sym_buffer.map(
                 input_topk_weights_buffer.get_base_ptr<float>() + record.src_token_topk_idx,
                 record.rank_idx);
 
-            // Load and store SF (overlaps with TMA token load)
-            constexpr uint32_t kNumSFUint32 = kHidden / (kGranK * 4);
-            DG_STATIC_ASSERT(kNumSFUint32 > 0 and kHidden % 128 == 0, "Invalid SF");
-            const auto remote_sf_ptr = sym_buffer.map(
-                input_sf_buffer.get_data_buffer(record.src_token_idx).get_base_ptr<uint32_t>(),
-                record.rank_idx);
-            const auto local_sf_ptr = l1_sf_buffer.get_base_ptr<uint32_t>();
+            const auto dst_sf_ptr = l1_sf_buffer.get_base_ptr<uint32_t>();
             #pragma unroll
-            for (uint32_t i = 0; i < math::constexpr_ceil_div(kNumSFUint32, 32u); ++ i) {
+            for (uint32_t i = 0; i < kNumSFUint32PerLane; ++ i) {
                 const uint32_t j = i * 32 + lane_idx;
                 if (j < kNumSFUint32)
-                    local_sf_ptr[j * kNumPaddedSFPoolTokens + record.sf_pool_token_idx] = remote_sf_ptr[j];
+                    dst_sf_ptr[j * kNumPaddedSFPoolTokens + record.sf_pool_token_idx] = sf_data[i];
             }
+            const auto dst_token_ptr = l1_token_buffer.get_data_buffer(record.pool_token_idx).get_base_ptr<uint4>();
+            #pragma unroll
+            for (uint32_t j = 0; j < kNumUint4PerLane; ++ j)
+                dst_token_ptr[j * 32 + lane_idx] = token_data[j];
+
+            // Each lane fences its pool stores for TMA before the elected lane publishes arrival.
+            asm volatile("fence.proxy.async.global;" ::: "memory");
             __syncwarp();
-
-            // Store weights and token data
             if (cute::elect_one_sync()) {
-                *l1_topk_weights_buffer.get_data_buffer(record.pool_token_idx).get_base_ptr<float>() = weight;
-
-                ptx::mbarrier_wait_and_flip_phase(pull_mbarrier, pull_mbarrier_phase[pull_stage_idx]);
-
-                ptx::tma_store_1d(
-                    l1_token_buffer.get_data_buffer(record.pool_token_idx).get_base_ptr(),
-                    pull_buffer.get_base_ptr(), pull_buffer.get_num_bytes());
-
-                // Write source metadata for combine write-back (AG union rank)
+                *l1_topk_weights_buffer.get_data_buffer(record.pool_token_idx).get_base_ptr<float>() = topk_weight;
                 *workspace.get_token_src_metadata_ptr(record.pool_token_idx) =
                     {record.rank_idx, record.src_token_idx, record.src_topk_idx};
-
-                cute::tma_store_arrive();
-                ptx::tma_store_wait<0>();
+                asm volatile("" ::: "memory");
                 ptx::red_add_rel(workspace.get_l1_arrival_count_ptr(record.pool_block_idx), 1);
             }
             __syncwarp();
         };
 
         if (warp_idx < kNumPullWarps) {
-            PullTokenRecord current_record = {};
-            PullTokenRecord next_record = {};
-            uint32_t current_pull_stage = 0;
-            uint32_t next_token_idx = sm_idx * kNumPullWarps + warp_idx;
-            prepare_pull_token(next_token_idx, current_record);
-            next_token_idx += kNumGlobalWarps;
-            issue_pull_token(current_record, current_pull_stage);
-
-            if constexpr (kNumDispatchPullStages == 1) {
-                while (current_record.valid) {
-                    finish_pull_token(current_record, current_pull_stage);
-                    prepare_pull_token(next_token_idx, next_record);
-                    next_token_idx += kNumGlobalWarps;
-                    issue_pull_token(next_record, current_pull_stage);
-                    current_record = next_record;
-                }
-            } else {
-                while (current_record.valid) {
-                    const uint32_t next_pull_stage =
-                        current_pull_stage + 1 == kNumDispatchPullStages ? 0 : current_pull_stage + 1;
-                    prepare_pull_token(next_token_idx, next_record);
-                    next_token_idx += kNumGlobalWarps;
-                    issue_pull_token(next_record, next_pull_stage);
-                    finish_pull_token(current_record, current_pull_stage);
-                    current_record = next_record;
-                    current_pull_stage = next_pull_stage;
-                }
+            for (uint32_t token_idx = sm_idx * kNumPullWarps + warp_idx;
+                 ; token_idx += kNumGlobalWarps) {
+                PullTokenRecord record = {};
+                prepare_pull_token(token_idx, record);
+                if (not record.valid)
+                    break;
+                pull_token(record);
             }
         }
 

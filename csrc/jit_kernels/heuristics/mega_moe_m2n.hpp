@@ -36,7 +36,7 @@ struct MegaMoEM2NConfig {
 
     // Thread layout
     int num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads;
-    int num_dispatch_pull_stages, num_pull_warps;
+    int num_pull_warps;
 
     friend std::ostream& operator << (std::ostream& os, const MegaMoEM2NConfig& config) {
         os << "MegaMoEM2NConfig("
@@ -51,7 +51,6 @@ struct MegaMoEM2NConfig {
            << ", num_dispatch_threads=" << config.num_dispatch_threads
            << ", num_non_epilogue_threads=" << config.num_non_epilogue_threads
            << ", num_epilogue_threads=" << config.num_epilogue_threads
-           << ", num_dispatch_pull_stages=" << config.num_dispatch_pull_stages
            << ", num_pull_warps=" << config.num_pull_warps << ")";
         return os;
     }
@@ -59,17 +58,15 @@ struct MegaMoEM2NConfig {
 
 static std::pair<int, int> get_pipeline_config_for_mega_moe_m2n(
     const int& smem_capacity,
-    const int& num_experts, const int& hidden,
+    const int& num_experts,
     const int& block_m, const int& block_n, const int& block_k, const int& store_block_m,
     const int& sf_block_m, const int& sf_block_n,
-    const int& num_pull_warps, const int& num_epilogue_warps,
-    const int& num_dispatch_pull_stages,
+    const int& num_epilogue_warps,
     const bool& use_nvfp4) {
     constexpr int kSmemAlignment = 1024;
     constexpr int kNumEpilogueStages = 2;
     constexpr int kNumTMAStoreStages = 2;
     constexpr int kNumScheduleStages = 2;
-    DG_HOST_ASSERT(num_dispatch_pull_stages >= 1);
 
     // Always multicast on A
     const int load_block_m = block_m / 2;
@@ -77,12 +74,7 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe_m2n(
     // Dispatch region
     const int smem_expert_count_size = align(
         num_experts * static_cast<int>(sizeof(uint32_t)), kSmemAlignment);
-    const int smem_send_buffers_size = align(
-        static_cast<int>(layout::Buffer(
-            layout::Data(use_nvfp4 ? hidden / 2 : hidden), num_pull_warps,
-            num_dispatch_pull_stages).get_num_bytes()),
-        kSmemAlignment);
-    const int smem_dispatch_size = smem_expert_count_size + smem_send_buffers_size;
+    const int smem_dispatch_size = smem_expert_count_size;
 
     // C/D output region: max of L1 FP8 (2 TMA stages, BLOCK_N/2 post-SwiGLU) and L2 BF16 (1 stage)
     const auto num_epilogue_warpgroups = num_epilogue_warps / 4;
@@ -92,9 +84,8 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe_m2n(
     const int smem_cd_l2 = num_epilogue_warpgroups * store_block_m * block_n * static_cast<int>(sizeof(nv_bfloat16));
     const int smem_cd = std::max(smem_cd_l1, smem_cd_l2);
 
-    // Barriers (stage-independent): dispatch, tensor memory, combine and task publication.
+    // Barriers (stage-independent): tensor memory, combine and task publication.
     const int smem_barriers = (
-        num_pull_warps * num_dispatch_pull_stages +
         kNumEpilogueStages * 2 + num_epilogue_warps * 2 + kNumScheduleStages * 2) * 8;
     const int smem_task_info = kNumScheduleStages * static_cast<int>(sizeof(sched::TaskInfo<false>));
 
@@ -149,7 +140,6 @@ static MegaMoEM2NConfig get_mega_moe_m2n_config(
     const bool compact_m32 = not use_nvfp4 and block_m == 32 and num_tokens >= 48;
     const int store_block_m = compact_m32 ? 8 : std::min(block_m / 2, 32);
     const int num_epilogue_threads = 128;
-    const int num_dispatch_pull_stages = 1;
     const int block_n = 128;
     const int block_k = use_nvfp4 ? 256 : 128;
     const int load_block_m = block_m / 2;
@@ -164,31 +154,15 @@ static MegaMoEM2NConfig get_mega_moe_m2n_config(
     // Thread layout
     const int num_dispatch_threads = 128;
     const int num_non_epilogue_threads = 128;
-    int num_pull_warps = compact_m32 ? 2 : num_dispatch_threads / 32;
+    const int num_pull_warps = compact_m32 ? 2 : num_dispatch_threads / 32;
 
     // Pipeline
-    auto [num_stages, smem_size] = get_pipeline_config_for_mega_moe_m2n(
+    const auto [num_stages, smem_size] = get_pipeline_config_for_mega_moe_m2n(
         SM100ArchSpec::smem_capacity,
-        num_experts, hidden,
+        num_experts,
         block_m, block_n, block_k, store_block_m,
         sf_block_m, sf_block_n,
-        num_pull_warps, num_epilogue_threads / 32,
-        num_dispatch_pull_stages, use_nvfp4);
-
-    if (not use_nvfp4 and block_m == 64) {
-        const auto reduced_pipeline = get_pipeline_config_for_mega_moe_m2n(
-            SM100ArchSpec::smem_capacity,
-            num_experts, hidden,
-            block_m, block_n, block_k, store_block_m,
-            sf_block_m, sf_block_n,
-            2, num_epilogue_threads / 32, num_dispatch_pull_stages, use_nvfp4);
-        // Fewer pull warps are useful here only when their scratch buys another GEMM stage.
-        if (reduced_pipeline.first > num_stages) {
-            num_pull_warps = 2;
-            num_stages = reduced_pipeline.first;
-            smem_size = reduced_pipeline.second;
-        }
-    }
+        num_epilogue_threads / 32, use_nvfp4);
 
     const auto config = MegaMoEM2NConfig {
         block_m, block_n, block_k,
@@ -198,7 +172,7 @@ static MegaMoEM2NConfig get_mega_moe_m2n_config(
         swizzle_acts_mode, swizzle_weights_mode,
         num_stages, smem_size,
         num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads,
-        num_dispatch_pull_stages, num_pull_warps
+        num_pull_warps
     };
 
     // Print configs for the first time
