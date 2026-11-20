@@ -234,7 +234,10 @@ static void mega_moe_m2n_ag(
     const int& num_sms,
     const bool& use_nvfp4,
     const std::optional<torch::Tensor>& input_scale,
-    const bool& split) {
+    const bool& split,
+    const int& phase) {
+    DG_HOST_ASSERT(phase >= 0 and phase <= 2);
+    DG_HOST_ASSERT(phase == 0 or split);
     if (use_nvfp4) {
         DG_HOST_ASSERT(input_scale.has_value());
         DG_HOST_ASSERT(input_scale->is_cuda() and input_scale->scalar_type() == torch::kFloat);
@@ -308,7 +311,7 @@ static void mega_moe_m2n_ag(
             num_sms,
             use_nvfp4,
             input_scale.has_value() ? input_scale->const_data_ptr<float>() : nullptr,
-            split);
+            split, phase);
         return;
     }
     DG_HOST_UNREACHABLE("Unsupported architecture");

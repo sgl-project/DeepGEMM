@@ -257,7 +257,11 @@ def _check_output(actual, expected, ids, label):
     assert relative_rms <= 2**-8, label
 
 
-def run_distributed(use_fp8_weights: bool = False, use_nvfp4: bool = False) -> None:
+def run_distributed(
+    use_fp8_weights: bool = False,
+    use_nvfp4: bool = False,
+    deferred_combine: bool = False,
+) -> None:
     dist.init_process_group(
         "nccl",
         timeout=timedelta(seconds=120),
@@ -382,18 +386,20 @@ def run_distributed(use_fp8_weights: bool = False, use_nvfp4: bool = False) -> N
                 for stream in streams[:num_lanes]:
                     stream.wait_stream(torch.cuda.current_stream())
                 for layer in range(2):
-                    for lane in range(num_lanes):
-                        with torch.cuda.stream(streams[lane]):
-                            mega_moe_m2n_ag(
-                                outputs[layer][lane],
-                                *inputs[layer][lane],
-                                buffers[lane],
-                                output_scale=OUTPUT_SCALES[layer],
-                                num_sms=24,
-                                input_scale=(
-                                    nvfp4_scales[layer][0] if use_nvfp4 else None
-                                ),
-                            )
+                    for ag_phase in (1, 2) if deferred_combine else (0,):
+                        for lane in range(num_lanes):
+                            with torch.cuda.stream(streams[lane]):
+                                mega_moe_m2n_ag(
+                                    outputs[layer][lane],
+                                    *inputs[layer][lane],
+                                    buffers[lane],
+                                    output_scale=OUTPUT_SCALES[layer],
+                                    num_sms=24,
+                                    phase=ag_phase,
+                                    input_scale=(
+                                        nvfp4_scales[layer][0] if use_nvfp4 else None
+                                    ),
+                                )
                 for stream in streams[:num_lanes]:
                     torch.cuda.current_stream().wait_stream(stream)
             else:
@@ -469,11 +475,16 @@ if __name__ == "__main__":
     quantization.add_argument("--nvfp4", action="store_true")
     parser.add_argument("--hidden", type=int, default=HIDDEN)
     parser.add_argument("--intermediate", type=int, default=INTERMEDIATE)
+    parser.add_argument("--deferred-combine", action="store_true")
     args = parser.parse_args()
     HIDDEN, INTERMEDIATE = args.hidden, args.intermediate
     if int(os.environ.get("WORLD_SIZE", "1")) == 1:
         for capacity in (4, 128, 132):
             test_layout(capacity, use_nvfp4=args.nvfp4)
     else:
-        run_distributed(use_fp8_weights=args.fp8, use_nvfp4=args.nvfp4)
+        run_distributed(
+            use_fp8_weights=args.fp8,
+            use_nvfp4=args.nvfp4,
+            deferred_combine=args.deferred_combine,
+        )
     print("OK")

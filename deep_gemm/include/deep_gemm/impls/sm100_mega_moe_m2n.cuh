@@ -64,7 +64,7 @@ template <
     uint32_t kNumRanks = kNumAGRanks + kNumEGRanks,
     uint32_t kNumDispatchWarps = kNumDispatchThreads / 32,
     uint32_t kNumCombineWarps = kNumCombineThreads / 32,
-    uint32_t kNumThreads = kAGPhase == 1 ? kNumDispatchThreads :
+    uint32_t kNumThreads = (kAGPhase == 1 or kAGPhase == 3) ? kNumDispatchThreads :
                           kAGPhase == 2 ? kNumCombineThreads :
                           kNumDispatchThreads + kNumCombineThreads,
     uint32_t kNumTokensPerWarp = 32 / kNumTopk,
@@ -82,7 +82,7 @@ sm100_mega_moe_m2n_ag_impl(void* y,
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
 
-    DG_STATIC_ASSERT(kAGPhase <= 2, "Invalid AG phase");
+    DG_STATIC_ASSERT(kAGPhase <= 3, "Invalid AG phase");
     DG_STATIC_ASSERT(kNumDispatchThreads % 128 == 0, "Invalid number of dispatch threads");
     DG_STATIC_ASSERT(kNumCombineThreads % 128 == 0, "Invalid number of combine threads");
     DG_STATIC_ASSERT(kNumExperts % kNumEGRanks == 0, "Invalid number of experts or EG ranks");
@@ -150,7 +150,7 @@ sm100_mega_moe_m2n_ag_impl(void* y,
         kNumExperts * sizeof(uint32_t), kSharedMemoryAlignment);
 
     const auto smem_expert_count = reinterpret_cast<uint32_t*>(
-        smem_buffer + (kAGPhase == 1 ? 0 : SMEM_CHUNK_SIZE));
+        smem_buffer + (kAGPhase == 1 or kAGPhase == 3 ? 0 : SMEM_CHUNK_SIZE));
     auto barrier_start_ptr = reinterpret_cast<Barrier*>(
         smem_buffer + SMEM_CHUNK_SIZE + (kAGPhase == 2 ? 0 : SMEM_EXPERT_COUNT_SIZE));
     auto combine_barriers = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + i; });
@@ -160,7 +160,7 @@ sm100_mega_moe_m2n_ag_impl(void* y,
         if (warp_idx == 0 and cute::elect_one_sync())
             ptx::st_shared_bulk(smem_expert_count, kNumExperts * sizeof(uint32_t));
     }
-    if constexpr (kAGPhase != 1) {
+    if constexpr (kAGPhase == 0 or kAGPhase == 2) {
         if (warp_idx == 1) {
             #pragma unroll
             for (uint32_t i = lane_idx; i < kNumCombineWarps * 2; i += 32)
@@ -358,7 +358,7 @@ sm100_mega_moe_m2n_ag_impl(void* y,
             for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads)
                 *workspace.get_expert_send_count_ptr(i) = 0;
         }
-    } else if constexpr (kAGPhase != 1) {
+    } else if constexpr (kAGPhase == 0 or kAGPhase == 2) {
         // ---- combine warps: wait expert outputs + reduce top-k ---------------
         const auto combine_warp_idx = kAGPhase == 2 ? warp_idx : warp_idx - kNumDispatchWarps;
 

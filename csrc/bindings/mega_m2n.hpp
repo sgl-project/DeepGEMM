@@ -132,7 +132,8 @@ void dg_mega_moe_m2n_ag(
     int64_t num_sms,
     bool use_nvfp4,
     Optional<TensorView> input_scale,
-    bool split) {
+    bool split,
+    int64_t phase) {
     mega_m2n::mega_moe_m2n_ag(
         convert_to_torch_tensor(y),
         convert_to_torch_tensor(hidden_states),
@@ -153,7 +154,7 @@ void dg_mega_moe_m2n_ag(
         input_scale.has_value()
             ? std::optional<torch::Tensor>(convert_to_torch_tensor(input_scale.value()))
             : std::nullopt,
-        split);
+        split, static_cast<int>(phase));
 }
 
 Tensor dg_make_m2n_weight_descs(

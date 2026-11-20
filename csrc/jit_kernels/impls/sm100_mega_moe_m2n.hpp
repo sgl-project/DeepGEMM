@@ -102,7 +102,7 @@ static std::tuple<int, int> get_ag_combine_smem_config_m2n(
     const int smem_chunks = align(2 * num_combine_warps * chunk_bytes, kSmemAlignment);
     const int smem_expert_count = align(num_experts * static_cast<int>(sizeof(uint32_t)), kSmemAlignment);
     const int smem_barriers = num_combine_warps * 2 * 8;
-    const int smem_size = (ag_phase == 1 ? 0 : smem_chunks + smem_barriers) +
+    const int smem_size = (ag_phase == 1 or ag_phase == 3 ? 0 : smem_chunks + smem_barriers) +
                           (ag_phase == 2 ? 0 : smem_expert_count);
     return {num_chunks, smem_size};
 }
@@ -123,13 +123,14 @@ static void sm100_mega_moe_m2n_ag(
     const int& num_sms_opt,
     const bool& use_nvfp4,
     const float* input_scale,
-    const bool& split) {
+    const bool& split,
+    const int& phase) {
     constexpr int kNumDispatchThreads = 128;
     constexpr int kNumCombineThreads = 256;
     const auto num_sms = num_sms_opt > 0
         ? std::min(num_sms_opt, jit->device.get_num_sms())
         : jit->device.get_num_sms();
-    const int ag_phase = split ? 1 : 0;
+    const int ag_phase = phase == 1 ? 3 : phase == 2 ? 2 : split ? 1 : 0;
     const auto [num_chunks, smem_size] = get_ag_combine_smem_config_m2n(
         hidden, num_experts, kNumCombineThreads, ag_phase);
 
@@ -155,6 +156,7 @@ static void sm100_mega_moe_m2n_ag(
         .output_scale = output_scale,
         .sym_buffer_ptrs = layout::SymBuffer<>(sym_buffer_ptrs, rank_idx),
         .launch_options = make_launch_options(num_sms,
+                                  ag_phase == 2 ? kNumCombineThreads :
                                   split ? kNumDispatchThreads : kNumDispatchThreads + kNumCombineThreads,
                                   smem_size, 1)
     };
@@ -163,7 +165,7 @@ static void sm100_mega_moe_m2n_ag(
     const auto kernel = jit->compile("sm100_mega_moe_m2n_ag", code);
     auto combine_args = args;
     std::shared_ptr<deep_jit::cuda::Kernel> combine_kernel;
-    if (split) {
+    if (split and phase != 2) {
         // Compile both phases before dispatch publishes work to EG.
         combine_args.ag_phase = 2;
         const auto combine_smem = std::get<1>(get_ag_combine_smem_config_m2n(
@@ -175,7 +177,7 @@ static void sm100_mega_moe_m2n_ag(
     }
 
     SM100MegaMoEM2NAGRuntime::launch(kernel, args);
-    if (split)
+    if (split and phase == 0)
         SM100MegaMoEM2NAGRuntime::launch(combine_kernel, combine_args);
 }
 
