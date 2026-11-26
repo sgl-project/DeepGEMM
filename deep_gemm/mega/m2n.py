@@ -247,6 +247,7 @@ def mega_moe_m2n_eg(
     l1_alphas: Optional[torch.Tensor] = None,
     l2_alphas: Optional[torch.Tensor] = None,
     l2_act_scales: Optional[torch.Tensor] = None,
+    balance_timestamps: Optional[torch.Tensor] = None,
 ) -> None:
     """Run persistent EG receive, expert MLP, and response for one to four lanes.
 
@@ -297,6 +298,19 @@ def mega_moe_m2n_eg(
         ):
             raise ValueError("all M2N lanes must use the same layout and group")
 
+    # Optional [lanes, layers, 2] globaltimer timestamps from CTA 0:
+    # input wait start and all input publications ready for every layer and lane.
+    if balance_timestamps is not None:
+        if (
+            not balance_timestamps.is_cuda
+            or balance_timestamps.dtype != torch.int64
+            or balance_timestamps.device != weight_descs.device
+            or balance_timestamps.shape != (len(sym_buffers), weight_descs.shape[0], 2)
+            or not balance_timestamps.is_contiguous()
+        ):
+            raise ValueError(
+                "balance_timestamps must be contiguous CUDA int64 [lanes, layers, 2]"
+            )
     ffi_buffers = list(sym_buffers) + [first] * (4 - len(sym_buffers))
     _C.mega_moe_m2n_eg(
         weight_descs,
@@ -322,4 +336,5 @@ def mega_moe_m2n_eg(
         l1_alphas,
         l2_alphas,
         l2_act_scales,
+        balance_timestamps,
     )

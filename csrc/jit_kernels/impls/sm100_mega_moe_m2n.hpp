@@ -200,6 +200,7 @@ public:
         const float* l1_alphas;
         const float* l2_alphas;
         const float* l2_act_scales;
+        int64_t* balance_timestamps;
         MegaMoEM2NConfig config;
 
         int num_lanes;
@@ -261,6 +262,7 @@ static void __instantiate_kernel() {{
         {},
         {},
         {},
+        {},
         {}
     >);
 }};
@@ -283,7 +285,8 @@ static void __instantiate_kernel() {{
     args.use_swiglu_oai ? "true" : "false",
     args.use_situ ? "true" : "false",
     args.num_lanes,
-    args.use_nvfp4 ? "true" : "false");
+    args.use_nvfp4 ? "true" : "false",
+    args.balance_timestamps != nullptr ? "true" : "false");
     }
 
     static void launch(const std::shared_ptr<deep_jit::cuda::Kernel>& kernel, const Args& args) {
@@ -316,7 +319,8 @@ static void __instantiate_kernel() {{
             static_cast<uint32_t>(args.num_layers),
             args.l1_alphas,
             args.l2_alphas,
-            args.l2_act_scales
+            args.l2_act_scales,
+            args.balance_timestamps
         );
     }
 };
@@ -392,7 +396,8 @@ static void sm100_mega_moe_m2n_eg(
     const bool& use_nvfp4,
     const float* l1_alphas,
     const float* l2_alphas,
-    const float* l2_act_scales
+    const float* l2_act_scales,
+    int64_t* balance_timestamps
 ) {
     const auto num_experts = num_experts_per_rank * num_eg_ranks;
     const auto num_padded_sf_pool_tokens = static_cast<int>(l1_acts_sf.size(0));
@@ -523,6 +528,7 @@ static void sm100_mega_moe_m2n_eg(
         .l1_alphas = l1_alphas,
         .l2_alphas = l2_alphas,
         .l2_act_scales = l2_act_scales,
+        .balance_timestamps = balance_timestamps,
         .config = config,
         .num_lanes = num_lanes,
         .sym_buffer_ptrs = layout::SymBuffer<>(sym_buffer_ptrs, rank_idx),

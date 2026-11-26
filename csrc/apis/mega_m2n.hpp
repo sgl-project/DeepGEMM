@@ -339,7 +339,8 @@ static void mega_moe_m2n_eg(
     const bool& use_nvfp4,
     const std::optional<torch::Tensor>& l1_alphas,
     const std::optional<torch::Tensor>& l2_alphas,
-    const std::optional<torch::Tensor>& l2_act_scales) {
+    const std::optional<torch::Tensor>& l2_act_scales,
+    const std::optional<torch::Tensor>& balance_timestamps) {
     DG_HOST_ASSERT(activation == "swiglu" or activation == "swigluoai" or activation == "situ");
     const bool use_swiglu_oai = activation == "swigluoai";
     const bool use_situ = activation == "situ";
@@ -455,7 +456,8 @@ static void mega_moe_m2n_eg(
             use_nvfp4,
             l1_alphas.has_value() ? l1_alphas->const_data_ptr<float>() : nullptr,
             l2_alphas.has_value() ? l2_alphas->const_data_ptr<float>() : nullptr,
-            l2_act_scales.has_value() ? l2_act_scales->const_data_ptr<float>() : nullptr);
+            l2_act_scales.has_value() ? l2_act_scales->const_data_ptr<float>() : nullptr,
+            balance_timestamps.has_value() ? balance_timestamps->data_ptr<int64_t>() : nullptr);
         return;
     }
     DG_HOST_UNREACHABLE("Unsupported architecture");

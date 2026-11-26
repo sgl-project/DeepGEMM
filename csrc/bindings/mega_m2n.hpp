@@ -206,7 +206,8 @@ void dg_mega_moe_m2n_eg(
     bool use_nvfp4,
     Optional<TensorView> l1_alphas,
     Optional<TensorView> l2_alphas,
-    Optional<TensorView> l2_act_scales) {
+    Optional<TensorView> l2_act_scales,
+    Optional<TensorView> balance_timestamps) {
     const std::vector<torch::Tensor> sym_buffers = {
         convert_to_torch_tensor(sym_buffer0),
         convert_to_torch_tensor(sym_buffer1),
@@ -254,6 +255,9 @@ void dg_mega_moe_m2n_eg(
             : std::nullopt,
         l2_act_scales.has_value()
             ? std::optional<torch::Tensor>(convert_to_torch_tensor(l2_act_scales.value()))
+            : std::nullopt,
+        balance_timestamps.has_value()
+            ? std::optional<torch::Tensor>(convert_to_torch_tensor(balance_timestamps.value()))
             : std::nullopt);
 }
 

@@ -526,6 +526,7 @@ template <
     bool kUseSitu,
     uint32_t kNumLanes,
     bool kUseNVFP4,
+    bool kCollectBalance,
     uint32_t kNumRanks = kNumAGRanks + kNumEGRanks,
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
@@ -570,7 +571,8 @@ sm100_mega_moe_m2n_eg_impl(
                                    const uint32_t num_layers,
                                    const float* __restrict__ l1_alphas,
                                    const float* __restrict__ l2_alphas,
-                                   const float* __restrict__ l2_act_scales) {
+                                   const float* __restrict__ l2_act_scales,
+                                   int64_t* __restrict__ balance_timestamps) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
     using Allocator = cute::TMEM::Allocator2Sm;
@@ -921,6 +923,12 @@ sm100_mega_moe_m2n_eg_impl(
         // in parallel over experts. Reuse the existing CTA scheduler barrier
         // so the pull and scheduler warps read the same shared counts.
         if (warp_idx == 0) {
+            if constexpr (kCollectBalance) {
+                if (sm_idx == 0 and lane_idx == 0)
+                    asm volatile("mov.u64 %0, %%globaltimer;"
+                                 : "=l"(balance_timestamps[(lane_i * num_layers + layer_i) * 2])
+                                 :: "memory");
+            }
             for (uint32_t src = lane_idx; src < kNumAGRanks; src += 32) {
                 const auto ready = workspace.get_dispatch_ready_ptr(src);
                 comm::wait_until(
@@ -928,6 +936,12 @@ sm100_mega_moe_m2n_eg_impl(
                     [=]() { printf("M2N dispatch timeout: EG rank=%u AG rank=%u\n", sym_buffer.rank_idx, src); });
             }
             __syncwarp();
+            if constexpr (kCollectBalance) {
+                if (sm_idx == 0 and lane_idx == 0)
+                    asm volatile("mov.u64 %0, %%globaltimer;"
+                                 : "=l"(balance_timestamps[(lane_i * num_layers + layer_i) * 2 + 1])
+                                 :: "memory");
+            }
             #pragma unroll
             for (uint32_t expert = lane_idx; expert < kNumExpertsPerRank; expert += 32) {
                 uint32_t count = 0;
