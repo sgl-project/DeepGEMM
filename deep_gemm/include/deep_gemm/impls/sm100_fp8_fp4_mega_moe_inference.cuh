@@ -1357,6 +1357,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 const auto num_expected_blocks = (SHARED_L2_SHAPE_K / BLOCK_N) * 2;
                 while (ptx::ld_acq(ptr) != num_expected_blocks);
                 asm volatile("fence.proxy.async.global;" ::: "memory");
+            } else if (deps_checked) {
+                // The scheduler waited for this task's inputs (L1 tokens, or every L1 N block of an L2 task):
+                // this warp still orders its TMA loads after them
+                asm volatile("fence.proxy.async.global;" ::: "memory");
             }
 
             // A 16-row MMA tile: each CTA reads only its 8 rows
@@ -2875,6 +2879,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
         const auto grid_idx = ptx::get_grid_idx() + 1;
 
+        // NOTES: a one-rank group skips the peer waits of the combine and, with them, their fence
+        if constexpr (kNumRanks == 1)
+            asm volatile("fence.proxy.async.global;" ::: "memory");
+
         // trtllm-gen numerics, small calls: slot `s` goes to accumulator `s % 4`, reduced as `((a0 + a1) + a2) + a3`
         uint32_t num_combine_token_chunks = num_tokens * kNumChunks;
         if constexpr (kNumSplit4CombineMaxTokens > 0) {
@@ -2900,9 +2908,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     const auto peer_ready_ptr = workspace.get_combine_ready_grid_idx_ptr(
                         is_routed ? static_cast<uint32_t>(stored_topk_slot_idx) / kNumExpertsPerRank : 0);
                     // NOTES: a one-rank group publishes no readiness word, its rows were written before the grid sync above
-                    if constexpr (kNumRanks > 1)
-                    comm::wait_until([&]() { return __all_sync(0xffffffff, not is_routed or ptx::ld_acq_sys(peer_ready_ptr) == grid_idx); },
-                                     [&]() { printf("DeepGEMM combine peers timeout: rank=%u, token=%u\n", sym_buffer.rank_idx, token_idx); });
+                    if constexpr (kNumRanks > 1) {
+                        comm::wait_until([&]() { return __all_sync(0xffffffff, not is_routed or ptx::ld_acq_sys(peer_ready_ptr) == grid_idx); },
+                                         [&]() { printf("DeepGEMM combine peers timeout: rank=%u, token=%u\n", sym_buffer.rank_idx, token_idx); });
+                        asm volatile("fence.proxy.async.global;" ::: "memory");
+                    }
 
                     // NOTES: not `__ldg`, peers write these rows over NVLink
                     uint2 slot_values[kNumTopk];
