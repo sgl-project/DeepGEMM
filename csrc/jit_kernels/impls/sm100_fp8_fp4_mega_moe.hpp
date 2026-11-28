@@ -248,7 +248,7 @@ static void sm100_fp8_fp4_mega_moe(
     // Row-shuffled weights: NVFP4, or packed FP4 under FP8 activations through the SM107 K=64 MMA
     const bool use_shuffled_fp8_fp4 = use_shuffled_weights and mma_kind == MmaKind::MXFP8FP4;
     if (use_shuffled_fp8_fp4) {
-        DG_HOST_ASSERT(config.use_sm107_k64 and config.block_n == 128 and config.block_k == 128);
+        DG_HOST_ASSERT(uses_packed_fp4_weights(config.mainloop) and config.block_n == 128 and config.block_k == 128);
         DG_HOST_ASSERT(hidden % 128 == 0 and intermediate_hidden % 128 == 0);
     } else if (use_shuffled_weights) {
         DG_HOST_ASSERT(mma_kind == MmaKind::NVFP4);
@@ -266,9 +266,7 @@ static void sm100_fp8_fp4_mega_moe(
 
     // SM107 K=64 MMA: routed FP4 weights are loaded packed with 64B swizzle, and the shared expert's activations
     // and FP8 weights are loaded in 64-wide K halves with 64B swizzle
-    const bool use_k64 = config.use_sm107_k64;
-    DG_HOST_ASSERT(not use_k64 or ((not use_shuffled_weights or use_shuffled_fp8_fp4) and
-                                   config.block_k == 128 and to_inner(config.block_k) == 128));
+    const bool use_k64 = uses_packed_fp4_weights(config.mainloop);
     const int routed_weights_swizzle_mode = use_k64 ? 64 : config.swizzle_weights_mode;
     const int shared_block_k_inner = use_k64 ? block_k_inner / 2 : block_k_inner;
     const int shared_acts_swizzle_mode = use_k64 ? 64 : config.swizzle_acts_mode;
@@ -441,7 +439,7 @@ static void __instantiate_kernel() {{
         {}, {}, {}, {}, {},
         {}, {},
         {}, {}, {}, {}, {},
-        {}, {}, {}, {}, {},
+        {}, {}, {}, {},
         {}, {},
         {}, {}
     >);
@@ -474,8 +472,7 @@ static void __instantiate_kernel() {{
     post_expert_norm_weight != nullptr ? "true" : "false",
     to_string(post_norm_eps),
     to_weight_layout_name(weight_layout),
-    config.use_sm107_k64 ? "true" : "false",
-    config.use_sm103_k96 ? "true" : "false",
+    to_mainloop_name(config.mainloop),
     config.use_simt_pull ? "true" : "false",
     config.gran_k,
     broadcast_y ? "true" : "false",
