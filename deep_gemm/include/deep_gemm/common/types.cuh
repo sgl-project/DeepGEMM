@@ -19,6 +19,7 @@ enum class MegaMoEActivation {
     SwiGLUOAI   = 1,
     // Tanh-bounded gate and soft-clipped up
     SiTU        = 2,
+    PowLU3p5    = 3,
 };
 
 // How MegaMoE expert weights and their SFs are stored, per expert. `g{j}` / `u{j}` are the gate / up rows

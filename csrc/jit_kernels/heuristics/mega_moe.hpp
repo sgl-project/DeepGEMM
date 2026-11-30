@@ -189,6 +189,8 @@ static MegaMoEActivation parse_activation(const std::string& activation_str) {
         return MegaMoEActivation::SwiGLU;
     if (activation_str == "swigluoai")
         return MegaMoEActivation::SwiGLUOAI;
+    if (activation_str == "powlu_3p5")
+        return MegaMoEActivation::PowLU3p5;
     DG_HOST_ASSERT(activation_str == "situ");
     return MegaMoEActivation::SiTU;
 }
@@ -198,6 +200,7 @@ static std::string to_activation_name(const MegaMoEActivation& activation) {
         case MegaMoEActivation::SwiGLU:     return "MegaMoEActivation::SwiGLU";
         case MegaMoEActivation::SwiGLUOAI:  return "MegaMoEActivation::SwiGLUOAI";
         case MegaMoEActivation::SiTU:       return "MegaMoEActivation::SiTU";
+        case MegaMoEActivation::PowLU3p5:   return "MegaMoEActivation::PowLU3p5";
     }
     DG_HOST_UNREACHABLE("Unknown activation");
 }
