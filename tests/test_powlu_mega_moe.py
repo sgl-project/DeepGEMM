@@ -1,4 +1,4 @@
-"""Run with torchrun --standalone --nproc-per-node=8 test_maxvl_powlu_mega_moe.py."""
+"""Run with torchrun --standalone --nproc-per-node=8 test_powlu_mega_moe.py."""
 
 import argparse
 import os
