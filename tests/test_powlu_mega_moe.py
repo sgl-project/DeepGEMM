@@ -99,8 +99,17 @@ def main():
         out = torch.empty_like(want)
 
         def run():
-            deep_gemm.fp8_fp4_mega_moe(out, w13, w2, buf, activation="powlu_3p5",
-                                       activation_clamp=limit, fast_math=False)
+            # Omitting both arguments must still select the buffer's PowLU kernel.
+            deep_gemm.fp8_fp4_mega_moe(out, w13, w2, buf, activation_clamp=limit)
+
+        for invalid, expected in (({"activation": "swiglu"}, "does not match buffer"),
+                                  ({"fast_math": True}, "requires fast_math=False")):
+            try:
+                deep_gemm.fp8_fp4_mega_moe(out, w13, w2, buf, **invalid)
+            except ValueError as exc:
+                assert expected in str(exc), str(exc)
+            else:
+                raise AssertionError(f"Unexpectedly accepted {invalid}")
         run()
         # All ranks finish the collective and report mismatches before any rank exits.
         mismatch = (out != want).sum()
