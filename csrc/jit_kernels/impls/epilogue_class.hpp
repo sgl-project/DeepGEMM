@@ -114,7 +114,14 @@ public:
                        "FP8 quantization requires a direct E4M3 output");
         const auto [num_groups, m, n] = get_shape<3>(d);
         DG_HOST_ASSERT(n % 128 == 0 and sfd.device() == d.device());
-        check_sf_layout(sfd, m, num_groups * n, 1, 32, std::nullopt, true, false, torch::kInt);
+        // A 4D `[ceil(m / 128), n_total / 128, 32, 4]` SFD is FlashInfer's 128x4 swizzle
+        if (sfd.dim() == 4) {
+            DG_HOST_ASSERT(sfd.scalar_type() == torch::kInt and sfd.is_contiguous());
+            DG_HOST_ASSERT(sfd.size(0) == ceil_div(m, 128) and sfd.size(1) == num_groups * n / 128 and
+                           sfd.size(2) == 32 and sfd.size(3) == 4);
+        } else {
+            check_sf_layout(sfd, m, num_groups * n, 1, 32, std::nullopt, true, false, torch::kInt);
+        }
     }
 
     std::optional<torch::Tensor> output_sfd() const override { return sfd; }
