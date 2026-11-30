@@ -174,6 +174,181 @@ def test_hc_prenorm_gemm_nonzero_tmem_base() -> None:
             deep_gemm._C.init(str(library_root), '')
 
 
+def _radix4_reduce(partials: torch.Tensor) -> torch.Tensor:
+    cur = partials
+    while cur.shape[0] > 1:
+        n = cur.shape[0]
+        groups = []
+        for g in range(0, n, 4):
+            acc = torch.zeros_like(cur[0])
+            for i in range(4):
+                acc = acc + cur[g + i]
+            groups.append(acc)
+        cur = torch.stack(groups, dim=0)
+    return cur[0]
+
+
+def _hc_prenorm_num_leaves(k: int) -> int:
+    num_blocks = k // 64
+    for cand in (64, 16, 4, 1):
+        if num_blocks % cand == 0:
+            return cand
+    return 1
+
+
+@test_filter(lambda: get_arch_major() == 10)
+def test_bf16x2_hc_prenorm_gemm() -> None:
+    print('Testing batch-invariant BF16x2 hyperconnection prenorm GEMM:')
+    # Empty M is a no-op.
+    empty_a = torch.empty((0, 16384), dtype=torch.bfloat16, device='cuda')
+    empty_b = torch.empty((24, 16384), dtype=torch.float, device='cuda')
+    empty_d = torch.empty((0, 24), dtype=torch.float, device='cuda')
+    empty_s = torch.empty((0,), dtype=torch.float, device='cuda')
+    deep_gemm.bf16x2_hc_prenorm_gemm(empty_a, empty_b, empty_d, empty_s)
+
+    for n, k in [(24, 28672), (24, 20480), (24, 16384), (24, 14336), (16, 7680), (32, 7168), (8, 128), (24, 64)]:
+        num_leaves = _hc_prenorm_num_leaves(k)
+        splits = [s for s in (1, 4, 16, 64) if s <= num_leaves]
+        b = (torch.randn((n, k), dtype=torch.float, device='cuda') * 0.02).contiguous()
+
+        for m in (13, 137, 4096):
+            a = torch.randn((m, k), dtype=torch.bfloat16, device='cuda')
+            d_ref = torch.empty((m, n), dtype=torch.float, device='cuda')
+            s_ref = torch.empty((m,), dtype=torch.float, device='cuda')
+            deep_gemm.bf16x2_hc_prenorm_gemm(a, b, d_ref, s_ref)
+
+            fp64_d = (a.double() @ b.double().T).float()
+            fp64_s = a.double().square().sum(-1).float()
+            diff_d = calc_diff(d_ref, fp64_d)
+            diff_s = calc_diff(s_ref, fp64_s)
+            assert diff_d < 1e-8 and diff_s < 1e-11, f'{m=}, {n=}, {k=}, {diff_d=:.3e}, {diff_s=:.3e}'
+
+            for num_splits in splits:
+                d = torch.empty((num_splits, m, n), dtype=torch.float, device='cuda')
+                s = torch.empty((num_splits, m), dtype=torch.float, device='cuda')
+                deep_gemm.bf16x2_hc_prenorm_gemm(a, b, d, s, num_splits=num_splits)
+                red_d = _radix4_reduce(d)
+                red_s = _radix4_reduce(s)
+                assert torch.equal(red_d, d_ref), f'split d mismatch: {m=}, {n=}, {k=}, {num_splits=}'
+                assert torch.equal(red_s, s_ref), f'split s mismatch: {m=}, {n=}, {k=}, {num_splits=}'
+
+        # Bitwise invariance across padded M buckets, trailing rows, and BLOCK_M in {64, 128}.
+        real = 26
+        a_real = torch.randn((real, k), dtype=torch.bfloat16, device='cuda')
+        d_real = torch.empty((real, n), dtype=torch.float, device='cuda')
+        s_real = torch.empty((real,), dtype=torch.float, device='cuda')
+        deep_gemm.bf16x2_hc_prenorm_gemm(a_real, b, d_real, s_real)
+
+        for padded, num_splits, block_m in [
+            (64, min(64, num_leaves), '64'),
+            (384, min(16, num_leaves), '128'),
+            (416, min(16, num_leaves), '64'),
+            (1024, min(4, num_leaves), '128'),
+            (4096, 1, '128'),
+        ]:
+            os.environ['DG_HC_PRENORM_BLOCK_M'] = block_m
+            try:
+                for random_tail in (False, True):
+                    a_pad = torch.randn((padded, k), dtype=torch.bfloat16, device='cuda') if random_tail else \
+                        torch.zeros((padded, k), dtype=torch.bfloat16, device='cuda')
+                    a_pad[:real] = a_real
+                    d_pad = torch.empty((num_splits, padded, n), dtype=torch.float, device='cuda')
+                    s_pad = torch.empty((num_splits, padded), dtype=torch.float, device='cuda')
+                    deep_gemm.bf16x2_hc_prenorm_gemm(a_pad, b, d_pad, s_pad, num_splits=num_splits)
+                    assert torch.equal(_radix4_reduce(d_pad)[:real], d_real), (
+                        f'pad d mismatch: {n=}, {k=}, {padded=}, {num_splits=}, {block_m=}, {random_tail=}'
+                    )
+                    assert torch.equal(_radix4_reduce(s_pad)[:real], s_real), (
+                        f'pad s mismatch: {n=}, {k=}, {padded=}, {num_splits=}, {block_m=}, {random_tail=}'
+                    )
+            finally:
+                del os.environ['DG_HC_PRENORM_BLOCK_M']
+
+        if n == 24 and k in (16384, 28672):
+            for m, num_splits in [(1, 64), (64, 64), (384, 16), (4096, 4), (8192, 1)]:
+                a = torch.randn((m, k), dtype=torch.bfloat16, device='cuda')
+                d = torch.empty((num_splits, m, n), dtype=torch.float, device='cuda')
+                s = torch.empty((num_splits, m), dtype=torch.float, device='cuda')
+                t = bench_kineto(
+                    lambda: deep_gemm.bf16x2_hc_prenorm_gemm(a, b, d, s, num_splits=num_splits),
+                    'bf16x2_hc_prenorm_gemm',
+                    suppress_kineto_output=True,
+                )
+                print(f' > Perf (m={m:5}, n={n:2}, k={k:5}, num_splits={num_splits:2}): '
+                      f'{t * 1e6:5.1f} us | '
+                      f'{count_bytes(a, b, d, s) / 1e9 / t:4.0f} GB/s')
+    print()
+
+
+@test_filter(lambda: get_arch_major() == 10)
+def test_bf16x2_hc_prenorm_gemm_nonzero_tmem_base() -> None:
+    library_root = Path(deep_gemm.__file__).resolve().parent
+    with tempfile.TemporaryDirectory() as directory:
+        include = Path(directory) / 'include'
+        shutil.copytree(library_root / 'include', include, symlinks=True)
+        header = include / 'deep_gemm/impls/sm100_bf16x2_hc_prenorm_gemm.cuh'
+        source = header.read_text()
+        allocation = '        ptx::Allocator1Sm().allocate(kNumTmemCols, tmem_ptr_in_smem);\n'
+        assert source.count(allocation) == 1
+        source = source.replace(
+            allocation,
+            '        ptx::Allocator1Sm().allocate(128, &reserved_tmem_base);\n' +
+            allocation +
+            '        ptx::Allocator1Sm().release_allocation_lock();\n',
+        )
+        tmem_decl = '    const auto warp_idx = cutlass::canonical_warp_idx_sync();\n'
+        assert source.count(tmem_decl) == 1
+        source = source.replace(tmem_decl, '    __shared__ uint32_t reserved_tmem_base;\n' + tmem_decl)
+        sync_marker = '    __syncthreads();\n    const uint32_t tmem_base = *tmem_ptr_in_smem;\n'
+        assert source.count(sync_marker) == 1
+        source = source.replace(sync_marker, sync_marker + '    DG_DEVICE_ASSERT(tmem_base != 0);\n')
+        free_1 = '            if (warp_idx == 1)\n                ptx::Allocator1Sm().free(tmem_base, kNumTmemCols);\n'
+        free_2 = '            ptx::Allocator1Sm().free(tmem_base, kNumTmemCols);\n'
+        assert source.count(free_1) == 1 and source.count(free_2) == 2
+        source = source.replace(
+            free_1,
+            '            if (warp_idx == 1) {\n'
+            '                ptx::Allocator1Sm().free(reserved_tmem_base, 128);\n'
+            '                ptx::Allocator1Sm().free(tmem_base, kNumTmemCols);\n'
+            '            }\n',
+            1,
+        )
+        source = source.replace(
+            '        if (warp_idx == 2) {\n'
+            '            ptx::tcgen05_after_thread_sync();\n'
+            '            ptx::Allocator1Sm().free(tmem_base, kNumTmemCols);\n'
+            '        }\n',
+            '        if (warp_idx == 2) {\n'
+            '            ptx::tcgen05_after_thread_sync();\n'
+            '            ptx::Allocator1Sm().free(reserved_tmem_base, 128);\n'
+            '            ptx::Allocator1Sm().free(tmem_base, kNumTmemCols);\n'
+            '        }\n',
+            1,
+        )
+        header.write_text(source)
+        torch.cuda.synchronize()
+        deep_gemm._C.init(directory, '')
+        try:
+            n, k = 24, 7168
+            b = (torch.randn((n, k), dtype=torch.float, device='cuda') * 0.02).contiguous()
+            for m in (13, 137):
+                a = torch.randn((m, k), dtype=torch.bfloat16, device='cuda')
+                # Covers both 384-thread (num_splits=1, kR4Levels=2) and 256-thread (num_splits=16, kR4Levels=0).
+                d1 = torch.empty((m, n), dtype=torch.float, device='cuda')
+                s1 = torch.empty((m,), dtype=torch.float, device='cuda')
+                deep_gemm.bf16x2_hc_prenorm_gemm(a, b, d1, s1)
+                d16 = torch.empty((16, m, n), dtype=torch.float, device='cuda')
+                s16 = torch.empty((16, m), dtype=torch.float, device='cuda')
+                deep_gemm.bf16x2_hc_prenorm_gemm(a, b, d16, s16, num_splits=16)
+                assert torch.equal(_radix4_reduce(d16), d1)
+                assert torch.equal(_radix4_reduce(s16), s1)
+                fp64_d = (a.double() @ b.double().T).float()
+                assert calc_diff(d1, fp64_d) < 1e-8
+            print('Nonzero TMEM base BF16x2 HC-prenorm GEMM passed')
+        finally:
+            deep_gemm._C.init(str(library_root), '')
+
+
 if __name__ == '__main__':
     torch.manual_seed(0)
     random.seed(0)
@@ -184,3 +359,5 @@ if __name__ == '__main__':
     test_hc_prenorm_gemm()
     test_hc_prenorm_gemm_dual()
     test_hc_prenorm_gemm_nonzero_tmem_base()
+    test_bf16x2_hc_prenorm_gemm()
+    test_bf16x2_hc_prenorm_gemm_nonzero_tmem_base()
