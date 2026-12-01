@@ -12,6 +12,7 @@
 #include <deep_gemm/layout/mega_moe_inference.cuh>
 #include <deep_gemm/mma/sm100.cuh>
 #include <deep_gemm/scheduler/mega_moe/inference.cuh>
+#include <deep_gemm/ptx/math.cuh>
 #include <deep_gemm/ptx/tcgen05.cuh>
 #include <deep_gemm/ptx/tma.cuh>
 #include <deep_gemm/ptx/utils.cuh>
@@ -2250,13 +2251,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             // Clamp (SwiGLU-with-limit only; SiTU soft-clips below)
                             if constexpr (not kUseSitu and kActivationClamp != cute::numeric_limits<float>::infinity()) {
                                 bf16_gate = __hmin2(bf16_gate, {kActivationClamp, kActivationClamp});
-                                bf16_up = __hmax2(bf16_up, {-kActivationClamp, -kActivationClamp});
-                                bf16_up = __hmin2(bf16_up, {kActivationClamp, kActivationClamp});
+                                bf16_up = ptx::clamp_bf16x2_no_nan(bf16_up, {kActivationClamp, kActivationClamp});
                             }
 
                             constexpr bool kIsOAISwiGLU = kSwiGLUAlpha != 0.0f;
-                            auto gate = __bfloat1622float2(bf16_gate);
-                            auto up = __bfloat1622float2(bf16_up);
+                            auto gate = ptx::cvt_bf16x2_to_fp32x2(bf16_gate);
+                            auto up = ptx::cvt_bf16x2_to_fp32x2(bf16_up);
                             if constexpr (kUseSitu) {
                                 // Tanh-bounded gate and soft-clipped up branch.
                                 gate = sm100_fp8_fp4_mega_moe_situ_gate<kFastMath, kSituBeta, kSituLinearBeta>(gate);
@@ -2265,9 +2265,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 // SwiGLU: silu(gate) * up
                                 const auto sigmoid_in = kIsOAISwiGLU ?
                                     __fmul2_rn(gate, {kSwiGLUAlpha, kSwiGLUAlpha}) : gate;
-                                const auto neg_gate_exp = make_float2(
-                                    kFastMath ? __expf(-sigmoid_in.x) : expf(-sigmoid_in.x),
-                                    kFastMath ? __expf(-sigmoid_in.y) : expf(-sigmoid_in.y));
+                                const auto neg_gate_exp = kFastMath ?
+                                    math::fast_exp_ftz(make_float2(-sigmoid_in.x, -sigmoid_in.y)) :
+                                    make_float2(expf(-sigmoid_in.x), expf(-sigmoid_in.y));
                                 const auto denom = __fadd2_rn({1.0f, 1.0f}, neg_gate_exp);
                                 float2 sig;
                                 if constexpr (kFastMath) {
