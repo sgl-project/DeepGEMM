@@ -2,7 +2,6 @@
 
 import argparse
 import os
-import statistics
 
 import torch
 import torch.distributed as dist
@@ -115,35 +114,10 @@ def main():
         mismatch = (out != want).sum()
         dist.all_reduce(mismatch)
         if mismatch.item():
-            if world == 1:
-                print("buffer", buf.x.dtype, "input", x[2, 32:40].tolist(),
-                      "routes", routes[2].tolist(), "result", out[2, 32:40].tolist(),
-                      "reference", want[2, 32:40].tolist(), flush=True)
-                for probe_slot in (0, 1):
-                    probe_ids = torch.full_like(routes, -1)
-                    probe_ids[:, 0] = probe_slot
-                    ones = torch.ones_like(weights)
-                    buf.topk_idx[:args.rows].copy_(probe_ids)
-                    buf.topk_weights[:args.rows].copy_(ones)
-                    run()
-                    expected = reference(x, probe_ids, ones, limit)
-                    print("expert", probe_slot, "out", out[2, 32:40].tolist(),
-                          "expected", expected[2, 32:40].tolist(), flush=True)
             raise AssertionError(f"limit={limit} mismatches={mismatch.item()} local_max={(out-want).abs().max().item()}")
-        times = []
-        for _ in range(5):
-            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            start.record()
-            run()
-            end.record()
-            end.synchronize()
-            times.append(start.elapsed_time(end))
-        per_rank = torch.tensor(statistics.median(times), device="cuda")
-        dist.all_reduce(per_rank, op=dist.ReduceOp.MAX)
         if rank == 0:
             print(f"PASS ranks={world} E={args.experts} H={args.hidden} I={args.intermediate} "
-                  f"rows={args.rows} clamp={limit} idle_source={idle and world>1} mismatches=0 "
-                  f"max_rank_median_ms={per_rank.item():.3f}", flush=True)
+                  f"rows={args.rows} clamp={limit} idle_source={idle and world>1} mismatches=0", flush=True)
     dist.barrier()
     buf.destroy()
     dist.destroy_process_group()

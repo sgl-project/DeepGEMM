@@ -258,11 +258,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr bool kUseInterleavedWeights = kWeightLayout == MegaMoEWeightLayout::GateUpInterleaved or kUseUpGateBlock16;
     constexpr bool kUseSitu = kActivation == MegaMoEActivation::SiTU;
     constexpr bool kUsePowLU = kActivation == MegaMoEActivation::PowLU3p5;
-    if constexpr (kUsePowLU) {
-        // Pre-dispatch can programmatically release this launch before its
-        // writes to quantized inputs and routing are visible.
-        asm volatile("griddepcontrol.wait;" ::: "memory");
-    }
     constexpr float kSwiGLUAlpha = kActivation == MegaMoEActivation::SwiGLUOAI ? 1.702f : 0.0f;
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
 
