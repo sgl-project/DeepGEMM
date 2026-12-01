@@ -130,7 +130,7 @@ static MegaMoEArchPolicy get_mega_moe_arch_policy(
             const bool small_stores = use_k96 and block_m == 192 and not has_tile_override;
             return {use_k96 ? MegaMoEMainloop::SM103UltraK96 : MegaMoEMainloop::Default,
                     small_stores ? 32 : store_block_m_l1, small_stores ? 8 : store_block_m_l2,
-                    simt_pull(false), SM100ArchSpec::smem_capacity};
+                    simt_pull(mma_kind == MmaKind::NVFP4 and block_m <= 128), SM100ArchSpec::smem_capacity};
         }
         case SM10xArch::SM100:
             return {MegaMoEMainloop::Default, store_block_m_l1, store_block_m_l2, simt_pull(false), SM100ArchSpec::smem_capacity};
