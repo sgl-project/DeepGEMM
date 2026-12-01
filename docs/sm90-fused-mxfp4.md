@@ -69,6 +69,14 @@ covering the active row count on **every** rank; omitting it uses capacity.
 A rank's row count cannot by itself establish a valid peer bound. All ranks
 must use compatible allocation and schedule parameters.
 
+The transform validates the processed relative scale offsets once at load
+time: every offset must be in `[1, 12]`. Raw checkpoint UE8M0 exponents are
+not valid processed offsets. If you load or concatenate processed triples
+yourself, call `deep_gemm.mega.mxfp4.validate_mxfp4_mega_moe_weights(w1, w2)`
+once afterward, before inference or Graph capture. Keep the prepared weights
+immutable during inference. Launch wrappers only validate metadata; they do
+not read scale values or synchronize the GPU on every call.
+
 ## Optional expanded-weight reuse
 
 Large-M calls can expand each local expert once before MegaMoE, then reuse its

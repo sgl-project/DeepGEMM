@@ -382,7 +382,7 @@ static std::tuple<int, int, int, bool> get_block_mn_config_sm90_fused(
     // The split-N decode tile's post-SwiGLU output (BLOCK_N / 2 columns) must be exactly one L2 activation-SF group (kernel
     // static_assert): with the per-128 SF only the 256-wide tile qualifies; the 128-wide tile is reserved for the per-64 recipe.
     // The 2-CTA cluster pairs adjacent N blocks, so both N block counts must be even at the chosen
-    // BLOCK_N (scheduler/mega_moe.cuh kNumL1BlockNs/kNumL2BlockNs): 256-wide needs multiples of 512.
+    // BLOCK_N (scheduler/mega_moe/inference.cuh kNumL1BlockNs/kNumL2BlockNs): 256-wide needs multiples of 512.
     const bool decode_tile_n_256_fits = (2 * intermediate_hidden) % 512 == 0 and hidden % 512 == 0;
     // diagnostic override (default -1 = heuristic): DG_SM90_FUSED_SWAP_AB=1 forces the swapAB decode tile where it is legal
     // (split-N decode path, per-64 L2 act SF), 0 forbids it

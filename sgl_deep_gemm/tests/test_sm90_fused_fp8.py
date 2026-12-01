@@ -12,11 +12,19 @@ def worker(local_rank, nr, args):
     factory = deep_gemm.get_symm_buffer_for_sm90_mega_moe
     if args.fused:
         def fused_factory(*a, **kw):
-            return factory(*a, **kw, fused=True)
+            return factory(*a, **kw, fused=True,
+                           num_experts_per_wave=args.experts_per_wave)
         deep_gemm.get_symm_buffer_for_mega_moe = fused_factory
+    if args.bound:
+        launch = deep_gemm.fp8_mega_moe
+
+        def bounded_launch(y, *a, **kw):
+            return launch(y, *a, **kw, num_tokens_bound=y.size(0))
+
+        deep_gemm.fp8_mega_moe = bounded_launch
     for m in args.m:
         for fm in (True, False):
-            cfg = dict(num_max_tokens_per_rank=max(m, 128), num_tokens=m,
+            cfg = dict(num_max_tokens_per_rank=max(m, args.capacity, 128), num_tokens=m,
                        hidden=args.hidden, intermediate_hidden=args.ih,
                        num_experts=args.experts_per_rank * nr, num_topk=6,
                        fast_math=fm, num_repeated_launches=1,
@@ -36,5 +44,8 @@ if __name__ == '__main__':
     p.add_argument('--ih', type=int, default=2048)
     p.add_argument('--experts-per-rank', type=int, default=32)
     p.add_argument('--fused', action='store_true')
+    p.add_argument('--capacity', type=int, default=128)
+    p.add_argument('--bound', action='store_true')
+    p.add_argument('--experts-per-wave', type=int, default=None)
     args = p.parse_args()
     torch.multiprocessing.spawn(worker, args=(args.np, args), nprocs=args.np)

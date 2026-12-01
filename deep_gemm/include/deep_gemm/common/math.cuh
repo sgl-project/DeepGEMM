@@ -89,6 +89,7 @@ CUTLASS_HOST_DEVICE float fast_rcp(const float& x) {
     return ret;
 }
 
+#if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
 // Approximate exp with FTZ; subnormal outputs disappear in the sigmoid's FP32 `1 + exp`.
 CUTLASS_HOST_DEVICE float2 fast_exp_ftz(const float2& x) {
     const auto scaled = mul2(x, make_float2(1.4426950408889634f, 1.4426950408889634f));
@@ -97,6 +98,7 @@ CUTLASS_HOST_DEVICE float2 fast_exp_ftz(const float2& x) {
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(ret.y) : "f"(scaled.y));
     return ret;
 }
+#endif
 
 /// Casting
 template <typename old_t>

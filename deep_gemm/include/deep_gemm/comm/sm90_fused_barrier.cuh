@@ -7,7 +7,7 @@
 #include <deep_gemm/comm/barrier_with_timeout_policy.cuh>
 #include <deep_gemm/ptx/ld_st.cuh>
 #include <deep_gemm/layout/sym_buffer.cuh>
-#include <deep_gemm/layout/mega_moe.cuh>
+#include <deep_gemm/layout/mega_moe_inference.cuh>
 
 namespace deep_gemm::comm::sm90_fused {
 

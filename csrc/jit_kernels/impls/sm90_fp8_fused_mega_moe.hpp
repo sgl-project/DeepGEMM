@@ -9,7 +9,7 @@
 #include "../../utils/exception.hpp"
 #include "runtime_utils.hpp"
 
-#include <deep_gemm/layout/mega_moe.cuh>
+#include <deep_gemm/layout/mega_moe_inference.cuh>
 #include <deep_gemm/layout/sm90_fused_mega_moe.cuh>
 #include <deep_gemm/layout/sym_buffer.cuh>
 

@@ -18,7 +18,7 @@
 #include <deep_gemm/common/utils.cuh>
 #include <deep_gemm/comm/sm90_fused_barrier.cuh>
 #include <deep_gemm/layout/sym_buffer.cuh>
-#include <deep_gemm/layout/mega_moe.cuh>
+#include <deep_gemm/layout/mega_moe_inference.cuh>
 #include <deep_gemm/layout/sm90_fused_mega_moe.cuh>
 #include <deep_gemm/mma/sm90.cuh>
 #include <deep_gemm/scheduler/sm90_fused_mega_moe.cuh>
@@ -1088,6 +1088,10 @@ sm90_fp8_fused_mega_moe_impl(void* y,
         uint32_t expert_pool_block_offset = 0;
 
         constexpr uint32_t kNumGlobalWarps = kNumSMs * kNumDispatchWarps;
+        // A dispatch warp may need a reused ring slot before its first-row
+        // publication. Wake the deferred B loader before waiting on that slot.
+        constexpr bool kBFDSlotWait = kBFillDefer and kNumRingBlocks <= math::constexpr_min(
+            2 * kNumGlobalWarps - 1, (2 * kNumGlobalWarps - 1) / BLOCK_M + kNumExpertsPerRank - 1);
         for (uint32_t token_idx = sm_idx * kNumDispatchWarps + warp_idx; ; token_idx += kNumGlobalWarps) {
                 int old_expert_idx = current_expert_idx;
                 while (token_idx >= expert_end_idx) {
@@ -1183,6 +1187,12 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                                 } else if (pending_arrival_ptr != nullptr) {
                                     ptx::red_add_rel(pending_arrival_ptr, pending_arrival_add);
                                     pending_arrival_ptr = nullptr;
+                                }
+                                if constexpr (kBFDSlotWait) {
+                                    if (not bfd_signalled) {
+                                        ptx::red_release_cta_shared_add(smem_ec_gs_old, 1u);
+                                        bfd_signalled = true;
+                                    }
                                 }
                             }
                             trace_dispatch(6, pool_block_idx);   // RING_SLOT_WAIT_START (aux = pool block)

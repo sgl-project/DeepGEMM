@@ -414,7 +414,7 @@ def transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90(
 
     if layout == 'tiled':
         l1_w, l2_w = _tile_mxfp4_weights_for_sm90(l1_w), _tile_mxfp4_weights_for_sm90(l2_w.contiguous())
-    return (
+    processed = (
         l1_w,
         l1_sf,
         l1_secondary,
@@ -423,6 +423,29 @@ def transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90(
         l2_sf.contiguous(),
         l2_secondary,
     )
+    validate_mxfp4_mega_moe_weights(*processed)
+    return processed
+
+
+def validate_mxfp4_mega_moe_weights(
+    l1_weights: MXFP4ProcessedWeights,
+    l2_weights: MXFP4ProcessedWeights,
+) -> None:
+    """Validate prepared weights once, before inference or Graph capture.
+
+    The transform calls this automatically. Call it again after loading or
+    assembling processed triples yourself. The relative scale offsets must
+    be in [1, 12]; raw checkpoint UE8M0 exponents are not kernel-ready scales.
+    This check reads scale values and may synchronize CUDA. Launch wrappers
+    perform only metadata checks and trust the prepared weights to be immutable.
+    """
+    _validate_processed_mxfp4_kernel_weights(l1_weights, l2_weights)
+    for weights, name in ((l1_weights, 'L1'), (l2_weights, 'L2')):
+        sf = weights[1]
+        _require(
+            bool(((sf >= 1) & (sf <= 12)).all().item()),
+            f'{name} processed MXFP4 scale offsets must be in [1, 12]; '
+            'transform raw checkpoint UE8M0 scales before use')
 
 
 def _validate_processed_mxfp4_kernel_weights(

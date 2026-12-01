@@ -66,6 +66,30 @@ class MXFP4WeightContracts(unittest.TestCase):
             with self.subTest(codes=codes), self.assertRaises(ValueError):
                 mxfp4._process_mxfp4_e8m0(weight, scales)
 
+    def test_processed_scale_offsets(self):
+        l1 = (
+            torch.zeros((1, 512, 256), dtype=torch.int8),
+            torch.ones((1, 512, 16), dtype=torch.uint8),
+            torch.ones(1),
+        )
+        l2 = (
+            torch.zeros((1, 512, 128), dtype=torch.int8),
+            torch.full((1, 512, 8), 12, dtype=torch.uint8),
+            torch.ones(1),
+        )
+        mxfp4.validate_mxfp4_mega_moe_weights(l1, l2)
+        for index in (0, 1):
+            for value in (0, 13, 127, 255):
+                weights = [l1, l2]
+                packed, sf, secondary = weights[index]
+                sf = sf.clone()
+                sf.flatten()[0] = value
+                weights[index] = (packed, sf, secondary)
+                with self.subTest(layer=index, offset=value), self.assertRaisesRegex(
+                    ValueError, r'scale offsets must be in \[1, 12\]'
+                ):
+                    mxfp4.validate_mxfp4_mega_moe_weights(*weights)
+
 
 if __name__ == '__main__':
     unittest.main()
