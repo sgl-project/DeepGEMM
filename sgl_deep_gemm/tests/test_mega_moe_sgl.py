@@ -10,7 +10,7 @@ import deep_gemm
 from deep_gemm.utils import (per_token_cast_to_fp4, per_token_cast_to_fp8, per_token_cast_to_nvfp4,
                              transform_ue4m3_sf_into_required_layout)
 from deep_gemm.utils.dist import dist_print, init_dist, uneven_all_gather
-from deep_gemm.testing import bench_kineto
+from deep_gemm.testing import bench_kineto, calc_diff
 
 
 def import_baseline():
@@ -225,19 +225,25 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             # Combine
             return ep_buffer.combine(l2_y, handle=handle)[0], cumulative_local_expert_recv_stats_baseline
 
-    # Check correctness (must be bitwise identical).
+    # Check correctness (bitwise identical, except where noted below).
     num_correctness_tests = 1 if args.num_correctness_tests is None else args.num_correctness_tests
-    can_compare_bitwise = is_bf16xbf16 or args.mma_type == 'fp8xfp4'
-    if is_legacy_loaded and num_correctness_tests > 0 and not can_compare_bitwise:
-        dist_print(f'Skipping bitwise correctness vs legacy baseline (FP8-acts only, '
+    can_compare_baseline = is_bf16xbf16 or args.mma_type == 'fp8xfp4'
+    # SM107's packed K=64 FP8xFP4 MMA sums K in a different order than the K=32 grouped GEMM baseline
+    allow_ulp_diff = args.mma_type == 'fp8xfp4' and torch.cuda.get_device_capability() == (10, 7)
+    if is_legacy_loaded and num_correctness_tests > 0 and not can_compare_baseline:
+        dist_print(f'Skipping correctness vs legacy baseline (FP8-acts only, '
                    f'undefined for `{args.mma_type}`)', once_in_node=True)
     # noinspection PyBroadException
-    if is_legacy_loaded and num_correctness_tests > 0 and can_compare_bitwise:
+    if is_legacy_loaded and num_correctness_tests > 0 and can_compare_baseline:
         dist_print('Running correctness tests:', once_in_node=True)
         for i in range(num_correctness_tests):
             create_inputs()
             for fused_result, baseline_result in zip(run_fused(), run_baseline()):
-                assert torch.equal(fused_result, baseline_result)
+                if allow_ulp_diff and fused_result.is_floating_point():
+                    diff = calc_diff(fused_result, baseline_result)
+                    assert diff < 1e-8, f'calc_diff={diff}'
+                else:
+                    assert torch.equal(fused_result, baseline_result)
             if (i + 1) % 100 == 0 or i == num_correctness_tests - 1:
                 dist_print(f' > Correctness test #{i + 1}/{num_correctness_tests} passed', once_in_node=True)
         dist_print(once_in_node=True)

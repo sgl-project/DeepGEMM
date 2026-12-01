@@ -195,6 +195,9 @@ try:
     def tf32_hc_prenorm_gemm_dual(a, b, b2, d, d2, sqr_sum, num_splits=None):
         _C.tf32_hc_prenorm_gemm_dual(a, b, b2, d, d2, sqr_sum, num_splits)
 
+    def bf16x2_hc_prenorm_gemm(a, b, d, sqr_sum, num_splits=None):
+        _C.bf16x2_hc_prenorm_gemm(a, b, d, sqr_sum, num_splits)
+
     def transform_sf_into_required_layout(sf, mn, k, recipe, num_groups=None, is_sfa=None, disable_ue8m0_cast=False, psum_layout=None):
         (recipe_a, recipe_b, recipe_c) = recipe if len(recipe) == 3 else (recipe[0], recipe[1], None)
         return _C.transform_sf_into_required_layout(sf, mn, k, recipe_a, recipe_b, recipe_c, num_groups, is_sfa, disable_ue8m0_cast, psum_layout)
@@ -508,6 +511,15 @@ from . import testing
 from . import utils
 from .utils import *
 
+# Upstream `*_inference` names
+SymmetricBuffer = SymmBuffer
+MegaMoEInferenceSymmetricBuffer = SymmBuffer
+get_symm_buffer_for_mega_moe_inference = get_symm_buffer_for_mega_moe
+transform_weights_for_mega_moe_inference = transform_weights_for_mega_moe
+fp8_fp4_mega_moe_inference = fp8_fp4_mega_moe
+bf16_mega_moe_inference = bf16_mega_moe
+get_block_m_for_mega_moe_inference = get_block_m_for_mega_moe
+
 # Legacy Triton kernels remain available from the source package.
 try:
     from . import legacy
@@ -520,4 +532,4 @@ _C.init(os.path.dirname(os.path.abspath(__file__)), os.environ.get('CUDA_HOME', 
 # Release handles and workspaces while Python, PyTorch and CUDA are still available.
 atexit.register(shutdown)
 
-__version__ = '2.8.2'
+__version__ = '2.9.4'

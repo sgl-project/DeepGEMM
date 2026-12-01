@@ -3,6 +3,7 @@
 #include "../utils/compatibility.hpp"
 
 #include "../jit_kernels/impls/sm90_tf32_hc_prenorm_gemm.hpp"
+#include "../jit_kernels/impls/sm100_bf16x2_hc_prenorm_gemm.hpp"
 #include "../jit_kernels/impls/sm100_tf32_hc_prenorm_gemm.hpp"
 #include "../jit_kernels/impls/sm120_tf32_hc_prenorm_gemm.hpp"
 
@@ -36,7 +37,7 @@ static std::tuple<int, int, int> check_hc_prenorm_args(const torch::Tensor& a,
         DG_HOST_ASSERT(m == m_ and m == m__ and n == n_ and k == k_);
     }
     DG_HOST_ASSERT(n > 0 and k > 0);
-    DG_HOST_ASSERT(a.scalar_type() == torch::kBFloat16);
+    DG_HOST_ASSERT(a.scalar_type() == torch::kBFloat16 or a.scalar_type() == torch::kFloat);
     DG_HOST_ASSERT(b.scalar_type() == torch::kFloat);
     DG_HOST_ASSERT(d.scalar_type() == torch::kFloat);
     DG_HOST_ASSERT(sqr_sum.scalar_type() == torch::kFloat);
@@ -57,8 +58,10 @@ static void tf32_hc_prenorm_gemm(const torch::Tensor& a,
     // Dispatch into different implements
     const auto arch_major = jit->device.get_arch_major();
     if (arch_major == 12) {
+        DG_HOST_ASSERT(a.scalar_type() == torch::kBFloat16);
         sm120_tf32_hc_prenorm_gemm(a, b, d, sqr_sum, m, n, k, num_splits.has_value() ? num_splits.value() : 1);
     } else if (arch_major == 9) {
+        DG_HOST_ASSERT(a.scalar_type() == torch::kBFloat16);
         sm90_tf32_hc_prenorm_gemm(a, b, d, sqr_sum, m, n, k, num_splits.has_value() ? num_splits.value() : 1);
     } else if (arch_major == 10) {
         sm100_tf32_hc_prenorm_gemm(a, b, d, sqr_sum, m, n, k, num_splits.has_value() ? num_splits.value() : 1);
@@ -90,6 +93,24 @@ static void tf32_hc_prenorm_gemm_dual(const torch::Tensor& a,
     sm100_tf32_hc_prenorm_gemm(a, b, d, sqr_sum, m, n, k, num_splits.has_value() ? num_splits.value() : 1, b2, d2);
 }
 
+// Batch-invariant compensated BF16x2 prenorm GEMM + sqr_sum using a fixed-leaf radix-4
+// reduction tree along K (leaves determined solely by K; num_splits must be a power of 4
+// dividing num_leaves).
+static void bf16x2_hc_prenorm_gemm(const torch::Tensor& a,
+                                   const torch::Tensor& b,
+                                   const torch::Tensor& d,
+                                   const torch::Tensor& sqr_sum,
+                                   const std::optional<int>& num_splits) {
+    const auto [m, n, k] = check_hc_prenorm_args(a, b, d, sqr_sum, num_splits);
+    DG_HOST_ASSERT(a.scalar_type() == torch::kBFloat16);
+    if (m == 0)
+        return;
+
+    const auto arch_major = jit->device.get_arch_major();
+    DG_HOST_ASSERT(arch_major == 10);
+    sm100_bf16x2_hc_prenorm_gemm(a, b, d, sqr_sum, m, n, k, num_splits.has_value() ? num_splits.value() : 1);
+}
+
 
 #ifndef DG_USE_TORCH_LIBRARY
 
@@ -99,6 +120,9 @@ static void register_apis(pybind11::module_& m) {
           py::arg("num_splits") = std::nullopt);
     m.def("tf32_hc_prenorm_gemm_dual", &tf32_hc_prenorm_gemm_dual,
           py::arg("a"), py::arg("b"), py::arg("b2"), py::arg("d"), py::arg("d2"), py::arg("sqr_sum"),
+          py::arg("num_splits") = std::nullopt);
+    m.def("bf16x2_hc_prenorm_gemm", &bf16x2_hc_prenorm_gemm,
+          py::arg("a"), py::arg("b"), py::arg("d"), py::arg("sqr_sum"),
           py::arg("num_splits") = std::nullopt);
 }
 

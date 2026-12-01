@@ -63,9 +63,10 @@ struct GemmDesc {
             DG_HOST_ASSERT(a_dtype == torch::kFloat8_e4m3fn or a_dtype == kPackedFP4);
             DG_HOST_ASSERT(b_dtype == torch::kFloat8_e4m3fn or b_dtype == kPackedFP4);
         }
-        // FP8 D implies casting with dynamic per-32 UE8M0 SFD output, only exposed for batched GEMMs
+        // FP8 D implies casting with dynamic per-32 UE8M0 SFD output
         DG_HOST_ASSERT(cd_dtype == torch::kBFloat16 or cd_dtype == torch::kFloat or
-                       (cd_dtype == torch::kFloat8_e4m3fn and gemm_type == GemmType::Batched and
+                       (cd_dtype == torch::kFloat8_e4m3fn and
+                        (gemm_type == GemmType::Batched or is_k_grouped_contiguous(gemm_type)) and
                         not with_accumulation));
         DG_HOST_ASSERT(num_sms % 2 == 0);
     }
@@ -189,12 +190,16 @@ struct LayoutInfo {
     int last_wave_util;
     int64_t num_cycles;
     Layout layout;
+    int num_effective_m_blocks = 0;
 
     friend std::ostream& operator << (std::ostream& os, const LayoutInfo& config) {
         os << "LayoutInfo("
            << "num_waves=" << config.num_waves
-           << ", last_wave_util=" << config.last_wave_util 
-           << ", num_cycles=" << config.num_cycles << ")";
+           << ", last_wave_util=" << config.last_wave_util
+           << ", num_cycles=" << config.num_cycles;
+        if (config.num_effective_m_blocks > 0)
+            os << ", num_effective_m_blocks=" << config.num_effective_m_blocks;
+        os << ")";
         return os;
     }
 };
