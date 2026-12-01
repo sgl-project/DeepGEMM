@@ -2248,19 +2248,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 shared_storage.amax_reduction[epilogue_warp_idx ^ 1][i * (ATOM_M / 2) + lane_idx % 4];
                             amax_values[i].x = cute::max(amax_values[i].x, wp_amax.x);
                             amax_values[i].y = cute::max(amax_values[i].y, wp_amax.y);
-                            if constexpr (kUsePowLU) {
-                                const auto scale_exp = [](float maximum) {
-                                    return math::fast_log2_ceil(fmaxf(__fdiv_rn(maximum, 448.f), 1e-30f));
-                                };
-                                const int ex = scale_exp(amax_values[i].x);
-                                const int ey = scale_exp(amax_values[i].y);
-                                sf = {math::fast_pow2(ex), math::fast_pow2(ey)};
-                                sf_inv = {math::fast_pow2(-ex), math::fast_pow2(-ey)};
-                            } else if constexpr (kIsMXFP4) {
+                            if constexpr (kIsMXFP4)
                                 math::get_e2m1_sf_and_sf_inv(amax_values[i], sf, sf_inv);
-                            } else {
+                            else
                                 math::get_e4m3_sf_and_sf_inv(amax_values[i], sf, sf_inv);
-                            }
                             sf_bits = {*reinterpret_cast<const uint32_t*>(&sf.x) >> 23,
                                        *reinterpret_cast<const uint32_t*>(&sf.y) >> 23};
                         }

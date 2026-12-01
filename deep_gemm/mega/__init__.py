@@ -16,7 +16,7 @@ except Exception as exception:
 from .. import _C
 
 
-FP8_FP4_ACTIVATIONS = frozenset(('swiglu', 'swigluoai', 'situ', 'powlu_3p5'))
+_MEGA_MOE_ACTIVATIONS = frozenset(('swiglu', 'swigluoai', 'situ', 'powlu_3p5'))
 
 
 def _check_legacy_fp4_acts_env() -> None:
@@ -70,7 +70,7 @@ class SymmBuffer:
                  base: Optional['SymmBuffer'] = None,
                  gather_output: bool = False):
         num_max_tokens_per_rank = align(num_max_tokens_per_rank, _C.get_token_alignment_for_mega_moe())
-        assert activation in FP8_FP4_ACTIVATIONS, f'Unsupported activation `{activation}`'
+        assert activation in _MEGA_MOE_ACTIVATIONS, f'Unsupported activation `{activation}`'
         if activation == 'powlu_3p5':
             assert mma_type == 'fp8xfp4' and num_shared_experts == 0, \
                 '`powlu_3p5` requires routed FP8 x FP4 experts'
@@ -228,7 +228,7 @@ def transform_weights_for_mega_moe(
     mma_type: str = 'fp8xfp4'
 ) -> Tuple[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
            Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]]:
-    assert activation in FP8_FP4_ACTIVATIONS, f'Unsupported activation `{activation}`'
+    assert activation in _MEGA_MOE_ACTIVATIONS, f'Unsupported activation `{activation}`'
     if activation == 'powlu_3p5':
         assert mma_type == 'fp8xfp4' and isinstance(l1_weights, tuple) and isinstance(l2_weights, tuple), \
             '`powlu_3p5` requires quantized FP8 x FP4 MegaMoE weights'
