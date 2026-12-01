@@ -429,7 +429,10 @@ sm100_bf16_mega_moe_impl(void* y,
             ptx::st_relaxed_sys(sym_buffer.map(dst_ptr, dst_rank_idx), token_topk_idx + 1);
         });
 
-        // Ensure the epilogue barrier cannot run with the pull barrier
+        // Wait for every source rank's token count before releasing epilogue/cleanup
+        scheduler.fetch_expert_recv_count();
+
+        // Ensure all dispatch warps have read the counts before cleanup, and epilogue cannot run with the pull barrier
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
         // Pull token data and SF from remote ranks into local L1 buffer
@@ -443,9 +446,6 @@ sm100_bf16_mega_moe_impl(void* y,
         uint32_t stored_rank_count[kNumRanksPerLane] = {};
         uint32_t expert_start_idx = 0, expert_end_idx = 0;
         uint32_t expert_pool_block_offset = 0;
-
-        // Wait token data arrival
-        scheduler.fetch_expert_recv_count();
 
         constexpr uint32_t kNumGlobalWarps = kNumSMs * kNumDispatchWarps;
         for (uint32_t token_idx = sm_idx * kNumDispatchWarps + warp_idx; ; token_idx += kNumGlobalWarps) {
@@ -949,7 +949,7 @@ sm100_bf16_mega_moe_impl(void* y,
         if (sm_idx == 0 and epilogue_thread_idx < kNumRanks)
             ptx::red_add_rel_sys(workspace.get_combine_ready_count_ptr(epilogue_thread_idx), uint64_t(-1));
 
-        // Ensure the epilogue barrier cannot run with the pull barrier
+        // Wait for dispatch warps to cache expert counts before starting the epilogue
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
         // Persistently schedule over blocks
