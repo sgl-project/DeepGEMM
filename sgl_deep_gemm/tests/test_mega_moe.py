@@ -343,6 +343,9 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     alignment = deep_gemm.get_theoretical_mk_alignment_for_contiguous_layout()
     deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
     num_correctness_tests = 1 if args.num_correctness_tests is None else args.num_correctness_tests
+    # SM107 sums K in a different order than the baseline GEMMs: packed K=64 FP8xFP4 vs K=32,
+    # and K=32 FP8xFP8 gran-32 (routed and shared) vs the baseline's K=64 MXF8 MMA
+    allow_ulp_diff = torch.cuda.get_device_capability() == (10, 7) and not is_bf16xbf16 and gran_k == 32
     ep_buffer_type = (getattr(deep_ep, 'EPBuffer', None) or deep_ep.ElasticBuffer) if is_legacy_loaded else None
     ep_buffer = ep_buffer_type(
         group,
@@ -439,7 +442,11 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             fused_y, fused_stats = run_fused()
             baseline_y, baseline_stats = run_baseline()
             assert torch.equal(fused_stats, baseline_stats)
-            assert torch.equal(fused_y, baseline_y), f'calc_diff={calc_diff(fused_y, baseline_y)}'
+            if allow_ulp_diff:
+                diff = calc_diff(fused_y, baseline_y)
+                assert diff < 1e-7, f'calc_diff={diff}'
+            else:
+                assert torch.equal(fused_y, baseline_y), f'calc_diff={calc_diff(fused_y, baseline_y)}'
             if (i + 1) % 100 == 0 or i == num_correctness_tests - 1:
                 dist_print(f' > Correctness test #{i + 1}/{num_correctness_tests} passed', once_in_node=True)
         dist_print(once_in_node=True)
