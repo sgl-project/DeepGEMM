@@ -6,9 +6,6 @@
 #include <tuple>
 #include <vector>
 #include <ATen/MemoryOverlap.h>
-#ifndef DG_USE_TORCH_LIBRARY
-#include <pybind11/functional.h>
-#endif
 
 #include <deep_jit/utils/env.hpp>
 
@@ -477,19 +474,5 @@ static void expand_mxfp4_mega_moe_weight(const torch::Tensor& packed, const torc
     }, packed.data_ptr(), sf.data_ptr(), output.data_ptr(),
        mask.has_value() ? mask->data_ptr() : nullptr, static_cast<int>(expert_offset), n, k);
 }
-
-#ifndef DG_USE_TORCH_LIBRARY
-static void register_apis(pybind11::module_& m) {
-    m.def("get_token_alignment_for_sm90_fused_mega_moe", &get_token_alignment_for_sm90_fused_mega_moe);
-    m.def("get_symm_buffer_size_for_sm90_fused_mega_moe", &get_symm_buffer_size_for_sm90_fused_mega_moe);
-    m.def("sm90_fused_fp8_mega_moe", &sm90_fused_fp8_mega_moe);
-    m.def("sm90_fused_fp8_mxfp4_mega_moe", &sm90_fused_fp8_mxfp4_mega_moe);
-    m.def("build_mxfp4_mega_moe_expert_mask", &build_mxfp4_mega_moe_expert_mask);
-    m.def("expand_mxfp4_mega_moe_weight", &expand_mxfp4_mega_moe_weight,
-          pybind11::arg("packed"), pybind11::arg("sf"), pybind11::arg("output"),
-          pybind11::arg("mask") = std::nullopt, pybind11::arg("expert_offset") = 0);
-}
-
-#endif
 
 } // namespace deep_gemm::sm90_fused_mega

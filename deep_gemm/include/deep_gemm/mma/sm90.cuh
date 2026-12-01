@@ -336,8 +336,4 @@ struct FP8MMARSSelector {
     using type = decltype(select_type());
 };
 
-
-
-
-
 } // namespace deep_gemm::mma::sm90

@@ -31,13 +31,6 @@ namespace deep_gemm {
 
 // kFastMath SiLU with `ex2.approx.ftz.f32` instead of `__expf`'s non-ftz form: the two only differ when exp(-x) < 2^-126,
 // where `1.0f + e` is 1.0f either way, so the result is bit-identical. Same operation order: e = ex2(x * -log2e), rcp.approx.ftz(1 + e), x * sig.
-// kTrace mainloop profiling: an ordered SM clock read (`clock()` is a plain intrinsic the compiler may move or merge)
-__forceinline__ __device__ uint32_t sm90_fp8_fused_mega_moe_prof_clock() {
-    uint32_t t;
-    asm volatile("mov.u32 %0, %%clock;" : "=r"(t) :: "memory");
-    return t;
-}
-
 __forceinline__ __device__ float sm90_fp8_fused_mega_moe_silu_ftz_exp(float x) {
     float e;
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(__fmul_rn(-x, 1.4426950408889634f)));
@@ -86,7 +79,6 @@ template <
     bool kReuseAccumAsFinal,
     bool kL2ArrivalCounter,
     bool kL2EpilogueRequiresFullSync,
-    bool kFP8SwapAB = false,
     bool kHalfL2CD = false,
     // 2-CTA cluster with TMA multicast on A
     uint32_t kClusterSize = 1,
@@ -95,10 +87,6 @@ template <
     uint32_t kL2LagUnits = 0,
     // L2 BF16 staging passes per tile (0 = 2 with kHalfL2CD, else 1); 4 = quarter-width buffer
     uint32_t kL2CDPasses = 0,
-    // opt-in in-kernel event trace (host: DG_SM90_TRACE_PTR); false compiles every trace call out
-    bool kTrace = false,
-    // epilogue sub-events in the trace (events 50-54 L1, 60-62 L2; host: DG_SM90_TRACE_EPI); needs kTrace
-    bool kTraceEpi = false,
     // K granularity of the L2 activation SF the L1 epilogue writes (the symm buffer's `l2_act_sf_gran_k`): 64 = two wgmma groups
     // + two rescales per 128-K block in L2; 128 = the L1-style single-group k-block and half the L2 act-SF pool
     uint32_t kL2ActSFK = 64,
@@ -180,7 +168,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                        const __grid_constant__ cute::TmaDescriptor tensor_map_l2_acts_sf,
                        const __grid_constant__ cute::TmaDescriptor tensor_map_l2_weights,
                        const float* __restrict__ l2_weights_sf,
-                       uint64_t* trace,
                        // kMXFP4Weights only (nullptr otherwise): processed relative-UE8M0 SFB, physical [E, K/128, N, 4] bytes, and
                        // the FP32 per-expert secondary scale [E] of L1 / L2
                        const uint8_t* __restrict__ l1_mxfp4_sfb,
@@ -226,45 +213,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
     const uint32_t thread_idx = threadIdx.x;
     const uint32_t warp_idx   = cutlass::canonical_warp_idx_sync();
     const uint32_t lane_idx   = ptx::get_lane_idx();
-
-    // Event trace (kTrace only): `trace` is [kNumSMs][4 roles][kTraceSlots] pairs of
-    // (event_id << 56 | aux, %globaltimer ns), written with plain stores by ONE thread per role:
-    // role 0 = dispatch warp 0 lane 0, 1 = A/SFA loader lane 0, 2 + g = math warpgroup g warp 0 lane 0.
-    // Slots past kTraceSlots are dropped, never written.
-    constexpr uint32_t kTraceSlots = 2048;
-    uint32_t trace_slot = 0;
-    const auto trace_event_at = [&](const uint32_t& role, const uint32_t& event_id, const uint64_t& aux, const uint64_t& t) {
-        if constexpr (kTrace) {
-            if (trace_slot < kTraceSlots) {
-                auto ptr = trace + ((static_cast<uint64_t>(sm_idx) * 4 + role) * kTraceSlots + trace_slot) * 2;
-                ptr[0] = (static_cast<uint64_t>(event_id) << 56) | (aux & 0x00ffffffffffffffull);
-                ptr[1] = t;
-            }
-            ++ trace_slot;
-        }
-    };
-    const auto trace_event = [&](const uint32_t& role, const uint32_t& event_id, const uint64_t& aux) {
-        if constexpr (kTrace) {
-            uint64_t t;
-            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t) :: "memory");
-            trace_event_at(role, event_id, aux, t);
-        }
-    };
-    const auto trace_dispatch = [&](const uint32_t& event_id, const uint64_t& aux) {
-        if constexpr (kTrace) {
-            if (warp_idx == 0 and lane_idx == 0)
-                trace_event(0, event_id, aux);
-        }
-    };
-    // with PDL nothing may be stored to global memory before griddepcontrol.wait (the trace buffer included: the
-    // harness zeroes it with a memset right before the traced launch), so KERNEL_START only takes its timestamp here and
-    // is stored after the wait
-    uint64_t trace_t_kernel_start = 0;
-    if constexpr (kTrace and kPDL) {
-        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(trace_t_kernel_start) :: "memory");
-    } else {
-        trace_dispatch(1, 0);   // KERNEL_START
-    }
 
     // Prefetch all TMA descriptors at the very beginning
     if (warp_idx == 0 and cute::elect_one_sync()) {
@@ -446,29 +394,17 @@ sm90_fp8_fused_mega_moe_impl(void* y,
     // be exactly one L2 act-SF group (the host picks the tile width so)
     DG_STATIC_ASSERT(not kSplitNSharesSF or L1_OUT_BLOCK_N == kL2ActsSFGranK,
                      "shared-SF split: the tile's post-SwiGLU output must be exactly one L2 act-SF group");
-    constexpr bool kSwapABEligible =
-        kFP8SwapAB and kSplitNWarpgroups and (BLOCK_M == 64) and (BLOCK_N == 128) and
-        (kWarpgroupSplitN == 2);
-    constexpr bool kSwapABActive = kSwapABEligible;
-    // The L1 fp8 output tile is staged in the TMA SWIZZLE_128B layout when a warpgroup's staging row is exactly 128 bytes
-    // (the 2-warpgroup split-M 128x256 tile; neither shared-SF split nor swapAB); the host builds the descriptor with the same rule
-    constexpr bool kL1OutSwizzled = WG_L1_OUT_BLOCK_N == 128 and not kSplitNSharesSF and not kSwapABActive;
-    constexpr uint32_t kSwapABTokenChunks = BLOCK_M / 8;
+    // A whole per-warpgroup output row can use the 128-byte swizzle.
+    constexpr bool kL1OutSwizzled = WG_L1_OUT_BLOCK_N == 128 and not kSplitNSharesSF;
     // Ring mode reuses the mask-mode arrival flow (one CTA-wide barrier per
     // (m, n) L1 block, then a single elected publish), because per-WG counter
     // arrivals are `valid_m`-dependent and cannot carry ring generations.
     constexpr bool kL2ArrivalNeedsFullSync = (not kL2ArrivalCounter) or (not kRingCoversFullPool);
-    DG_STATIC_ASSERT(not kSwapABEligible or (BLOCK_M % 8 == 0),
-                     "swapAB epilogue token chunks assume BLOCK_M is a multiple of 8");
+
     constexpr uint32_t kSwizzleAMode   = BLOCK_K * sizeof(a_dtype_t);   // 128
     constexpr uint32_t kSwizzleBMode   = BLOCK_K * sizeof(b_dtype_t);   // 128
     constexpr uint32_t kSwizzleCDMode  = 128;
-    DG_STATIC_ASSERT(not kSwapABActive or kL2ActsSFGranK == 64, "the swapAB epilogues assume per-64 L2 activation scales");
-    // The swapAB L1 epilogue lets the first N-split warpgroup quantize and store the other warpgroup's half too; that
-    // cross-warpgroup hand-off is not bitwise stable run to run, so a warpgroup must own a whole activation-SF group of the
-    // tile. The non-swap epilogue combines the warpgroups only through a commutative amax reduction (host: should_use_swap_ab_sm90_fused).
-    DG_STATIC_ASSERT(not kSwapABActive or not kSplitNSharesSF,
-                     "swapAB needs a tile whose post-SwiGLU columns one warpgroup owns end to end");
+
     // MXFP4 split-M: the 128 x 256 two-warpgroup tile of the FP8 prefill path (cluster 1). Warpgroup g owns rows [64g, 64g + 64) and
     // all 256 B columns and decodes B rows [128g, 128g + 128) of the shared expanded tile, so a B row is decoded once per 128 tokens
     // (per 64 on the split-N tile); the accumulator is the kReuseAccumAsFinal rescale chain
@@ -492,7 +428,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
     // MXFP4 split-N: each warpgroup decodes exactly the WG_BLOCK_N = 128 B rows it multiplies (one row per thread for the SFB word), so
     // no B row is decoded twice and the expanded tile needs no cross-warpgroup sync
     DG_STATIC_ASSERT(not kMXFP4Weights or (((kDecodeTopology and kSplitNWarpgroups and BLOCK_N == 256 and WG_BLOCK_N == 128) or kMXFP4SplitM) and
-                                           kClusterSize == 1 and not kMulticastOnB and not kFP8SwapAB and kReuseAccumAsFinal == kMXFP4SplitM),
+                                           kClusterSize == 1 and not kMulticastOnB and kReuseAccumAsFinal == kMXFP4SplitM),
                      "MXFP4 weights: routed split-N BLOCK_M 64 x BLOCK_N 256 or split-M 128 x 256, 2 math warpgroups, cluster 1, no swapAB");
     DG_STATIC_ASSERT(kMXFP4ExpandedBuffers == 1 or kMXFP4ExpandedBuffers == 2, "MXFP4 expanded-B tiles: 1 or 2");
     // largest swapAB token bucket; tiles with more valid rows take the regular MXFP4 mainloop
@@ -565,7 +501,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
         math::constexpr_align<uint32_t>(
             kNumEpilogueWarpgroups * kNumWeightSFFloatsPerWG * sizeof(float), 128u);
 
-    // CD output: max of L1 FP8 (BLOCK_M * BLOCK_N/2), L2 BF16 (BLOCK_M * BLOCK_N * 2) and the swapAB L1 FP32+FP8 staging;
+    // CD output: max of L1 FP8 (BLOCK_M * BLOCK_N/2) and L2 BF16 (BLOCK_M * BLOCK_N * 2);
     // split-M warpgroups own disjoint row slices, shared-SF split-N warpgroups disjoint column slices of one CTA tile.
     constexpr uint32_t SMEM_CD_L1_SIZE = BLOCK_M * L1_OUT_BLOCK_N * sizeof(cutlass::float_e4m3_t);
     // kHalfL2CD stages the L2 BF16 output one N-half at a time (two-pass scatter), halving this buffer
@@ -573,18 +509,10 @@ sm90_fp8_fused_mega_moe_impl(void* y,
     constexpr uint32_t L2_CD_STAGE_N = BLOCK_N / kNumL2CDPasses;
     constexpr uint32_t SMEM_CD_L2_SIZE = BLOCK_M * L2_CD_STAGE_N * sizeof(nv_bfloat16);
     // row-pass staging: 2 KiB per math warp == the 4-column-pass buffer (BLOCK_M x BLOCK_N/4 bf16)
-    DG_STATIC_ASSERT(kL2StageMode == 0 or (kNumL2CDPasses == 4 and not kFP8SwapAB),
+    DG_STATIC_ASSERT(kL2StageMode == 0 or (kNumL2CDPasses == 4),
                      "L2 row-pass staging needs the quarter-width (4-pass) buffer");
-    constexpr uint32_t SMEM_CD_SWAP_L1_FP32_SIZE =
-        kSwapABActive ? BLOCK_M * L1_OUT_BLOCK_N * sizeof(float) : 0;
-    constexpr uint32_t SMEM_CD_SWAP_L1_FP8_SIZE =
-        kSwapABActive ? BLOCK_M * L1_OUT_BLOCK_N * sizeof(cutlass::float_e4m3_t) : 0;
-    constexpr uint32_t SMEM_CD_SWAP_L1_SIZE =
-        kSwapABActive ? (SMEM_CD_SWAP_L1_FP32_SIZE + SMEM_CD_SWAP_L1_FP8_SIZE) : 0;
-    constexpr uint32_t SMEM_CD_BASE_SIZE =
-        SMEM_CD_L1_SIZE > SMEM_CD_L2_SIZE ? SMEM_CD_L1_SIZE : SMEM_CD_L2_SIZE;
-    constexpr uint32_t SMEM_CD_SIZE    = math::constexpr_align(
-        SMEM_CD_BASE_SIZE > SMEM_CD_SWAP_L1_SIZE ? SMEM_CD_BASE_SIZE : SMEM_CD_SWAP_L1_SIZE,
+    constexpr uint32_t SMEM_CD_SIZE = math::constexpr_align(
+        SMEM_CD_L1_SIZE > SMEM_CD_L2_SIZE ? SMEM_CD_L1_SIZE : SMEM_CD_L2_SIZE,
         kSharedMemoryAlignment);
 
     constexpr uint32_t SMEM_BEFORE_BARRIER_SIZE =
@@ -599,9 +527,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
     // CD output is shared by L1 (FP8) and L2 (BF16); reinterpret-cast as needed.
     auto smem_cd_l1 = reinterpret_cast<cutlass::float_e4m3_t*>(smem_gemm_base);
     auto smem_cd_l2 = reinterpret_cast<nv_bfloat16*>(smem_gemm_base);
-    auto smem_cd_swap_l1_fp32 = reinterpret_cast<float*>(smem_gemm_base);
-    auto smem_cd_swap_l1_fp8 = reinterpret_cast<cutlass::float_e4m3_t*>(
-        math::advance_ptr(smem_gemm_base, SMEM_CD_SWAP_L1_FP32_SIZE));
 
     // [CD][expanded B (MXFP4)][A stages][B stages][SFA stages][SFB stages (MXFP4)][weight SF][barriers]: the FP8 layout has
     // SMEM_EXPANDED_B_SIZE == SMEM_SFB_SIZE_PER_STAGE == 0, i.e. it is unchanged
@@ -650,7 +575,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
     // Early-combine region AFTER the tile table (kEarlyCombine only; host `smem_early_combine`): one more transaction barrier per
     // dispatch warp, then a 64 B control block: word 0 = L2 tiles whose scatter stores are issued (the B loader adds 1 for tile T-1
     // once tile T's k-block kNumStages passed the empty-barrier wait), word 1 = stop flag, word 2 = done flag (every tile finished),
-    // words 4/5 = trace counters of the dispatch warps (0), words 8.. = the bitmap of tokens the math warps combined while
+    // words 8.. = the bitmap of tokens the math warps combined while
     // waiting in the barrier, bit (stripe * kNumCombineWarps + math warp)
     constexpr uint32_t SMEM_EC_BYTES = kEarlyCombine ? (kNumDispatchWarps * static_cast<uint32_t>(sizeof(Barrier)) + 64u) : 0u;
     constexpr uint32_t kNumECTokenStripes = math::constexpr_ceil_div(kNumMaxTokensPerRank, kNumSMs * kNumCombineWarps);
@@ -680,7 +605,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
     auto ec_barriers = utils::PatternVisitor([=](const uint32_t& i) { return reinterpret_cast<Barrier*>(smem_buffer + SMEM_EC_OFFSET) + i; });
     auto smem_ec = reinterpret_cast<uint32_t*>(smem_buffer + SMEM_EC_OFFSET + kNumDispatchWarps * static_cast<uint32_t>(sizeof(Barrier)));
     auto smem_ec_tiles = smem_ec, smem_ec_stop = smem_ec + 1, smem_ec_done = smem_ec + 2,
-         smem_ec_count = smem_ec + 4, smem_ec_gs_old = smem_ec + 6;
+         smem_ec_gs_old = smem_ec + 6;
     // CTA-wide token bitmap, bit (stripe * kNumCombineWarps + warp), words 8.. of the early-combine control block; the static
     // sliced combine records the tokens the wait-combine already finished in it
     auto smem_ec_claim = smem_ec + 8;
@@ -761,18 +686,11 @@ sm90_fp8_fused_mega_moe_impl(void* y,
     // counters and recv counts zeroed by its cleanup), so every thread waits here for the prerequisite grids.
     if constexpr (kPDL) {
         cudaGridDependencySynchronize();
-        if constexpr (kTrace) {
-            if (warp_idx == 0 and lane_idx == 0)
-                trace_event_at(0, 1, 0, trace_t_kernel_start);   // KERNEL_START (timestamp taken before the prologue)
-        }
     }
     // launch parity -> bank of the remotely written words (see SM90FusedWorkspace::t2_bank). Every thread reads the word here,
     // before any role touches the workspace; SM0's flip in the tail is ordered behind every read of this launch (loaders and
     // math warps sync with their dispatch warps before those pass the routing / tag-1 grid syncs that precede SM0's tail)
     workspace.t2_bank = ptx::ld_relaxed_sys(workspace.get_t2_parity_ptr()) & 1u;
-    // trace: 23 PROLOGUE_DONE = the CTA-local prologue is over (with PDL: the wait has returned, so KERNEL_START -> 23 also
-    // holds the time this CTA sat waiting for the previous grid)
-    trace_dispatch(23, 0);
 
     // =====================================================================
     // Scheduler (cluster=1 / 2)
@@ -970,7 +888,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
             workspace, sm_idx, thread_idx,
             [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); }
         );
-        trace_dispatch(2, 0);   // ROUTING_DONE (local grid sync: every CTA of this rank has staked out its slots)
 
         if (sm_idx == 0) {
             {
@@ -996,7 +913,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
         }
         ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
         if (sm_idx == 0)
-            trace_dispatch(10, 0);   // PUBLISH_DONE (SM0: every thread's recv-count stores issued)
 
         {
             // SM0 publishes "my counts for you are stored" to every rank (release: cumulative over this CTA's stores
@@ -1005,14 +921,11 @@ sm90_fp8_fused_mega_moe_impl(void* y,
             if (sm_idx == 0) {
                 if (thread_idx < kNumRanks)
                     ptx::st_release_sys_u32(sym_buffer.map(workspace.get_hll_count_flag_ptr(sym_buffer.rank_idx), thread_idx), 1u);
-                trace_dispatch(11, 0);   // SIGNAL_SENT (the count flags issued = the count stores drained)
             }
             if (thread_idx < kNumRanks)
                 while (ptx::ld_acq_sys(workspace.get_hll_count_flag_ptr(thread_idx)) == 0u);
-            trace_dispatch(12, 0);   // SIGNALS_SEEN (thread 0 saw... its own source's flag; 8 below = all of them)
             ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
         }
-        trace_dispatch(8, 0);   // NVLINK1_DONE (all ranks' expert counts published)
 
         {
             // Zero the previous generation's bank (SM90FusedWorkspace::t2_bank): every remote generation-(g - 1) write into it precedes that
@@ -1035,7 +948,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
 
         // Sync with epilogue warps before pulling tokens.
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
-        trace_dispatch(4, 0);   // DISPATCH_SYNC_DONE (math warps released; pull loop starts)
 
         // Token / SF pull loop
         uint32_t pull_mbarrier_phase = 0;
@@ -1057,7 +969,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
         constexpr bool kPullBatched = kPullPublishBatch > 1;
         uint32_t num_pending = 0;   // lane 0 (<= kPullPublishBatch)
         const auto pending_list = smem_pull_pending + warp_idx * kPullPublishBatch;
-        const auto flush_pending = [&](const uint32_t& trace_aux) {
+        const auto flush_pending = [&]() {
             if constexpr (kPullBatched) {
                 asm volatile("fence.acq_rel.gpu;" ::: "memory");
                 for (uint32_t i = 0; i < num_pending; ++ i) {
@@ -1074,7 +986,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                                      :: "l"(workspace.get_l1_full_count_ptr(get_ring_block_idx(p_block_idx))), "r"(add) : "memory");
                     }
                 }
-                trace_dispatch(9, static_cast<uint64_t>(num_pending) | (static_cast<uint64_t>(trace_aux) << 8));   // PUBLISH (aux = rows | token_idx << 8)
                 num_pending = 0;
             }
         };
@@ -1183,7 +1094,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                                 ptx::tma_store_wait<0>();
                                 if constexpr (kPullBatched) {
                                     if (num_pending > 0)
-                                        flush_pending(token_idx);
+                                        flush_pending();
                                 } else if (pending_arrival_ptr != nullptr) {
                                     ptx::red_add_rel(pending_arrival_ptr, pending_arrival_add);
                                     pending_arrival_ptr = nullptr;
@@ -1195,9 +1106,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                                     }
                                 }
                             }
-                            trace_dispatch(6, pool_block_idx);   // RING_SLOT_WAIT_START (aux = pool block)
                             while (ptx::ld_acq(empty_ptr) < l1_empty_target);
-                            trace_dispatch(7, pool_block_idx);   // RING_SLOT_WAIT_END
                         }
                     }
                 }
@@ -1254,7 +1163,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                         const uint32_t limit = cute::min(kPullPublishBatch, 1u << cute::min(token_idx / (kNumGlobalWarps * 8u), 8u));
                         if (num_pending >= limit) {
                             ptx::tma_store_wait<0>();
-                            flush_pending(token_idx);
+                            flush_pending();
                         }
                     }
                 }
@@ -1295,7 +1204,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                             ptx::tma_store_wait<0>();
                             ptx::red_add_rel(pending_arrival_ptr, pending_arrival_add);
                             pending_arrival_ptr = nullptr;
-                            trace_dispatch(9, 1ull | (static_cast<uint64_t>(token_idx) << 8));   // PUBLISH (aux = rows | token_idx << 8)
                             if constexpr (kBFillDefer) {
                                 if (token_idx < kNumGlobalWarps and not bfd_signalled) {
                                     ptx::red_release_cta_shared_add(smem_ec_gs_old, 1u);   // deferred ring fill: this warp's first row is published
@@ -1319,7 +1227,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
             if constexpr (kPullBatched) {
                 if (num_pending > 0) {
                     ptx::tma_store_wait<0>();
-                    flush_pending(0xffffffu);
+                    flush_pending();
                 }
             } else if (pending_arrival_ptr != nullptr) {
                 ptx::tma_store_wait<0>();
@@ -1333,7 +1241,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                 ptx::red_release_cta_shared_add(smem_ec_gs_old, 1u);
         }
         __syncwarp();
-        trace_dispatch(3, 0);   // PULL_DONE (this warp's last pull stored and its arrival published)
 
         // ================= Early combine on the dispatch warps (see the template parameter) =================
         // Source (warp 0, kEarlyCombinePublish): the math warps bump smem_ec_tiles (release.cta) per warp per L2 tile after their
@@ -1387,7 +1294,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                                 #pragma unroll
                                 for (uint32_t r = 0; r < kNumRanks; ++ r)
                                     ptx::red_add_relaxed_sys(sym_buffer.map(flag_ptr, r), 1u);
-                                trace_dispatch(71, e);   // EC_EXPERT_PUBLISHED (aux = local expert)
                             }
                         }
                     }
@@ -1405,8 +1311,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
             // handover: every store of this warp is performed before the math warps' combine (nothing of this SM is outstanding at
             // this point, so the fence is cheap)
             ptx::fence_acq_rel_gpu();
-            if (lane_idx == 0)
-                ptx::st_shared(smem_ec_count + warp_idx, 0u);   // trace counter (tokens combined by this warp: none)
         }
 
         // Cleanup workspace, overlapping with combine.
@@ -1416,12 +1320,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                 __nanosleep(500);
         } else {
             ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
-        }
-        trace_dispatch(5, 0);   // CLEAN_START (math warps passed the pre-combine all-rank barrier)
-        if constexpr (kEarlyCombine and kTrace) {
-            // EC_STOP: aux = tokens combined by dispatch warp 0 | warp 1 << 16 | L2 tiles this CTA published << 32
-            trace_dispatch(72, static_cast<uint64_t>(ptx::ld_shared(smem_ec_count)) | (static_cast<uint64_t>(ptx::ld_shared(smem_ec_count + 1)) << 16) |
-                               (static_cast<uint64_t>(ec_tiles_published) << 32));
         }
 
         DG_STATIC_ASSERT(kNumSMs > 1, "Invalid SM count");
@@ -1472,10 +1370,8 @@ sm90_fp8_fused_mega_moe_impl(void* y,
         }
 
         // No exit barrier. The arrival / ring counts zeroed above have no user left on this rank (every CTA is past
-        // TILES_DONE = tag-2 grid sync 1) and their next users are in the next launch, behind the kernel boundary; the
         // remotely written words are bank words, zeroed by the next launch after its head. Nothing to wait for: the
         // dispatch warps exit while the math warps combine.
-        trace_dispatch(22, 0);  // KERNEL_END (dispatch warp's last statement)
 
     // =====================================================================
     // ROLE 2: GEMM TMA LOAD warps (warp 0 of `kNumNonEpilogueThreads` loads A + SFA, warp 1 loads B + SFB)
@@ -1483,15 +1379,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
     } else if (warp_idx == kNumDispatchWarps) {
         // the tile table is initialised by the dispatch warps after routing (its head is the routing-count region)
         ptx::sync_aligned(kNumDispatchWithLoadersThreads, kDispatchWithLoadersBarrierIdx);
-
-        // trace role 1: tile ordinal (same schedule as the math warps) and per-tile arrival wait / issue done
-        uint32_t trace_tile = 0;
-        const auto trace_loader = [&](const uint32_t& event_id, const uint64_t& aux) {
-            if constexpr (kTrace) {
-                if (lane_idx == 0)
-                    trace_event(1, event_id, aux);
-            }
-        };
 
         auto process_a_sfa_block = [&](const auto& block_phase,
                                        const uint32_t& local_expert_idx,
@@ -1504,12 +1391,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
 
             const uint32_t pool_block_idx = scheduler.get_current_pool_block_offset() + m_block_idx;
             const uint32_t ring_block_idx = get_ring_block_idx(pool_block_idx);
-
-            const uint64_t trace_aux = static_cast<uint64_t>(trace_tile) |
-                (static_cast<uint64_t>(block_phase == sched::BlockPhase::Linear1 ? 1u : 2u) << 32);
-            if constexpr (kTrace)
-                ++ trace_tile;
-            trace_loader(30, trace_aux);   // WAIT_ARRIVAL_START
 
             // Wait for the pool to be ready
             if (block_phase == sched::BlockPhase::Linear1) {
@@ -1547,7 +1428,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                     while (ptx::ld_acq_gpu(ptr) != expected);
                 }
             }
-            trace_loader(31, trace_aux);   // WAIT_ARRIVAL_END
             // split-K: the first k-block of the tile's K half (the replay passed the half's count)
             const uint32_t k_block_base = scheduler.get_split_k_base(block_phase);
             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
@@ -1588,7 +1468,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                 }
                 __syncwarp();
             }
-            trace_loader(32, trace_aux);   // TILE_LOADS_DONE (last k-block's TMA issued)
         };
 
         scheduler.for_each_block_replay(tile_table,
@@ -1745,22 +1624,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
         // Sync with dispatch in the full communication path.
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
-        // trace roles 2/3: warp 0 lane 0 of math warpgroups 0/1 (further warpgroups are not traced)
-        uint32_t trace_tile = 0;
-        const auto trace_math = [&](const uint32_t& event_id, const uint64_t& aux) {
-            if constexpr (kTrace) {
-                if (warp_idx_in_wg == 0 and lane_idx == 0 and epilogue_wg_idx < 2)
-                    trace_event(2 + epilogue_wg_idx, event_id, aux);
-            }
-        };
-        // epilogue sub-events (kTraceEpi): L1 50 EPI_MATH_DONE 51 EPI_STAGED 52 EPI_STORE_ISSUED 53 EPI_STORE_WAITED
-        // 54 EPI_PUBLISHED; L2 60 EPI_CVT_DONE / 61 EPI_SCATTER_DONE (aux = pass) 62 EPI_FULL_SYNC_DONE
-        const auto trace_epi = [&](const uint32_t& event_id, const uint64_t& aux) {
-            if constexpr (kTrace and kTraceEpi)
-                trace_math(event_id, aux);
-        };
-        DG_STATIC_ASSERT(kTrace or not kTraceEpi, "epilogue sub-events need the trace");
-
         // Weight-SF prologue prefetch (decode topology; hidden <= 4096 and intermediate <= 2048 so one
         // warp's lanes stage the whole weight-SF row): math warp 0 peeks the NEXT tile-table entry right after the mainloop
         // (non-blocking; an unpublished entry falls back to the plain prologue) and loads that tile's weight SF row into
@@ -1815,13 +1678,8 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                 }
             }
         };
-        // kTrace only: mainloop cycle totals of this warpgroup over all its tiles, [L1, L2] x [full wait, MXFP4 decode, rest]; written
-        // once at TILES_DONE to the last three trace slots of the role (plain stores, independent of the event cursor)
-        uint64_t prof_total[2][6] = {};
-        // swap-loop sub-split of `rest` (kTrace only): WGMMA wait<0> / promote + stage release / trailing warpgroup barrier
-        uint32_t prof_sub[3] = {};
 
-        // forced inline (SASS-neutral on the untraced FP8 / MXFP4 instances); see also kForceInlineMathTiles at the tile replay
+        // forced inline; see also kForceInlineMathTiles at the tile replay
         auto process_math_block = [&](const auto& block_phase,
                                       const uint32_t& local_expert_idx,
                                       const uint32_t& num_k_blocks,
@@ -1833,13 +1691,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
             const uint32_t ring_m_idx = ring_block_idx * BLOCK_M;       // Ring offset for data buffers
             const uint32_t n_idx = n_block_idx * BLOCK_N;
             // TILE_START: aux = phase | expert << 8 | m_block << 24 | n_block << 32 | tile ordinal << 40
-            trace_math(40, static_cast<uint64_t>(block_phase == sched::BlockPhase::Linear1 ? 1u : 2u) |
-                           (static_cast<uint64_t>(local_expert_idx) << 8) |
-                           (static_cast<uint64_t>(m_block_idx) << 24) |
-                           (static_cast<uint64_t>(n_block_idx) << 32) |
-                           (static_cast<uint64_t>(trace_tile) << 40));
-            if constexpr (kTrace)
-                ++ trace_tile;
+
             const uint32_t epilogue_wg_m_idx = epilogue_wg_idx / kWarpgroupSplitN;
             const uint32_t epilogue_wg_n_idx = epilogue_wg_idx - epilogue_wg_m_idx * kWarpgroupSplitN;
             const uint32_t wg_n_offset = epilogue_wg_n_idx * WG_BLOCK_N;
@@ -1928,18 +1780,16 @@ sm90_fp8_fused_mega_moe_impl(void* y,
             }
             if constexpr (not kMXFP4SplitM)
                 ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
-            trace_math(41, kSFProloguePrefetch ? (sf_pf_hit ? 1u : 0u) : 0u);   // SF_READY (weight SF staged; mainloop about to start; aux 1 = prefetched)
 
             // prologue prefetch: warp 0 peeks the tile table's next entry (a not-ready tag (3) or the end marker (0) leaves
             // sf_pf_key at 0 and the next prologue loads as before) and issues the next tile's weight-SF loads into registers:
-            // lane j takes k-block j's (gate, up) SF for an L1 tile, the lo / hi SF for an L2 tile (event 48 SF_PEEK in the trace).
+            // lane j takes k-block j's (gate, up) SF for an L1 tile, the lo / hi SF for an L2 tile.
             const auto sf_peek = [&]() {
                 if constexpr (kSFProloguePrefetch) {
                     using Sched = std::remove_reference_t<decltype(scheduler)>;
                     const TileEntry* next_entry = tile_table + scheduler.replay_next_idx;
                     const uint32_t tag_word = Sched::ld_acquire_tile_tag(next_entry);
                     const uint32_t tag = tag_word >> 30;
-                    trace_math(48, tag | (2u << 4));   // SF_PEEK (aux = tag | 2 << 4: the peek after the mainloop)
                     if (tag == 1u or tag == 2u) {
                         uint32_t nx_expert, nx_n_block;
                         nx_expert = tag_word & ((1u << Sched::kEBits) - 1u);
@@ -2148,8 +1998,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
             // The stage of k-block k is released only after its own WGMMA, so waiting for k + 1 while holding k needs >= 2 stages.
             // `mxfp4_buf` persists across tiles: a tile's first decode targets the buffer its predecessor's last WGMMA did not
             // read (both are free anyway: the predecessor ends on wg_bar after its last wait<0>).
-            const auto mxfp4_mainloop = [&](float* accum, float* final_accum,
-                                            uint32_t& prof_wait, uint32_t& prof_decode, uint32_t& prof_rest) {
+            const auto mxfp4_mainloop = [&](float* accum, float* final_accum) {
                 if constexpr (kMXFP4Weights) {
                     DG_STATIC_ASSERT(kNumStages >= 2, "MXFP4 decode lookahead holds one stage while waiting for the next");
                     const auto wg_bar = [&]() { ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx); };
@@ -2183,41 +2032,28 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                     // when the secondary could not
                     const float w_scale = mxfp4_weight_scale * mxfp4_act_scale_mul;
                     const bool per64 = block_phase == sched::BlockPhase::Linear2 and not kL2ActSFPerBlockK;
-                    uint32_t prof_t = 0;
-                    const auto prof_mark = [&](uint32_t& acc) {
-                        if constexpr (kTrace) {
-                            const uint32_t now = sm90_fp8_fused_mega_moe_prof_clock();
-                            acc += now - prof_t;
-                            prof_t = now;
-                        }
-                    };
-                    if constexpr (kTrace)
-                        prof_t = sm90_fp8_fused_mega_moe_prof_clock();
 
                     if constexpr (kMXFP4ExpandedBuffers == 2) {
                         if (num_k_blocks != 0) {
                             full_barriers[stage_idx]->wait(phase);
-                            prof_mark(prof_wait);
+
                             decode_mxfp4_stage(stage_idx, mxfp4_buf);
                             cutlass::arch::fence_view_async_shared();
                             wg_bar();
-                            prof_mark(prof_decode);
+
                         }
                     }
                     for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
                         if constexpr (kMXFP4ExpandedBuffers == 1) {
                             full_barriers[stage_idx]->wait(phase);
-                            prof_mark(prof_wait);
+
                             wg_bar();
                             decode_mxfp4_stage(stage_idx, 0);
                             cutlass::arch::fence_view_async_shared();
                             wg_bar();
-                            prof_mark(prof_decode);
+
                         }
-                        if constexpr (kTrace) {
-                            if (k_block_idx == 0)
-                                trace_math(42, 0);   // FIRST_STAGE_READY
-                        }
+
                         const float* sfa = smem_sfa[stage_idx];
                         const float s0_lo = ptx::ld_shared(sfa + row_offset_r0) * w_scale;
                         const float s1_lo = ptx::ld_shared(sfa + row_offset_r1) * w_scale;
@@ -2228,12 +2064,12 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                             if (k_block_idx + 1 < num_k_blocks) {
                                 const uint32_t next_stage = stage_idx == kNumStages - 1 ? 0 : stage_idx + 1;
                                 const uint32_t next_phase = phase ^ (next_stage == 0 ? 1u : 0u);
-                                prof_mark(prof_rest);
+
                                 full_barriers[next_stage]->wait(next_phase);
-                                prof_mark(prof_wait);
+
                                 decode_mxfp4_stage(next_stage, buf ^ 1u);
                                 cutlass::arch::fence_view_async_shared();
-                                prof_mark(prof_decode);
+
                             }
                         }
                         ptx::warpgroup_wait<0>();
@@ -2253,7 +2089,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                             wg_bar();
                             mxfp4_buf ^= 1u;
                         }
-                        prof_mark(prof_rest);
+
                     }
                 }
             };
@@ -2269,21 +2105,14 @@ sm90_fp8_fused_mega_moe_impl(void* y,
             // half h, swap accumulator i) for the direct epilogue instead of transposing them into the regular layout
             // forced inline: with the N40 bucket (mode 7) NVVM compiled this lambda as a real function (STACK 2128, ~1000 LDL / 880 STL);
             // SASS-neutral on the mode 4 / 5 instances (notes §41)
-            const auto mxfp4_swap_mainloop = [&](float* final_accum, uint32_t& prof_wait, uint32_t& prof_decode, uint32_t& prof_rest) CUTLASS_LAMBDA_FUNC_INLINE {
+            const auto mxfp4_swap_mainloop = [&](float* final_accum) CUTLASS_LAMBDA_FUNC_INLINE {
                 if constexpr (kMXFP4Weights and kMXFP4SwapAB) {
                     const auto wg_bar = [&]() { ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx); };
                     const float w_scale = mxfp4_weight_scale * mxfp4_act_scale_mul;
                     const bool per64 = block_phase == sched::BlockPhase::Linear2 and not kL2ActSFPerBlockK;
                     const auto desc_w0 = kMXFP4Tiled ? mma::sm90::make_smem_desc(smem_expanded_b + smem_b_wg_offset, 0, 128, 1024)
                                                      : mma::sm90::make_smem_desc(smem_expanded_b + smem_b_wg_offset, 1);
-                    uint32_t prof_t = 0;
-                    const auto prof_mark = [&](uint32_t& acc) {
-                        if constexpr (kTrace) {
-                            const uint32_t now = sm90_fp8_fused_mega_moe_prof_clock();
-                            acc += now - prof_t;
-                            prof_t = now;
-                        }
-                    };
+
                     const auto run = [&]<uint32_t N>() {
                         using SwapWGMMA = typename mma::sm90::FP8MMASelector<N>::type;
                         constexpr uint32_t kSwapAccum = SwapWGMMA::kNumAccum;
@@ -2329,8 +2158,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                                 }
                             }
                         };
-                        if constexpr (kTrace)
-                            prof_t = sm90_fp8_fused_mega_moe_prof_clock();
+
                         // every bucket up to N48 (modes 6 / 7) runs the register-A loop; N > kMXFP4SwapMaxBucket transposes through the expanded
                         // tiles after the loop (the direct epilogue is written for 32 tokens)
                         if constexpr (kMXFP4DecodeMode >= 4) {
@@ -2387,14 +2215,14 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                                 if (k_block_idx + 1 < num_k_blocks) {
                                     const uint32_t next_stage = stage_idx == kNumStages - 1 ? 0 : stage_idx + 1;
                                     const uint32_t next_phase = phase ^ (next_stage == 0 ? 1u : 0u);
-                                    prof_mark(prof_rest);
+
                                     full_barriers[next_stage]->wait(next_phase);
-                                    prof_mark(prof_wait);
+
                                     decode_mxfp4_stage_regs(next_stage, nxt);
-                                    prof_mark(prof_decode);
+
                                 }
                                 ptx::warpgroup_wait<0>();
-                                prof_mark(prof_sub[0]);
+
                                 const float* sfa = smem_sfa[stage_idx];
                                 promote(sfa);
                                 if (per64) {
@@ -2405,7 +2233,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                                 // the fragments stay allocated until the WGMMA reading them completed
                                 fence_frag(cur);
                                 release_empty_stage(stage_idx);
-                                prof_mark(prof_sub[1]);
+
                                 advance_pipeline(k_block_idx);
                             };
                             // compile-time stages (notes §47): every tile consumes num_k_blocks stages of the ring and both GEMMs' k-block counts are
@@ -2437,14 +2265,14 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                                     else
                                         issue_rs.template operator()<0, 4, kS>(cur, kS);
                                     if (has_next) {
-                                        prof_mark(prof_rest);
+
                                         full_barriers[kNext]->wait(kNext == 0 ? round_phase ^ 1u : round_phase);
-                                        prof_mark(prof_wait);
+
                                         decode_mxfp4_stage_regs(kNext, nxt);
-                                        prof_mark(prof_decode);
+
                                     }
                                     ptx::warpgroup_wait<0>();
-                                    prof_mark(prof_sub[0]);
+
                                     const float* sfa = smem_sfa[kS];
                                     promote(sfa);
                                     if (per64) {
@@ -2455,14 +2283,12 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                                     // the fragments stay allocated until the WGMMA reading them completed
                                     fence_frag(cur);
                                     release_empty_stage(kS);
-                                    prof_mark(prof_sub[1]);
+
                                 };
                                 full_barriers[0]->wait(phase);
-                                prof_mark(prof_wait);
+
                                 decode_mxfp4_stage_regs(0, frag0);
-                                prof_mark(prof_decode);
-                                if constexpr (kTrace)
-                                    trace_math(42, 0);   // FIRST_STAGE_READY
+
                                 uint32_t round_phase = phase;
                                 #pragma unroll 1
                                 for (uint32_t r = 0; r < kNumRounds; ++ r) {
@@ -2478,11 +2304,9 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                             } else {
                             if (num_k_blocks != 0) {
                                 full_barriers[stage_idx]->wait(phase);
-                                prof_mark(prof_wait);
+
                                 decode_mxfp4_stage_regs(stage_idx, frag0);
-                                prof_mark(prof_decode);
-                                if constexpr (kTrace)
-                                    trace_math(42, 0);   // FIRST_STAGE_READY
+
                             }
                             if constexpr (kRSDoubleBuffer) {
                                 for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; ) {
@@ -2494,18 +2318,18 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                                 // the fragments the in-flight WGMMA reads)
                                 for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
                                     if (k_block_idx != 0) {
-                                        prof_mark(prof_rest);
+
                                         full_barriers[stage_idx]->wait(phase);
-                                        prof_mark(prof_wait);
+
                                         decode_mxfp4_stage_regs(stage_idx, frag0);
-                                        prof_mark(prof_decode);
+
                                     }
                                     if (per64)
                                         issue_rs.template operator()<0, 2>(frag0, stage_idx);
                                     else
                                         issue_rs.template operator()<0, 4>(frag0, stage_idx);
                                     ptx::warpgroup_wait<0>();
-                                    prof_mark(prof_sub[0]);
+
                                     const float* sfa = smem_sfa[stage_idx];
                                     promote(sfa);
                                     if (per64) {
@@ -2515,38 +2339,35 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                                     }
                                     fence_frag(frag0);
                                     release_empty_stage(stage_idx);
-                                    prof_mark(prof_sub[1]);
+
                                 }
                             }
                             }   // kStaticStages
                         } else {
                         if (num_k_blocks != 0) {
                             full_barriers[stage_idx]->wait(phase);
-                            prof_mark(prof_wait);
+
                             decode_mxfp4_stage(stage_idx, mxfp4_buf);
                             cutlass::arch::fence_view_async_shared();
                             wg_bar();
-                            prof_mark(prof_decode);
+
                         }
                         for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
-                            if constexpr (kTrace) {
-                                if (k_block_idx == 0)
-                                    trace_math(42, 0);   // FIRST_STAGE_READY
-                            }
+
                             const uint32_t buf = mxfp4_buf;
                             issue(stage_idx, buf, 0, per64 ? (BLOCK_K / 2) / SwapWGMMA::K : BLOCK_K / SwapWGMMA::K);
                             if (k_block_idx + 1 < num_k_blocks) {
                                 const uint32_t next_stage = stage_idx == kNumStages - 1 ? 0 : stage_idx + 1;
                                 const uint32_t next_phase = phase ^ (next_stage == 0 ? 1u : 0u);
-                                prof_mark(prof_rest);
+
                                 full_barriers[next_stage]->wait(next_phase);
-                                prof_mark(prof_wait);
+
                                 decode_mxfp4_stage(next_stage, buf ^ 1u);
                                 cutlass::arch::fence_view_async_shared();
-                                prof_mark(prof_decode);
+
                             }
                             ptx::warpgroup_wait<0>();
-                            prof_mark(prof_sub[0]);
+
                             const float* sfa = smem_sfa[stage_idx];
                             if (per64) {
                                 promote(sfa);
@@ -2558,10 +2379,10 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                                 promote(sfa);
                                 release_empty_stage(stage_idx);
                             }
-                            prof_mark(prof_sub[1]);
+
                             wg_bar();
                             mxfp4_buf ^= 1u;
-                            prof_mark(prof_sub[2]);
+
                         }
                         }
                         if constexpr (kMXFP4DirectSwapEpi and N <= kMXFP4SwapMaxBucket) {
@@ -2664,16 +2485,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                                      : "=r"(r) : "r"(pred ? 1u : 0u), "r"(kEpilogueWGBarrierStartIdx + epilogue_wg_idx) : "memory");
                         return r != 0u;
                     };
-                    uint32_t prof_t = 0, prof_wait = 0, prof_decode = 0, prof_rest = 0;
-                    const auto prof_mark = [&](uint32_t& acc) {
-                        if constexpr (kTrace) {
-                            const uint32_t now = sm90_fp8_fused_mega_moe_prof_clock();
-                            acc += now - prof_t;
-                            prof_t = now;
-                        }
-                    };
-                    if constexpr (kTrace)
-                        prof_t = sm90_fp8_fused_mega_moe_prof_clock();
+
                     // decode k-block `stage` into tile b once the peer's WGMMA on b (two k-blocks back) completed; every own warp passed
                     // its wait<0> of that WGMMA before this sync, so the sync also orders the own warpgroup's WAR
                     const auto decode_into = [&](const uint32_t& stage, const uint32_t& b) {
@@ -2682,15 +2494,14 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                         cutlass::arch::fence_view_async_shared();
                         ready_arrive(b);
                     };
-                    // kTrace only: FIRST_STAGE_READY aux 1 = the first k-block was decoded under the previous tile's last WGMMA
-                    const bool trace_pre_decoded = mxfp4_pre_decoded;
+
                     if (num_k_blocks != 0) {
                         if (not mxfp4_pre_decoded) {
                             mxfp4_flush_pub();
                             full_barriers[stage_idx]->wait(phase);
-                            prof_mark(prof_wait);
+
                             decode_into(stage_idx, mxfp4_buf);
-                            prof_mark(prof_decode);
+
                         }
                         mxfp4_pre_decoded = false;
                     }
@@ -2835,8 +2646,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                             uint32_t frag0[2][4][4], frag1[2][4][4];
                             {
                                 // k-block 0: SS on tile mxfp4_buf, the fragments of k-block 1 into frag0 under it
-                                if constexpr (kTrace)
-                                    trace_math(42, trace_pre_decoded ? 1u : 0u);   // FIRST_STAGE_READY (aux 1: pre-decoded)
                                 const uint32_t buf = mxfp4_buf;
                                 load_sf();
                                 ready_wait(buf);
@@ -2858,17 +2667,17 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                                     mxfp4_flush_pub();
                                 const uint32_t next_stage = stage_idx == kNumStages - 1 ? 0 : stage_idx + 1;
                                 const uint32_t next_phase = phase ^ (next_stage == 0 ? 1u : 0u);
-                                prof_mark(prof_rest);
+
                                 full_barriers[next_stage]->wait(next_phase);
-                                prof_mark(prof_wait);
+
                                 decode_regs(next_stage, frag0);
-                                prof_mark(prof_decode);
+
                                 ptx::warpgroup_wait<0>();
                                 retire();
                                 free_arrive(buf);
                                 mxfp4_buf ^= 1u;
                                 advance_pipeline(k_block_idx);
-                                prof_mark(prof_rest);
+
                             }
                             // a register-A k-block that decodes the next one into `nxt` under its WGMMA
                             const auto rs_step = [&](uint32_t (&cur)[2][4][4], uint32_t (&nxt)[2][4][4]) CUTLASS_LAMBDA_FUNC_INLINE {
@@ -2877,17 +2686,17 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                                 issue_rs(cur);
                                 const uint32_t next_stage = stage_idx == kNumStages - 1 ? 0 : stage_idx + 1;
                                 const uint32_t next_phase = phase ^ (next_stage == 0 ? 1u : 0u);
-                                prof_mark(prof_rest);
+
                                 full_barriers[next_stage]->wait(next_phase);
-                                prof_mark(prof_wait);
+
                                 decode_regs(next_stage, nxt);
-                                prof_mark(prof_decode);
+
                                 ptx::warpgroup_wait<0>();
                                 // the fragments stay allocated until the WGMMA reading them completed
                                 fence_frag(cur);
                                 retire();
                                 advance_pipeline(k_block_idx);
-                                prof_mark(prof_rest);
+
                             };
                             // the last k-block: the next stage of the ring is the next tile's first k-block, decoded into tile mxfp4_buf
                             // under this WGMMA only when it has landed (see the SS loop below for why this must not block)
@@ -2900,17 +2709,17 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                                 const bool next_ready = mxfp4_wg_vote_or(warp_idx_in_wg == 0 and lane_idx == 0 and
                                                                          full_barriers[next_stage]->test_wait(next_phase));
                                 if (next_ready) {
-                                    prof_mark(prof_rest);
+
                                     full_barriers[next_stage]->wait(next_phase);
                                     decode_into(next_stage, mxfp4_buf);
-                                    prof_mark(prof_decode);
+
                                     mxfp4_pre_decoded = true;
                                 }
                                 ptx::warpgroup_wait<0>();
                                 fence_frag(cur);
                                 retire();
                                 advance_pipeline(k_block_idx);
-                                prof_mark(prof_rest);
+
                             };
                             // k-blocks 1 .. K - 2 decode ahead (frag0 holds k-block 1), K - 1 is the last
                             constexpr uint32_t kNumAheadSteps = kNumKBlocks - 2;
@@ -2927,10 +2736,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                             }
                         } else {
                         for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
-                            if constexpr (kTrace) {
-                                if (k_block_idx == 0)
-                                    trace_math(42, trace_pre_decoded ? 1u : 0u);   // FIRST_STAGE_READY (aux 1: pre-decoded)
-                            }
+
                             const uint32_t buf = mxfp4_buf;
                             float a0 = 1.0f, a1 = 1.0f;
                             // dual swap tail: the regular rescale, per token column (the regular path's r0 / r1 expression). The SF is read
@@ -3021,11 +2827,11 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                             const uint32_t next_stage = stage_idx == kNumStages - 1 ? 0 : stage_idx + 1;
                             const uint32_t next_phase = phase ^ (next_stage == 0 ? 1u : 0u);
                             if (k_block_idx + 1 < num_k_blocks) {
-                                prof_mark(prof_rest);
+
                                 full_barriers[next_stage]->wait(next_phase);
-                                prof_mark(prof_wait);
+
                                 decode_into(next_stage, buf ^ 1u);
-                                prof_mark(prof_decode);
+
                             } else {
                                 // the next stage of the ring is the next tile's first k-block: when it has landed, decode it under this
                                 // WGMMA. Only a test: that tile may be an L2 tile waiting on this tile's L1 output, so blocking here could
@@ -3037,10 +2843,10 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                                 const bool next_ready = mxfp4_wg_vote_or(warp_idx_in_wg == 0 and lane_idx == 0 and
                                                                          full_barriers[next_stage]->test_wait(next_phase));
                                 if (next_ready) {
-                                    prof_mark(prof_rest);
+
                                     full_barriers[next_stage]->wait(next_phase);
                                     decode_into(next_stage, buf ^ 1u);
-                                    prof_mark(prof_decode);
+
                                     mxfp4_pre_decoded = true;
                                 }
                             }
@@ -3055,7 +2861,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                             free_arrive(buf);
                             mxfp4_buf ^= 1u;
                             prev_a0 = a0, prev_a1 = a1;
-                            prof_mark(prof_rest);
+
                         }
                         }
                         if constexpr (kActive) {
@@ -3232,13 +3038,9 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                         run.template operator()<1, kMXFP4SplitMSwapN>();
                     else
                         run.template operator()<0, kMXFP4SplitMSwapN>();
-                    if constexpr (kTrace) {
-                        const uint32_t ph = block_phase == sched::BlockPhase::Linear1 ? 0u : 1u;
-                        prof_total[ph][0] += prof_wait, prof_total[ph][1] += prof_decode, prof_total[ph][2] += prof_rest;
-                    }
+
                 }
             };
-
 
             const auto preexpanded_mainloop = [&](float* accum) CUTLASS_LAMBDA_FUNC_INLINE {
                 float prev0 = 1.0f, prev1 = 1.0f;
@@ -3504,10 +3306,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                                 full_barriers[stage_idx]->wait(phase);
                                 ld_act_sf(stage_idx, cur_a0, cur_a1);
                             }
-                            if constexpr (kTrace) {
-                                if (k_block_idx == 0)
-                                    trace_math(42, 0);   // FIRST_STAGE_READY
-                            }
+
                             if (k_block_idx != 0) {
                                 ratios(prev_scale_a_0, prev_scale_a_1, pw0, pw1, cur_a0, cur_a1, w0, w1, r0, r1, r2, r3);
                                 apply_ratios(r0, r1, r2, r3);
@@ -3570,10 +3369,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                     if (not hoisted)
                     for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
                         full_barriers[stage_idx]->wait(phase);
-                        if constexpr (kTrace) {
-                            if (k_block_idx == 0)
-                                trace_math(42, 0);   // FIRST_STAGE_READY
-                        }
 
                         float scale_a_0_lo, scale_a_1_lo;
                         float scale_a_0_hi, scale_a_1_hi;
@@ -3711,10 +3506,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                 } else {
                     for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
                         full_barriers[stage_idx]->wait(phase);
-                        if constexpr (kTrace) {
-                            if (k_block_idx == 0)
-                                trace_math(42, 0);   // FIRST_STAGE_READY
-                        }
 
                         float scale_a_0_lo, scale_a_1_lo;
                         float scale_a_0_hi, scale_a_1_hi;
@@ -3839,38 +3630,21 @@ sm90_fp8_fused_mega_moe_impl(void* y,
             } else {
                 DG_STATIC_ASSERT(kNumSFGroupsPerWG == 1, "The promotion path assumes one weight-SF block per warpgroup tile");
                 float accum[kAccumPerThread];
-                // kTrace only: per-tile cycle split of the mainloop (clock(), SM-local): full-barrier wait / MXFP4 decode / the rest
                 // (WGMMA issue + wait + stage release + promotion), emitted as events 46 / 47 after the loop
-                uint32_t prof_wait = 0, prof_decode = 0, prof_rest = 0;
 
                 if constexpr (kMXFP4Weights and kMXFP4SwapAB) {
                     // per-tile hybrid: swapAB while the tile's tokens fit the largest swap bucket, else the regular mainloop (both
                     // keep the same stage / expanded-buffer / barrier protocol, so tiles of either kind may follow each other)
                     if (valid_m <= kMXFP4SwapMaxValidM)
-                        mxfp4_swap_mainloop(final_accum, prof_wait, prof_decode, prof_rest);
+                        mxfp4_swap_mainloop(final_accum);
                     else
-                        mxfp4_mainloop(accum, final_accum, prof_wait, prof_decode, prof_rest);
+                        mxfp4_mainloop(accum, final_accum);
                 } else if constexpr (kMXFP4Weights) {
-                    mxfp4_mainloop(accum, final_accum, prof_wait, prof_decode, prof_rest);
+                    mxfp4_mainloop(accum, final_accum);
                 } else {
                 for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
-                    uint32_t prof_t0 = 0;
-                    if constexpr (kTrace)
-                        prof_t0 = sm90_fp8_fused_mega_moe_prof_clock();
+
                     full_barriers[stage_idx]->wait(phase);
-                    if constexpr (kTrace) {
-                        const uint32_t prof_t1 = sm90_fp8_fused_mega_moe_prof_clock();
-                        prof_wait += prof_t1 - prof_t0;
-                        prof_t0 = prof_t1;
-                    }
-                    const auto prof_end_of_k_block = [&]() {
-                        if constexpr (kTrace)
-                            prof_rest += sm90_fp8_fused_mega_moe_prof_clock() - prof_t0;
-                    };
-                    if constexpr (kTrace) {
-                        if (k_block_idx == 0)
-                            trace_math(42, 0);   // FIRST_STAGE_READY
-                    }
 
                     // Read SF (must precede warpgroup_arrive)
                     float scale_a_0_lo, scale_a_1_lo;
@@ -3904,69 +3678,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                     }
 
                     if (block_phase == sched::BlockPhase::Linear1) {
-                        if constexpr (kSwapABActive) {
-                            auto run_swap_ab_l1 = [&]<uint32_t N_SWAP>() {
-                                using SwapWGMMA = typename mma::sm90::FP8MMASelector<N_SWAP>::type;
-                                constexpr uint32_t kSwapAccum = SwapWGMMA::kNumAccum;
-                                float swap_accum[kSwapAccum];
-
-                                #pragma unroll
-                                for (uint32_t i = 0; i < kSwapAccum; ++ i)
-                                    ptx::warpgroup_fence_operand(swap_accum[i]);
-                                ptx::warpgroup_arrive();
-                                #pragma unroll
-                                for (uint32_t k = 0; k < BLOCK_K / SwapWGMMA::K; ++ k) {
-                                    auto desc_a = smem_desc_b(stage_idx, smem_b_wg_offset + k * SwapWGMMA::K);
-                                    auto desc_b = smem_desc_a(stage_idx, k * SwapWGMMA::K);
-                                    SwapWGMMA::wgmma(desc_a, desc_b, swap_accum, k);
-                                }
-                                ptx::warpgroup_commit_batch();
-                                #pragma unroll
-                                for (uint32_t i = 0; i < kSwapAccum; ++ i)
-                                    ptx::warpgroup_fence_operand(swap_accum[i]);
-                                ptx::warpgroup_wait<0>();
-
-                                #pragma unroll
-                                for (uint32_t i = 0; i < kSwapAccum / 4; ++ i) {
-                                    const uint32_t token_0 = i * 8 + col_idx * 2;
-                                    const uint32_t token_1 = token_0 + 1;
-                                    const float scale_0 = token_0 < valid_m ?
-                                        ptx::ld_shared(smem_sfa[stage_idx] + token_0) : 0.0f;
-                                    const float scale_1 = token_1 < valid_m ?
-                                        ptx::ld_shared(smem_sfa[stage_idx] + token_1) : 0.0f;
-                                    final_accum[i * 4 + 0] += scale_0 * gate_sf * swap_accum[i * 4 + 0];
-                                    final_accum[i * 4 + 2] += scale_0 * up_sf * swap_accum[i * 4 + 2];
-                                    final_accum[i * 4 + 1] += scale_1 * gate_sf * swap_accum[i * 4 + 1];
-                                    final_accum[i * 4 + 3] += scale_1 * up_sf * swap_accum[i * 4 + 3];
-                                }
-
-                                release_empty_stage(stage_idx);
-                            };
-
-                            const uint32_t n_swap = ((valid_m + 7u) / 8u) * 8u;
-                            if constexpr (kIntermediateHidden <= 2048) {
-                                if (n_swap <= 8) {
-                                    run_swap_ab_l1.template operator()<8>();
-                                } else if (n_swap <= 16) {
-                                    run_swap_ab_l1.template operator()<16>();
-                                } else if (n_swap <= 32) {
-                                    run_swap_ab_l1.template operator()<32>();
-                                } else {
-                                    run_swap_ab_l1.template operator()<64>();
-                                }
-                            } else {
-                                switch (n_swap) {
-                                    case 8:  run_swap_ab_l1.template operator()<8>();  break;
-                                    case 16: run_swap_ab_l1.template operator()<16>(); break;
-                                    case 24: run_swap_ab_l1.template operator()<24>(); break;
-                                    case 32: run_swap_ab_l1.template operator()<32>(); break;
-                                    case 40: run_swap_ab_l1.template operator()<40>(); break;
-                                    case 48: run_swap_ab_l1.template operator()<48>(); break;
-                                    case 56: run_swap_ab_l1.template operator()<56>(); break;
-                                    default: run_swap_ab_l1.template operator()<64>(); break;
-                                }
-                            }
-                        } else {
+                        {
                             // Single per-128 K-block WGMMA group
                             #pragma unroll
                             for (uint32_t i = 0; i < kAccumPerThread; ++ i) ptx::warpgroup_fence_operand(accum[i]);
@@ -3997,92 +3709,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                             }
                         }
                     } else {
-                        if constexpr (kSwapABActive) {
-                            DG_STATIC_ASSERT(kL2ActsSFGranK == 64,
-                                             "L2 swapAB assumes per-64 activation scales");
-                            auto run_swap_ab_l2 = [&]<uint32_t N_SWAP>() {
-                                using SwapWGMMA = typename mma::sm90::FP8MMASelector<N_SWAP>::type;
-                                constexpr uint32_t kSwapAccum = SwapWGMMA::kNumAccum;
-                                float swap_accum[kSwapAccum];
-
-                                auto promote_swap_accum = [&](const uint32_t& sf_group) {
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < kSwapAccum / 4; ++ i) {
-                                        const uint32_t token_0 = i * 8 + col_idx * 2;
-                                        const uint32_t token_1 = token_0 + 1;
-                                        const float scale_0 = token_0 < valid_m ?
-                                            ptx::ld_shared(smem_sfa[stage_idx] + sf_group * BLOCK_M + token_0) : 0.0f;
-                                        const float scale_1 = token_1 < valid_m ?
-                                            ptx::ld_shared(smem_sfa[stage_idx] + sf_group * BLOCK_M + token_1) : 0.0f;
-                                        final_accum[i * 4 + 0] += scale_0 * l2_sf * swap_accum[i * 4 + 0];
-                                        final_accum[i * 4 + 2] += scale_0 * l2_sf * swap_accum[i * 4 + 2];
-                                        final_accum[i * 4 + 1] += scale_1 * l2_sf * swap_accum[i * 4 + 1];
-                                        final_accum[i * 4 + 3] += scale_1 * l2_sf * swap_accum[i * 4 + 3];
-                                    }
-                                };
-
-                                #pragma unroll
-                                for (uint32_t i = 0; i < kSwapAccum; ++ i)
-                                    ptx::warpgroup_fence_operand(swap_accum[i]);
-                                ptx::warpgroup_arrive();
-                                #pragma unroll
-                                for (uint32_t k = 0; k < (BLOCK_K / 2) / SwapWGMMA::K; ++ k) {
-                                    auto desc_a = smem_desc_b(stage_idx, smem_b_wg_offset + k * SwapWGMMA::K);
-                                    auto desc_b = smem_desc_a(stage_idx, k * SwapWGMMA::K);
-                                    SwapWGMMA::wgmma(desc_a, desc_b, swap_accum, k);
-                                }
-                                ptx::warpgroup_commit_batch();
-                                #pragma unroll
-                                for (uint32_t i = 0; i < kSwapAccum; ++ i)
-                                    ptx::warpgroup_fence_operand(swap_accum[i]);
-                                ptx::warpgroup_wait<0>();
-                                promote_swap_accum(0);
-
-                                #pragma unroll
-                                for (uint32_t i = 0; i < kSwapAccum; ++ i)
-                                    ptx::warpgroup_fence_operand(swap_accum[i]);
-                                ptx::warpgroup_arrive();
-                                #pragma unroll
-                                for (uint32_t k = 0; k < (BLOCK_K / 2) / SwapWGMMA::K; ++ k) {
-                                    const uint32_t k_off = (BLOCK_K / 2) + k * SwapWGMMA::K;
-                                    auto desc_a = smem_desc_b(stage_idx, smem_b_wg_offset + k_off);
-                                    auto desc_b = smem_desc_a(stage_idx, k_off);
-                                    SwapWGMMA::wgmma(desc_a, desc_b, swap_accum, k);
-                                }
-                                ptx::warpgroup_commit_batch();
-                                #pragma unroll
-                                for (uint32_t i = 0; i < kSwapAccum; ++ i)
-                                    ptx::warpgroup_fence_operand(swap_accum[i]);
-                                ptx::warpgroup_wait<0>();
-                                promote_swap_accum(1);
-
-                                release_empty_stage(stage_idx);
-                            };
-
-                            const uint32_t n_swap = ((valid_m + 7u) / 8u) * 8u;
-                            if constexpr (kIntermediateHidden <= 2048) {
-                                if (n_swap <= 8) {
-                                    run_swap_ab_l2.template operator()<8>();
-                                } else if (n_swap <= 16) {
-                                    run_swap_ab_l2.template operator()<16>();
-                                } else if (n_swap <= 32) {
-                                    run_swap_ab_l2.template operator()<32>();
-                                } else {
-                                    run_swap_ab_l2.template operator()<64>();
-                                }
-                            } else {
-                                switch (n_swap) {
-                                    case 8:  run_swap_ab_l2.template operator()<8>();  break;
-                                    case 16: run_swap_ab_l2.template operator()<16>(); break;
-                                    case 24: run_swap_ab_l2.template operator()<24>(); break;
-                                    case 32: run_swap_ab_l2.template operator()<32>(); break;
-                                    case 40: run_swap_ab_l2.template operator()<40>(); break;
-                                    case 48: run_swap_ab_l2.template operator()<48>(); break;
-                                    case 56: run_swap_ab_l2.template operator()<56>(); break;
-                                    default: run_swap_ab_l2.template operator()<64>(); break;
-                                }
-                            }
-                        } else if constexpr (kL2ActSFPerBlockK) {
+                        if constexpr (kL2ActSFPerBlockK) {
                             // The per-128 act SF: no per-64 split — one full-BLOCK_K
                             // WGMMA group, single promotion with the k-block's per-row scale.
                             #pragma unroll
@@ -4162,18 +3789,11 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                             }
                         }
                     }
-                    prof_end_of_k_block();
+
                 }
-                }
-                if constexpr (kTrace) {
-                    const uint32_t p = block_phase == sched::BlockPhase::Linear1 ? 0u : 1u;
-                    prof_total[p][0] += prof_wait, prof_total[p][1] += prof_decode, prof_total[p][2] += prof_rest;
-                    prof_total[p][3] += prof_sub[0], prof_total[p][4] += prof_sub[1], prof_total[p][5] += prof_sub[2];
-                    prof_sub[0] = prof_sub[1] = prof_sub[2] = 0;
                 }
 
             }
-            trace_math(43, 0);   // MAINLOOP_END (last warpgroup_wait<0> of the tile done)
             if constexpr (kSplitK) {
                 if (scheduler.current_split) {
                     // tile slot: L1 tiles by (pool block, n-block), L2 tiles behind all L1 slots
@@ -4193,7 +3813,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                         if (epilogue_warp_idx == 0 and cute::elect_one_sync())
                             ptx::red_add_rel(split_k_flags + slot, 1u);
                         __syncwarp();
-                        trace_math(44, 2);   // EPILOGUE_END (aux 2: split-K half 1, partial handed off)
                         return;
                     }
                     // every lane polls (warp-converged, no single-thread spin in the tile code)
@@ -4243,7 +3862,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                     if constexpr (kL2EpilogueRequiresFullSync)
                         sync_tile_math();
                 }
-                trace_math(44, 1);   // EPILOGUE_END (aux 1: no valid rows, epilogue skipped)
                 return;
             }
 
@@ -4258,147 +3876,9 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                     // slot can complete before its L1 tiles publish), so the acquire round trip is skipped; later generations wait
                     if (l2_empty_target > 0)
                         while (ptx::ld_acq(l2_empty_ptr) != l2_empty_target);
-                    trace_math(45, 0);   // RING_L2_SLOT_FREE (L1 epilogue may overwrite the L2-acts slot)
                 }
 
-                if constexpr (kSwapABActive) {
-                    auto silu = [](float x) -> float {
-                        const float e = kFastMath ? __expf(-x) : expf(-x);
-                        const float sig = kFastMath ? math::fast_rcp(1.0f + e) : 1.0f / (1.0f + e);
-                        return x * sig;
-                    };
-                    auto clamp_gate = [](float& x) {
-                        if constexpr (kActivationClamp != cute::numeric_limits<float>::infinity())
-                            x = cute::min(x, kActivationClamp);
-                    };
-                    auto clamp_up = [](float& x) {
-                        if constexpr (kActivationClamp != cute::numeric_limits<float>::infinity())
-                            x = cute::min(cute::max(x, -kActivationClamp), kActivationClamp);
-                    };
-
-                    const uint32_t out_col_base =
-                        wg_l1_out_n_offset + warp_idx_in_wg * 8 + row_idx;
-                    // XOR-swizzle of the FP32 staging tile: the 16 B column chunk is permuted by the token index ((c ^ t) & 7), a bijection
-                    // within each row that keeps 4-float vector accesses contiguous; the FP8 tile feeding the TMA store stays linear.
-                    DG_STATIC_ASSERT((L1_OUT_BLOCK_N & (L1_OUT_BLOCK_N - 1)) == 0 and
-                                     L1_OUT_BLOCK_N >= 4,
-                                     "swapAB FP32 staging swizzle needs a power-of-2 row");
-                    constexpr uint32_t kSwapL1FP32SwizzleMask = L1_OUT_BLOCK_N / 4 - 1;
-                    auto swap_l1_fp32_idx = [](const uint32_t& token, const uint32_t& col) {
-                        return token * L1_OUT_BLOCK_N +
-                               (col ^ ((token & kSwapL1FP32SwizzleMask) << 2));
-                    };
-                    auto store_l1_swap_chunk = [&](const uint32_t& i) {
-                        const uint32_t token_0 = i * 8 + col_idx * 2;
-                        const uint32_t token_1 = token_0 + 1;
-                        if (token_0 < valid_m) {
-                            float g0 = final_accum[i * 4 + 0];
-                            float u0 = final_accum[i * 4 + 2];
-                            clamp_gate(g0);
-                            clamp_up(u0);
-                            smem_cd_swap_l1_fp32[swap_l1_fp32_idx(token_0, out_col_base)] =
-                                silu(g0) * u0;
-                        }
-                        if (token_1 < valid_m) {
-                            float g1 = final_accum[i * 4 + 1];
-                            float u1 = final_accum[i * 4 + 3];
-                            clamp_gate(g1);
-                            clamp_up(u1);
-                            smem_cd_swap_l1_fp32[swap_l1_fp32_idx(token_1, out_col_base)] =
-                                silu(g1) * u1;
-                        }
-                    };
-
-                    const uint32_t num_swap_token_chunks = (valid_m + 7u) / 8u;
-                    store_l1_swap_chunk(0);
-                    if (valid_m > 8) {
-                        #pragma unroll
-                        for (uint32_t i = 1; i < kSwapABTokenChunks; ++ i) {
-                            if (i < num_swap_token_chunks)
-                                store_l1_swap_chunk(i);
-                        }
-                    }
-
-                    ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
-
-                    for (uint32_t token = epilogue_thread_idx; token < valid_m; token += kNumEpilogueThreads) {
-                        const float weight = *l1_topk_weights_buffer
-                            .get_data_buffer(ring_m_idx + token)
-                            .get_base_ptr<float>();
-                        float weight_sf_inv;
-                        float amax = 0.0f;
-                        #pragma unroll
-                        for (uint32_t col = 0; col < L1_OUT_BLOCK_N; ++ col) {
-                            const float v = smem_cd_swap_l1_fp32[swap_l1_fp32_idx(token, col)];
-                            amax = cute::max(amax, cute::abs(v));
-                        }
-                        amax *= cute::abs(weight);
-                        float2 amax_pair = {amax, amax};
-                        float2 sf_pair, sf_inv_pair;
-                        sm90_fp8_fused_mega_moe_get_e4m3_sf_and_sf_inv<kMXFP4Weights>(amax_pair, sf_pair, sf_inv_pair);
-                        const float sf = sf_pair.x;
-                        weight_sf_inv = weight * sf_inv_pair.x;
-
-                        auto sf_base_ptr = l2_sf_buffer.get_base_ptr<float>();
-                        // The L2-activation SF pool is strided by SF_BLOCK_M (= align(BLOCK_M, 128)): the L2 producer reads it as
-                        // sfa_m_idx = ring_block_idx * SF_BLOCK_M and the non-swap L1 writes it so; this path must use the same stride.
-                        const uint32_t token_idx = ring_block_idx * SF_BLOCK_M + token;
-                        sf_base_ptr[n_block_idx * kNumPaddedSFPoolTokens + token_idx] = sf;
-
-                        #pragma unroll
-                        for (uint32_t col = 0; col < L1_OUT_BLOCK_N; col += 2) {
-                            // col is even, so col and col+1 share one 16B chunk and
-                            // stay adjacent under the swizzle.
-                            const uint32_t fp32_idx = swap_l1_fp32_idx(token, col);
-                            const float v0 = smem_cd_swap_l1_fp32[fp32_idx + 0] * weight_sf_inv;
-                            const float v1 = smem_cd_swap_l1_fp32[fp32_idx + 1] * weight_sf_inv;
-                            const __nv_fp8x2_e4m3 pair(make_float2(v0, v1));
-                            auto* ptr = reinterpret_cast<uint16_t*>(
-                                smem_cd_swap_l1_fp8 + token * L1_OUT_BLOCK_N + col);
-                            *ptr = pair.__x;
-                        }
-                    }
-
-                    ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
-
-                    if (epilogue_wg_n_idx == 0 and warp_idx_in_wg == 0 and cute::elect_one_sync()) {
-                        cute::tma_store_fence();
-                        cute::SM90_TMA_STORE_2D::copy(
-                            &tensor_map_l1_output,
-                            smem_cd_swap_l1_fp8,
-                            n_block_idx * L1_OUT_BLOCK_N,
-                            ring_m_idx);
-                        cute::tma_store_arrive();
-                    }
-                    __syncwarp();
-                    ptx::tma_store_wait<0>();
-
-                    if constexpr (kL2ArrivalCounter and kRingCoversFullPool) {
-                        if (epilogue_wg_n_idx == 0 and warp_idx_in_wg == 0 and cute::elect_one_sync()) {
-                            ptx::red_add_rel(
-                                reinterpret_cast<uint32_t*>(workspace.get_l2_arrival_mask_ptr(pool_block_idx)),
-                                kWarpgroupSplitN);
-                        }
-                    } else if constexpr (kRingCoversFullPool) {
-                        ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
-                        if (epilogue_warp_idx == 0 and cute::elect_one_sync()) {
-                            ptx::red_or_rel_gpu(
-                                workspace.get_l2_arrival_mask_ptr(pool_block_idx),
-                                1ull << n_block_idx);
-                        }
-                    } else {
-                        ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
-                        if (epilogue_warp_idx == 0 and cute::elect_one_sync()) {
-                            ptx::red_add_rel(
-                                workspace.get_l2_full_count_ptr(ring_block_idx), 1u);
-                            ptx::red_add(
-                                workspace.get_l1_empty_count_ptr(ring_block_idx), 1u);
-                        }
-                    }
-                    __syncwarp();
-                    if constexpr (kL2ArrivalCounter and kRingCoversFullPool)
-                        ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
-                } else {
+                {
 
                 if (mxfp4_direct_swap) {
                     // MXFP4 swap tile, direct epilogue on the swap accumulator layout. Thread (warp w, lane l) holds, per weight half h, the
@@ -4507,7 +3987,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                             }
                         }
                     }
-                    trace_epi(50, 0);   // EPI_MATH_DONE
                 } else {
                 // ---------------- L1 EPILOGUE: activation + FP8 quantize + TMA store ----------------
                 // `final_accum`: kAccumPerThread/4 chunks of 4 floats per thread = (r0c0, r0c1, r1c0, r1c1); gate and up chunks
@@ -4631,7 +4110,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                 sf_r0[g] = sf_pair.x; sf_inv_r0[g] = sf_inv_pair.x;
                 sf_r1[g] = sf_pair.y; sf_inv_r1[g] = sf_inv_pair.y;
                 }
-                trace_epi(50, 0);   // EPI_MATH_DONE (SwiGLU, weights, amax, SF; fp8 conversion is fused into the staging loop)
 
                 // Quantize into the staging tile through predicated 16-bit stores. With kL1OutSwizzled the tile is staged in the TMA
                 // SWIZZLE_128B layout: the 16 B chunk index of a 128 B row is XORed with (row & 7); r_0 and r_1 = r_0 + 8 share
@@ -4688,7 +4166,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                     ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
                 else
                     ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
-                trace_epi(51, 0);   // EPI_STAGED (fp8 tile in smem, warpgroup barrier passed)
 
                 // TMA store of the entire tile. Padding rows beyond `valid_m` hold stale FP8 / SF but are never consumed: the L2 tile
                 // loads them, but its NVLink-scatter epilogue is gated by `m_idx_in_block >= valid_m` and NaN accumulators stay in
@@ -4719,7 +4196,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                     }
                 }
                 __syncwarp();
-                trace_epi(52, 0);   // EPI_STORE_ISSUED
                 if constexpr (kMXFP4SplitMDeferPublish) {
                     DG_STATIC_ASSERT(not kMXFP4SplitMDeferPublish or (not kSplitNSharesSF and (kL2ArrivalCounter or not kRingCoversFullPool)),
                                      "deferred MXFP4 split-M publish: per-warpgroup counter arrivals");
@@ -4732,10 +4208,8 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                     } else {
                         mxfp4_pending_pub = reinterpret_cast<uint32_t*>(workspace.get_l2_arrival_mask_ptr(pool_block_idx));
                     }
-                    trace_epi(54, 1);   // EPI_PUBLISHED (aux 1: the drain and release deferred to the next tile)
                 } else {
                 ptx::tma_store_wait<0>();
-                trace_epi(53, 0);   // EPI_STORE_WAITED
 
                 // Notify L2 that this L1 output (and SF) is ready. Counter mode: independent WG tiles publish arrivals without a
                 // CTA-wide barrier. Ring mode: the mask-mode barrier flow with counting publishes, so every (m, n) L1 block
@@ -4779,7 +4253,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                     }
                 }
                 __syncwarp();
-                trace_epi(54, 0);   // EPI_PUBLISHED
                 }
                 // In the shared-tile split only the first warpgroup issues and drains the combined TMA store; gate the other
                 // warpgroup so it cannot overwrite the joint smem tile in the next block until that store has drained.
@@ -4796,7 +4269,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                 // ---------------- L2 EPILOGUE: BF16 cast + NVLink scatter ----------------
                 constexpr bool kFullRowL2Stage = kL2StageMode == 2 or kL2StageMode == 4;
                 constexpr bool kL2MetaPrefetch = kFullRowL2Stage, kL2StageSwizzle = kFullRowL2Stage;
-                constexpr bool kL2EpiSparse = BLOCK_M == 64 and not kFP8SwapAB and kL2StageMode == 0;
+                constexpr bool kL2EpiSparse = BLOCK_M == 64 and kL2StageMode == 0;
                 // row-metadata prefetch (kL2MetaPrefetch): lane l < 16 loads the TokenSrcMetadata of the warp's row l (row-pass staging
                 // emits the warp's 16 rows as h * 8 + g * 4 + rr, see below); each row's store takes it from that lane with shfl
                 uint32_t pf_meta_rank = 0, pf_meta_token = 0, pf_meta_topk = 0;
@@ -4826,15 +4299,8 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                 const uint32_t lane_in_row = lane_idx % 16;
                 const uint32_t cols_per_lane = WG_BLOCK_N / 16;
 
-                DG_STATIC_ASSERT(not kSwapABActive or WG_BLOCK_N == 64,
-                                 "swapAB BF16 staging swizzle assumes WG_BLOCK_N == 64");
                 auto smem_cd_l2_token_idx = [](const uint32_t& token, const uint32_t& col) {
-                    if constexpr (kSwapABActive) {
-                        constexpr uint32_t kSwizzleMask = WG_BLOCK_N / 4 - 1;
-                        return token * WG_BLOCK_N + (col ^ ((token & kSwizzleMask) << 2));
-                    } else {
-                        return token * WG_BLOCK_N + col;
-                    }
+                    return token * WG_BLOCK_N + col;
                 };
 
                 if (mxfp4_direct_swap) {
@@ -4875,7 +4341,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                         }
                     }
                     ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
-                    trace_epi(60, 0);   // EPI_CVT_DONE
                     #pragma unroll
                     for (uint32_t k = 0; k < kRowsPerHalfWarp; ++ k) {
                         const uint32_t t = first_row + k * 8;
@@ -4888,58 +4353,8 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                             *sym_buffer.map(dst_ptr, swap_meta[k].rank_idx) = packed;
                         }
                     }
-                    trace_epi(61, 0);   // EPI_SCATTER_DONE
                 } else {
-                if constexpr (kSwapABActive) {
-                    auto store_bf16 = [&](const uint32_t& token, const uint32_t& col, float value) {
-                        smem_cd_l2[smem_cd_l2_wg_offset + smem_cd_l2_token_idx(token, col)] =
-                            __float2bfloat16_rn(value);
-                    };
-
-                    auto store_l2_swap_chunk = [&](const uint32_t& i) {
-                        const uint32_t token_0 = i * 8 + col_idx * 2;
-                        const uint32_t token_1 = token_0 + 1;
-                        if (token_0 < valid_m) {
-                            store_bf16(token_0, r_0, final_accum[i * 4 + 0]);
-                            store_bf16(token_0, r_1, final_accum[i * 4 + 2]);
-                        }
-                        if (token_1 < valid_m) {
-                            store_bf16(token_1, r_0, final_accum[i * 4 + 1]);
-                            store_bf16(token_1, r_1, final_accum[i * 4 + 3]);
-                        }
-                    };
-
-                    const uint32_t num_swap_token_chunks = (valid_m + 7u) / 8u;
-                    store_l2_swap_chunk(0);
-                    if (valid_m > 8) {
-                        #pragma unroll
-                        for (uint32_t i = 1; i < kSwapABTokenChunks; ++ i) {
-                            if (i < num_swap_token_chunks)
-                                store_l2_swap_chunk(i);
-                        }
-                    }
-                    // swapAB: the whole warpgroup produced the tile; sync then
-                    // scatter the full WG_BLOCK_N-wide staged rows.
-                    ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
-                    using ScatterVec = std::conditional_t<(WG_BLOCK_N <= 64), uint2, uint4>;
-                    DG_STATIC_ASSERT(cols_per_lane * sizeof(nv_bfloat16) == sizeof(ScatterVec),
-                                     "Scatter vector width must match cols_per_lane");
-                    #pragma unroll
-                    for (uint32_t j = 0; j < kNumRowsPerWarp; ++ j) {
-                        const uint32_t row_in_wg = warp_idx_in_wg * 16 + j * 2 + row_in_warp_block;
-                        const uint32_t m_idx_in_block = row_base + row_in_wg;
-                        if (m_idx_in_block >= valid_m) break;
-                        auto smem_ptr = smem_cd_l2 + smem_cd_l2_wg_offset
-                            + smem_cd_l2_token_idx(row_in_wg, lane_in_row * cols_per_lane);
-                        const auto packed = *reinterpret_cast<ScatterVec*>(smem_ptr);
-                        const auto src_metadata = *workspace.get_token_src_metadata_ptr(m_idx + m_idx_in_block);
-                        const auto dst_token = combine_token_buffer.get_rank_buffer(src_metadata.topk_idx)
-                                               .get_data_buffer(src_metadata.token_idx);
-                        auto dst_ptr = math::advance_ptr<ScatterVec>(dst_token.get_base_ptr(),
-                            (n_idx + wg_n_offset) * sizeof(nv_bfloat16) + lane_in_row * sizeof(ScatterVec));
-                        *sym_buffer.map(dst_ptr, src_metadata.rank_idx) = packed;
-                    }
-                } else if constexpr (kL2StageMode != 0) {
+                if constexpr (kL2StageMode != 0) {
                     // Row-pass staging: every math warp owns a 2 KiB slot and emits its 16 rows in 4 passes over ROWS (mode 1: 8 rows x
                     // 128 columns per pass, two rows per store; mode 2: 4 rows x 256 columns, one whole row per store). Passes are
                     // warp-local like the column passes: STS, __syncwarp, LDS + remote store, __syncwarp.
@@ -5018,7 +4433,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                             }
                         }
                         __syncwarp();
-                        trace_epi(60, pass);   // EPI_CVT_DONE
                         if constexpr (kMXFP4SplitM and kL2MetaPrefetch) {
                             // the pass's 4 rows: every LDS and metadata shuffle first, then the stores, each predicated on its
                             // (warp-uniform) row bound. With the loop's early `break` the compiler sank each row's LDS behind the
@@ -5068,7 +4482,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                             *sym_buffer.map(dst_ptr, dst_rank) = packed;
                         }
                         }
-                        trace_epi(61, pass);   // EPI_SCATTER_DONE
                         __syncwarp();
                     }
                 } else {
@@ -5131,7 +4544,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                             }
                         }
                         __syncwarp();
-                        trace_epi(60, pass);   // EPI_CVT_DONE (this pass's bf16 columns staged in smem)
                         // Scatter this pass's columns to remote ranks via NVLink.
                         #pragma unroll
                         for (uint32_t j = 0; j < kNumRowsPerWarp; ++ j) {
@@ -5153,7 +4565,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                                 + lane_in_row * sizeof(ScatterVec));
                             *sym_buffer.map(dst_ptr, src_metadata.rank_idx) = packed;
                         }
-                        trace_epi(61, pass);   // EPI_SCATTER_DONE (this pass's remote stores issued)
                         // Pass 0's scatter must finish reading before pass 1's STSM
                         // overwrites the shared half-width buffer.
                         if constexpr (kL2Passes > 1)
@@ -5164,27 +4575,17 @@ sm90_fp8_fused_mega_moe_impl(void* y,
 
                 if constexpr (kL2EpilogueRequiresFullSync) {
                     sync_tile_math();
-                    trace_epi(62, 0);   // EPI_FULL_SYNC_DONE
                 }
             }
-            trace_math(44, 0);   // EPILOGUE_END
         };
 
-        // MXFP4 on a ring smaller than the pool, and every traced MXFP4 instance: the tile callbacks are forced inline. Left to NVVM,
-        // the mode-5 (N24) instances compiled the L2 callback as a real call (CALL.ABS, STACK 1896: Flash M4096 15.9 vs 4.9 ms, M256 on
-        // an 8192-token buffer 1448 vs 455 us); the trace code tips the full-pool mode-5 instances over too (STACK 2144, a 3.5x longer
-        // span; there the outlined function is process_math_block itself, hence its attribute above). The untraced full-pool
-        // instances keep the plain lambdas (forcing them re-schedules those, Flash M8..M128 +1..+1.6 %).
+        // Force tile callbacks inline where outlining caused local-memory spills. Other full-pool
+        // instances keep plain lambdas to avoid unnecessary instruction rescheduling.
         // The outlining is a code-size heuristic: check new instances for CALL.ABS (cuobjdump -sass)
         // split-M: the register-A kMode 2 loop tips the full-pool instances over as well (STACK 992, final_accum in local memory)
         // decode modes 6 / 7 (the N48 bucket): NVVM outlined the tile callback even with the ring covering the pool (CALL.ABS x 37, STACK 1728)
-        constexpr bool kForceInlineMathTiles = kMXFP4Weights and (not kRingCoversFullPool or kTrace or kMXFP4SplitM or kMXFP4DecodeMode >= 6);
-        // trace: 39 MATH_CLOCK_START / 38 MATH_CLOCK_END (aux = %clock64): effective SM clock of the tile loop (cycles per globaltimer ns)
-        if constexpr (kTrace) {
-            uint64_t clk;
-            asm volatile("mov.u64 %0, %%clock64;" : "=l"(clk) :: "memory");
-            trace_math(39, clk);
-        }
+        constexpr bool kForceInlineMathTiles = kMXFP4Weights and (not kRingCoversFullPool or kMXFP4SplitM or kMXFP4DecodeMode >= 6);
+
         // MXFP4 split-M: both expanded tiles start free (one free arrival per tile ahead of the first decode into it)
         if constexpr (kMXFP4SplitM) {
             mxfp4_splitm_bar_arrive(kMXFP4SplitMFreeBarrierIdx + epilogue_wg_idx * 2 + 0);
@@ -5230,21 +4631,9 @@ sm90_fp8_fused_mega_moe_impl(void* y,
             ptx::sync_aligned(kNumEpilogueThreads, kMXFP4SplitMFreeBarrierIdx + (epilogue_wg_idx ^ 1u) * 2 + 0);
             ptx::sync_aligned(kNumEpilogueThreads, kMXFP4SplitMFreeBarrierIdx + (epilogue_wg_idx ^ 1u) * 2 + 1);
         }
-        if constexpr (kTrace) {
-            uint64_t clk;
-            asm volatile("mov.u64 %0, %%clock64;" : "=l"(clk) :: "memory");
-            trace_math(38, clk);
-        }
+
         mxfp4_cd_free_sync();   // the combine reuses the CD region
-        trace_math(19, trace_tile);   // TILES_DONE (aux = number of tiles this CTA ran)
-        if constexpr (kTrace) {
-            if (warp_idx_in_wg == 0 and lane_idx == 0 and epilogue_wg_idx < 2) {
-                auto ptr = trace + ((static_cast<uint64_t>(sm_idx) * 4 + 2 + epilogue_wg_idx) * kTraceSlots + kTraceSlots - 6) * 2;
-                #pragma unroll
-                for (uint32_t i = 0; i < 12; ++ i)
-                    ptr[i] = prof_total[i / 6][i % 6];
-            }
-        }
+
         // Combine staging: whole rows (kNumChunks == 1) when three whole-row slots per warp fit the smem in front of the
         // barriers, else the row is combined in chunks
         constexpr uint32_t kNumHiddenBytes = kHidden * sizeof(nv_bfloat16);
@@ -5520,7 +4909,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                             __nanosleep(500);
                     }
                 }
-                trace_math(25, num_wait_combined | (static_cast<uint64_t>(__popc(wc_pending)) << 16));   // WAIT_COMBINE_DONE
                 ec_wait_done = ~wc_pending;
             }
         } else {
@@ -5538,7 +4926,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
         // dispatch may now safely clean workspace state. (early combine: the dispatch warps wait on the stop flag instead)
         if constexpr (not kEarlyCombine)
             ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
-        trace_math(20, 0);   // COMBINE_START (all-rank barrier passed; combine runs on the math warps)
 
         if (epilogue_warp_idx >= kNumCombineWarps)
             return;
@@ -5546,7 +4933,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
         DG_TRAP_ONLY_DEVICE_ASSERT(kNumChunkSlots * kNumCombineWarps * kNumChunkBytes <= static_cast<uint32_t>(
             reinterpret_cast<uint8_t*>(barrier_start_ptr) - smem_buffer));
 
-        uint32_t num_combined = 0, num_ec_skipped = 0;   // trace (COMBINE_END aux)
         if constexpr (kCombineSliced == 2) {
             // dynamic sliced combine (see the template parameter). This warp is free: post its leftover tokens, then take items.
             constexpr uint32_t kSliceBytes = kCombineMXFP4 ? kMXFP4CombineSliceBytes : kNumHiddenBytes / kNumCombineWarps;
@@ -5561,8 +4947,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                 bool pending = token_idx < num_tokens;
                 if constexpr (kEarlyCombine) {
                     pending = pending and not ((ec_wait_done >> lane_idx) & 1u);
-                    if (not pending and token_idx < num_tokens)
-                        ++ num_ec_skipped;
                 }
                 ptx::st_shared(wl_entries + epilogue_warp_idx * kNumECTokenStripes + lane_idx, pending ? token_idx : 0xfffffffeu);
             }
@@ -5597,7 +4981,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                     __nanosleep(64);
                 if (token_idx == 0xfffffffeu)
                     continue;
-                ++ num_combined;
                 const int slot_of_lane = lane_idx < kNumTopk ?
                     static_cast<int>(__ldg(input_topk_idx_buffer.get_base_ptr<int64_t>() + token_idx * kNumTopk + lane_idx)) : -1;
                 const uint32_t mask = __ballot_sync(0xffffffffu, slot_of_lane >= 0);
@@ -5691,12 +5074,10 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                     if constexpr (kEarlyCombine) {
                         const uint32_t bit = stripe * kNumCombineWarps + w;
                         if ((ptx::ld_shared(smem_ec_claim + (bit >> 5)) >> (bit & 31u)) & 1u) {
-                            ++ num_ec_skipped;
                             continue;
                         }
                     }
-                    if constexpr (kTrace)
-                        ++ num_combined;
+
                     const int slot_of_lane = lane_idx < kNumTopk ?
                         static_cast<int>(__ldg(input_topk_idx_buffer.get_base_ptr<int64_t>() + token_idx * kNumTopk + lane_idx)) : -1;
                     uint32_t mask = __ballot_sync(0xffffffffu, slot_of_lane >= 0);
@@ -5768,12 +5149,10 @@ sm90_fp8_fused_mega_moe_impl(void* y,
             if constexpr (kEarlyCombine) {
                 const uint32_t stripe = token_idx / (kNumSMs * kNumCombineWarps);
                 if ((ec_wait_done >> stripe) & 1u) {
-                    ++ num_ec_skipped;
                     continue;
                 }
             }
-            if constexpr (kTrace)
-                ++ num_combined;
+
             const int stored_topk_slot_idx = lane_idx < kNumTopk ?
                 static_cast<int>(__ldg(input_topk_idx_buffer.get_base_ptr<int64_t>() + token_idx * kNumTopk + lane_idx)) : -1;
             const uint32_t total_mask = __ballot_sync(0xffffffff, stored_topk_slot_idx >= 0);
@@ -5845,7 +5224,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                 __syncwarp();
             }
         }
-        trace_math(21, num_combined | (static_cast<uint64_t>(num_ec_skipped) << 16));   // COMBINE_END (aux: tokens combined | skipped (early combine) << 16)
     }
 #else
     if (blockIdx.x == 0 and threadIdx.x == 0)

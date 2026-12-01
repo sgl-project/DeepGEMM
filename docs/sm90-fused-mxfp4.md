@@ -36,6 +36,9 @@ multi-CTA collection synchronization.
 
 ## API
 
+The fused APIs are provided by SGL's `TORCH_LIBRARY` build. The pybind build
+retains its existing non-fused APIs.
+
 Existing SM90 non-fused APIs keep their defaults. Select the fused buffer
 explicitly, and request tiled weights for the optimized MXFP4 path:
 
@@ -171,7 +174,7 @@ is no separate epilogue/combine warp pool.
 The CTA0 metadata path is narrowly enabled for the validated EP8 Flash geometry:
 H4096/I2048, 256 experts, topk6, capacity4096, 78 selected SMs, local row counts
 1/2/4/8 with a positive matching common bound, mode4 swapAB, and the matching
-tile/SF/schedule settings. `DG_SM90_ROUTED_HEADONLY=0` disables it for A/B.
+tile/SF/schedule settings. The specialization is selected automatically.
 Other geometries retain the general metadata path. These thresholds are H20
 measurements, not a claim of optimal tuning on every SM90 GPU.
 

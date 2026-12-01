@@ -205,8 +205,6 @@ def run_case(name, m, fm, args, rank, nr, group, seed):
 
 def worker(local_rank, nlr, args):
     rank, nr, group = init_dist(local_rank, nlr)
-    if args.rank_decode_modes:   # per-rank DG_SM90_MXFP4_DECODE_MODE (cross-rank mixed kernels; read by the host at every call)
-        os.environ['DG_SM90_MXFP4_DECODE_MODE'] = str(args.rank_decode_modes[rank % len(args.rank_decode_modes)])
     if args.sms:
         deep_gemm.set_num_sms(args.sms)
     fails = []
@@ -245,7 +243,6 @@ if __name__ == '__main__':
     p.add_argument('--dump-y', default='')
     p.add_argument('--input-root', default='')
     p.add_argument("--capacity", type=int, default=1)
-    p.add_argument('--rank-decode-modes', type=int, nargs='*', default=[])
     p.add_argument('--split-k', action='store_true')   # Optional performance hint for single-token decode.
     p.add_argument('--bound', action='store_true')   # All ranks in this test use the same local M.
     a = p.parse_args()

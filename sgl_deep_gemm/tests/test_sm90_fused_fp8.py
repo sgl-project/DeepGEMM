@@ -13,7 +13,8 @@ def worker(local_rank, nr, args):
     if args.fused:
         def fused_factory(*a, **kw):
             return factory(*a, **kw, fused=True,
-                           num_experts_per_wave=args.experts_per_wave)
+                           num_experts_per_wave=args.experts_per_wave,
+                           l2_act_sf_gran_k=args.gran or None)
         deep_gemm.get_symm_buffer_for_mega_moe = fused_factory
     if args.bound:
         launch = deep_gemm.fp8_mega_moe
@@ -47,5 +48,6 @@ if __name__ == '__main__':
     p.add_argument('--capacity', type=int, default=128)
     p.add_argument('--bound', action='store_true')
     p.add_argument('--experts-per-wave', type=int, default=None)
+    p.add_argument('--gran', type=int, choices=(64, 128), default=0)
     args = p.parse_args()
     torch.multiprocessing.spawn(worker, args=(args.np, args), nprocs=args.np)

@@ -3,8 +3,6 @@
 #include <format>
 #include <torch/torch.h>
 
-#include <deep_jit/utils/env.hpp>
-
 #include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "runtime_utils.hpp"
@@ -25,7 +23,7 @@ namespace deep_gemm {
 // itself lives in `deep_gemm/impls/sm90_fp8_fused_mega_moe.cuh`.
 //
 // Differences from SM100 path:
-//   * Activations and weights are both FP8 (e4m3); no FP4.
+//   * FP8 activations; routed weights are FP8 or software-decoded MXFP4.
 //   * Activation/weight scale factors (SF) are float, not UE8M0 int + per-32
 //     UTCCP layout. L1 activation SF and weight SF are per-128 K; the fused L1
 //     epilogue writes the L2 activation SF at per-128 or per-64 K granularity (kL2ActSFK).
@@ -47,7 +45,6 @@ public:
         bool reuse_accum_as_final;
         bool l2_arrival_counter;
         bool l2_epilogue_requires_full_sync;
-        bool use_swap_ab;
         bool half_l2_cd;
         int num_ring_tokens;
         MegaMoESM90FusedConfig config;
@@ -58,9 +55,6 @@ public:
         int num_tokens;
         int num_tokens_bound;
         layout::SymBuffer<> sym_buffer_ptrs;
-        // in-kernel event trace buffer; nullptr = tracing compiled out (kTrace = false)
-        void* trace_ptr;
-        bool trace_epi;
         // L2 activation SF K granularity, 128 or 64
         int l2_act_sf_k;
         bool pdl;
@@ -87,7 +81,7 @@ public:
         const uint8_t* l1_mxfp4_tiled_w;
         const uint8_t* l2_mxfp4_tiled_w;
 
-        // Launch configs（deep_jit 的启动选项）
+        // Launch configuration
         deep_jit::cuda::LaunchOptions options;
     };
 
@@ -100,16 +94,20 @@ using namespace deep_gemm;
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&sm90_fp8_fused_mega_moe_impl<
         {},
-        {}, {},
-        {}, {},
-        {},
-        {}, {}, {},
         {},
         {},
         {},
         {},
-        {}, {}, {},
-        {}, {},
+        {},
+        {},
+        {},
+        {},
+        {},
+        {},
+        {},
+        {},
+        {},
+        {},
         {},
         {},
         {},
@@ -141,33 +139,34 @@ static void __instantiate_kernel() {{
 }};
 )",
     args.num_max_tokens_per_rank,
-    args.hidden, args.intermediate_hidden,
-    args.num_experts, args.num_topk,
+    args.hidden,
+    args.intermediate_hidden,
+    args.num_experts,
+    args.num_topk,
     args.config.num_experts_per_wave,
-    args.config.block_m, args.config.block_n, args.config.block_k,
+    args.config.block_m,
+    args.config.block_n,
+    args.config.block_k,
     args.config.num_max_pool_tokens,
     args.config.num_padded_sf_pool_tokens,
-    // Must be the *effective* capacity (full pool when the caller passed 0):
-    // the kernel derives `kRingCoversFullPool` and `kNumRingBlocks` from it.
     args.config.num_ring_tokens,
     args.config.num_stages,
-    args.config.num_dispatch_threads, args.config.num_non_epilogue_threads, args.config.num_epilogue_threads,
-    // One persistent CTA per selected SM.
-    args.options.grid_dim->x, args.num_ranks,
+    args.config.num_dispatch_threads,
+    args.config.num_non_epilogue_threads,
+    args.config.num_epilogue_threads,
+    args.options.grid_dim->x,
+    args.num_ranks,
     to_string(args.activation_clamp),
     args.fast_math ? "true" : "false",
     args.epilogue_registers,
     args.reuse_accum_as_final ? "true" : "false",
     args.l2_arrival_counter ? "true" : "false",
     args.l2_epilogue_requires_full_sync ? "true" : "false",
-    args.use_swap_ab ? "true" : "false",
     args.half_l2_cd ? "true" : "false",
     args.config.cluster_size,
     args.config.multicast_on_b ? "true" : "false",
     args.config.l2_lag_units,
     args.config.l2_cd_passes,
-    args.trace_ptr != nullptr ? "true" : "false",
-    args.trace_epi ? "true" : "false",
     args.l2_act_sf_k,
     args.config.l2_stage_mode,
     args.pdl ? "true" : "false",
@@ -194,9 +193,8 @@ static void __instantiate_kernel() {{
             args.num_ranks == 8 and args.num_experts == 256 and args.num_topk == 6 and
             args.hidden == 4096 and args.intermediate_hidden == 2048 and
             args.config.block_m == 64 and args.config.block_n == 256 and args.config.block_k == 128 and
-            args.l2_act_sf_k == 128 and args.config.l2_lag_units == 0 and args.config.cluster_size == 1 and
-            args.trace_ptr == nullptr;
-        if (head_only and deep_jit::get_env<int>("DG_SM90_ROUTED_HEADONLY", 1) != 0)
+            args.l2_act_sf_k == 128 and args.config.l2_lag_units == 0 and args.config.cluster_size == 1;
+        if (head_only)
             code = "#define DG_SM90_ROUTED_HEADONLY 1\n" + code;
         const auto kernel = jit->compile(tag, code);
 
@@ -216,7 +214,6 @@ static void __instantiate_kernel() {{
             args.tensor_map_l2_acts_sf,
             args.tensor_map_l2_weights,
             args.l2_weights_sf,
-            args.trace_ptr,
             args.l1_mxfp4_sfb,
             args.l1_mxfp4_secondary,
             args.l2_mxfp4_sfb,
@@ -308,13 +305,6 @@ static void sm90_fp8_fused_mega_moe(
         default_split_mn_barrier_opt or decode_l2_counter;
     const bool l2_epilogue_requires_full_sync =
         not l2_arrival_counter;
-    // the swapAB epilogues assume per-64 L2 activation scales (kernel static_assert); per-128 takes the non-swap path
-    const int swap_ab_override = deep_jit::get_env<int>("DG_SM90_FUSED_SWAP_AB", -1);
-    const bool use_swap_ab = not mxfp4_weights and config.block_n == 128 and l2_act_sf_gran_k == 64 and swap_ab_override != 0 and
-        (swap_ab_override == 1 or should_use_swap_ab_sm90_fused(
-            num_experts_per_rank, num_tokens, num_topk,
-            config.block_m, config.num_epilogue_threads, l2_act_sf_gran_k));
-
     // Tensormap construction
     // Acts/weights: standard 2D TMA descriptors (FP8 K-major).
     // Activation SF: per-128 channel float for L1, per-128 or per-64 K for L2 (MN-major, no swizzle). Weight SF: raw float pointer.
@@ -370,7 +360,7 @@ static void sm90_fp8_fused_mega_moe(
     if (not layout::is_sm90_fused_moe_combine_vectorization_legal(
             static_cast<uint32_t>(hidden),
             static_cast<uint32_t>(config.num_epilogue_threads / 32),
-            get_sm90_fused_pre_barrier_smem_size_for_combine(hidden, config, use_swap_ab),
+            get_sm90_fused_pre_barrier_smem_size_for_combine(hidden, config),
             split_mn_warpgroups))
         DG_HOST_UNREACHABLE(
             "SM90 fused FP8 MegaMoE hidden size is incompatible with the selected combine vectorization");
@@ -382,7 +372,7 @@ static void sm90_fp8_fused_mega_moe(
     // The L1 fp8 output tile is staged in the TMA SWIZZLE_128B layout when a warpgroup's staging row is exactly 128 bytes;
     // the descriptor must use the layout the kernel stages (the kernel derives the same condition, kL1OutSwizzled).
     const int l1_output_swizzle_mode =
-        (wg_l1_out_block_n == 128 and not split_n_shares_sf and not use_swap_ab) ? 128 : 0;
+        (wg_l1_out_block_n == 128 and not split_n_shares_sf) ? 128 : 0;
     const int l1_output_box_n = split_n_shares_sf ? config.block_n / 2 : wg_l1_out_block_n;
     const int l1_output_box_m = split_n_shares_sf ? config.block_m : wg_block_m;
     const auto tensor_map_l1_output = make_tma_2d_desc(l2_acts,
@@ -406,15 +396,6 @@ static void sm90_fp8_fused_mega_moe(
     if (cumulative_local_expert_recv_stats.has_value())
         cumulative_local_expert_recv_stats_ptr = cumulative_local_expert_recv_stats->data_ptr<int>();
 
-    // opt-in in-kernel event trace: device address of the caller's [num_sms][4][kTraceSlots][2] uint64 buffer; 0 = off (kTrace false)
-    void* trace_ptr = nullptr;
-    if (const auto trace_env = deep_jit::get_env<std::string>("DG_SM90_TRACE_PTR"); not trace_env.empty()) {
-        const auto trace_addr = std::stoull(trace_env);
-        trace_ptr = trace_addr != 0 ? reinterpret_cast<void*>(static_cast<uintptr_t>(trace_addr)) : nullptr;
-    }
-    // epilogue sub-events in the trace; a role's slots overflow silently above kTraceSlots events
-    const bool trace_epi = trace_ptr != nullptr and deep_jit::get_env<int>("DG_SM90_TRACE_EPI", 0) != 0;
-
     // Programmatic dependent launch: a launch that carries the attribute must run the instantiation with the matching griddepcontrol
     // wait + trigger (the wait-less cubin could read the pre-dispatch outputs before they are flushed); calls of at most
     // kSm90FusedPdlMaxTokens tokens per rank take the attribute on their own.
@@ -437,7 +418,6 @@ static void sm90_fp8_fused_mega_moe(
         .reuse_accum_as_final = reuse_accum_as_final,
         .l2_arrival_counter = l2_arrival_counter,
         .l2_epilogue_requires_full_sync = l2_epilogue_requires_full_sync,
-        .use_swap_ab = use_swap_ab,
         .half_l2_cd = config.half_l2_cd,
         .num_ring_tokens = num_ring_tokens,
         .config = config,
@@ -446,8 +426,6 @@ static void sm90_fp8_fused_mega_moe(
         .num_tokens = num_tokens,
         .num_tokens_bound = num_tokens_bound,
         .sym_buffer_ptrs = layout::SymBuffer<>(sym_buffer_ptrs, rank_idx),
-        .trace_ptr = trace_ptr,
-        .trace_epi = trace_epi,
         .l2_act_sf_k = kL2ActsSFGranK,
         .pdl = pdl,
         .pull_eager_publish = pull_eager_publish,
