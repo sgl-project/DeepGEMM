@@ -228,7 +228,8 @@ template <bool kHasIndices> struct SM100IndicesStorage { const uint32_t* indices
 template <> struct SM100IndicesStorage<false> {};
 
 template <uint32_t kNextN, bool kIsContextLens2D, bool kIsVarlen,
-          uint32_t kNumHeads, uint32_t SPLIT_KV, uint32_t PAGE_KV, uint32_t kSplitsPerChunk>
+          uint32_t kNumHeads, uint32_t SPLIT_KV, uint32_t PAGE_KV, uint32_t kSplitsPerChunk,
+          uint32_t kBlockQ = 128 / kNumHeads>
 struct SM100PagedMQALogitsScheduler : SM100IndicesStorage<kIsVarlen> {
     // SchedulerConcept descriptors
     static constexpr bool kIsPaged = true;
@@ -238,7 +239,7 @@ struct SM100PagedMQALogitsScheduler : SM100IndicesStorage<kIsVarlen> {
     static constexpr bool kHasPartialBlock = true;
     static constexpr uint32_t kPageKV = PAGE_KV;
     static constexpr uint32_t kNumPagesPerSplit = SPLIT_KV / PAGE_KV;
-    static constexpr uint32_t BLOCK_Q = 128 / kNumHeads;
+    static constexpr uint32_t BLOCK_Q = kBlockQ;
 
     using Info = RequestInfo<kNextN, kIsContextLens2D, kIsVarlen, BLOCK_Q, SPLIT_KV, PAGE_KV>;
 

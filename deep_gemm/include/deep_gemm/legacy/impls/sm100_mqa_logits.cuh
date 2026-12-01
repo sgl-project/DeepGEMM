@@ -120,11 +120,11 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
         cute::prefetch_tma_descriptor(&tensor_map_sf_kv);
     }
 
-    static constexpr uint32_t kNumTmemStages = 3;
     static constexpr uint32_t kNumUTCCPAlignedElems = 128;
     static constexpr uint32_t UMMA_M = 128;
     static constexpr uint32_t BLOCK_QH = BLOCK_Q * kNumHeads;
     static constexpr uint32_t UMMA_N = math::constexpr_align(BLOCK_QH, 8u);
+    static constexpr uint32_t kNumTmemStages = UMMA_N * 3 <= 512 ? 3 : 2;
     static constexpr uint32_t UMMA_K = kIsFP4 ? 64 : 32;
     static constexpr uint32_t kNumSFQ  = kIsMXSF ? math::constexpr_align(UMMA_N, kNumUTCCPAlignedElems) : 0;
     static constexpr uint32_t kNumSFKV = kIsMXSF ? math::constexpr_align(SPLIT_KV, kNumUTCCPAlignedElems) : 0;
@@ -441,7 +441,13 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
         DG_STATIC_ASSERT(8 <= UMMA_N and UMMA_N <= 256, "Invalid UMMA_N for MMA");
         using weights_reg_dtype_t = cute::conditional_t<kIsReduceBF16, nv_bfloat162, float>;
         constexpr uint32_t kNumWeightsRegPerToken = kIsReduceBF16 ? (kNumHeads / 2) : kNumHeads;
-        weights_reg_dtype_t weights[BLOCK_Q][kNumWeightsRegPerToken];
+        // Wide Q blocks keep only the leading weights in registers and re-read the rest from shared memory
+        constexpr uint32_t kNumWeightsInRegPerToken = BLOCK_Q * kNumWeightsRegPerToken <= 128 ?
+            kNumWeightsRegPerToken : 128 / BLOCK_Q / 4 * 4;
+        constexpr uint32_t kNumWeightsInSmemPerToken = kNumWeightsRegPerToken - kNumWeightsInRegPerToken;
+        DG_STATIC_ASSERT(kNumWeightsInSmemPerToken == 0 or (not kIsReduceBF16 and kNumWeightsInSmemPerToken % 4 == 0),
+                         "Shared-memory weights need FP32 reduction and float4 granularity");
+        weights_reg_dtype_t weights[BLOCK_Q][kNumWeightsInRegPerToken];
         float accum[kNumHeads];
 
         auto scheduler = make_scheduler(kReuseSchedulerIndex ? sm_idx : uint32_t(blockIdx.x));
@@ -462,13 +468,13 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
                         // Load two bf16 weights at a time as one packed shared u32
                         const auto packed_row = reinterpret_cast<const uint32_t*>(smem_weights_row);
                         #pragma unroll
-                        for (uint32_t j = 0; j < kNumHeads / 2; ++ j) {
+                        for (uint32_t j = 0; j < kNumWeightsInRegPerToken; ++ j) {
                             const auto packed = ptx::ld_shared(packed_row + j);
                             weights[i][j] = ptx::exchange(*reinterpret_cast<const nv_bfloat162*>(&packed), 0);
                         }
                     } else {
                         #pragma unroll
-                        for (uint32_t j = 0; j < kNumHeads; ++ j)
+                        for (uint32_t j = 0; j < kNumWeightsInRegPerToken; ++ j)
                             weights[i][j] = ptx::ld_shared(smem_weights_row + j);
                     }
                 }
@@ -505,6 +511,17 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
 
                     #pragma unroll
                     for (uint32_t i = 0; i < kNumValidTokens; ++ i) {
+                        float weights_smem[kNumWeightsInSmemPerToken > 0 ? kNumWeightsInSmemPerToken : 1];
+                        if constexpr (kNumWeightsInSmemPerToken > 0) {
+                            const auto smem_weights_tail = reinterpret_cast<const float4*>(
+                                smem.smem_weights[q_stage_idx] + i * kNumWeightElementsPerRow + kNumWeightsInRegPerToken);
+                            #pragma unroll
+                            for (uint32_t j = 0; j < kNumWeightsInSmemPerToken / 4; ++ j) {
+                                const auto w = ptx::ld_shared(smem_weights_tail + j);
+                                weights_smem[j * 4 + 0] = w.x, weights_smem[j * 4 + 1] = w.y;
+                                weights_smem[j * 4 + 2] = w.z, weights_smem[j * 4 + 3] = w.w;
+                            }
+                        }
                         uint32_t tmem_addr = tmem_stage_idx * UMMA_N + i * kNumHeads;
                         if constexpr (kNumHeads == 8) {
                             ptx::tmem_load_32dp32b<kNumHeads>(tmem_addr, reinterpret_cast<uint32_t*>(accum));
@@ -559,7 +576,14 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
                             const auto transform = [&](const uint32_t& j, const float2& sum) {
                                 auto a_0 = make_float2(accum[j], accum[j + 1]);
                                 auto a_1 = make_float2(fabsf(accum[j]), fabsf(accum[j + 1]));
-                                auto b = make_float2(weights[i][j], weights[i][j + 1]);
+                                float2 b;
+                                if constexpr (kNumWeightsInSmemPerToken == 0) {
+                                    b = make_float2(weights[i][j], weights[i][j + 1]);
+                                } else {
+                                    constexpr uint32_t kReg = kNumWeightsInRegPerToken;
+                                    b = j < kReg ? make_float2(weights[i][j < kReg ? j : 0], weights[i][j < kReg ? j + 1 : 0])
+                                                 : make_float2(weights_smem[j < kReg ? 0 : j - kReg], weights_smem[j < kReg ? 0 : j + 1 - kReg]);
+                                }
                                 return __ffma2_rn(__fadd2_rn(a_0, a_1), b, sum);
                             };
 
@@ -695,7 +719,8 @@ template <uint32_t kTokensPerRequest, uint32_t kNumHeads,
           uint32_t SPLIT_KV, uint32_t kSplitsPerChunk,
           uint32_t kNumSpecializedThreads, uint32_t kNumMathThreads,
           typename qk_dtype_t, typename logits_dtype_t, typename reduce_dtype_t = float,
-          uint32_t kNumMathWarpGroups = kNumMathThreads / 128>
+          uint32_t kNumMathWarpGroups = kNumMathThreads / 128,
+          uint32_t kBlockQ = 128 / kNumHeads>
 CUTLASS_GLOBAL __launch_bounds__(kNumSpecializedThreads + kNumMathThreads, 1)
 void sm100_paged_mqa_logits(const uint32_t num_q_tokens_total,
                             const uint32_t logits_stride, const uint32_t block_table_stride,
@@ -707,13 +732,13 @@ void sm100_paged_mqa_logits(const uint32_t num_q_tokens_total,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_kv,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_sf_kv,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_weights) {
-    static constexpr uint32_t BLOCK_Q = 128 / kNumHeads;
+    static constexpr uint32_t BLOCK_Q = kBlockQ;
     static constexpr uint32_t kNumPagesPerSplit = SPLIT_KV / PAGE_KV;
     DG_STATIC_ASSERT(SPLIT_KV == PAGE_KV * kNumPagesPerSplit, "Invalid split/page size");
 
     const auto make_scheduler = [&](const uint32_t& sm_idx) {
         return sched::SM100PagedMQALogitsScheduler<kTokensPerRequest, kIsContextLens2D, kIsVarlen,
-                                                   kNumHeads, SPLIT_KV, PAGE_KV, kSplitsPerChunk>(
+                                                   kNumHeads, SPLIT_KV, PAGE_KV, kSplitsPerChunk, BLOCK_Q>(
             sm_idx, context_lens, schedule_meta, indices,
             block_table, block_table_stride, num_q_tokens_total);
     };
