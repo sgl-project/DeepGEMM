@@ -2730,19 +2730,23 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         constexpr uint32_t kNumHiddenBytes = kHidden * sizeof(nv_bfloat16);
         constexpr uint32_t kNumElemsPerUint4 = sizeof(uint4) / sizeof(nv_bfloat162);
 
-        // 3 slots of chunk is needed: 2 load stages and 1 store
-        constexpr uint32_t kNumChunkSlots = 3;
+        // 2 load stages per warp + shared FP32 RMSNorm weights (output written directly via coalesced global stores)
+        constexpr uint32_t kNumChunkSlots = 2;
         constexpr uint32_t kNumMaxRegistersForBuffer = 128;
+        constexpr uint32_t kNumRMSWeightsSmemBytes = kWithRMSNorm ? kHidden * sizeof(float) : 0;
 
         // NOTES: either 1 or 2 chunks for simplicity
         // NOTES: Restrict on both smem and register
         constexpr uint32_t kNumChunks =
-            kNumChunkSlots * kNumEpilogueWarps * kNumHiddenBytes <= kNumReusableSmemBytes and kHidden <= 32 * kNumMaxRegistersForBuffer ? 1 : 2;
+            kNumChunkSlots * kNumEpilogueWarps * kNumHiddenBytes + kNumRMSWeightsSmemBytes <= kNumReusableSmemBytes and
+            kHidden <= 32 * kNumMaxRegistersForBuffer ? 1 : 2;
         constexpr uint32_t kNumChunkBytes = kNumHiddenBytes / kNumChunks;
         constexpr uint32_t kNumChunkUint4 = kNumChunkBytes / sizeof(uint4);
         constexpr uint32_t kNumUint4PerLane = kNumChunkUint4 / 32;
+        constexpr uint32_t kNumRMSSumSqBytes = (kWithRMSNorm and kNumChunks == 2) ? 2 * kNumEpilogueWarps * sizeof(float) : 0;
         DG_STATIC_ASSERT(kHidden % kNumChunks == 0, "Hidden must be divisible by number of chunks");
-        DG_STATIC_ASSERT(kNumChunkSlots * kNumEpilogueWarps * kNumHiddenBytes / kNumChunks <= kNumReusableSmemBytes, "Hidden is too large");
+        DG_STATIC_ASSERT(kNumChunkSlots * kNumEpilogueWarps * kNumChunkBytes + kNumRMSWeightsSmemBytes + kNumRMSSumSqBytes <= kNumReusableSmemBytes,
+                         "Combine buffers exceed reusable shared memory");
         DG_STATIC_ASSERT(kNumChunkBytes % 16 == 0, "Combine chunk must be TMA-aligned (16 bytes)");
         DG_STATIC_ASSERT(kNumChunkBytes % sizeof(uint4) == 0, "Combine chunk must be divisible by 16 bytes");
         DG_STATIC_ASSERT(kNumChunkUint4 % 32 == 0, "Combine chunk must be a multiple of 32 16-byte elements (one per lane)");
@@ -2755,19 +2759,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                          kNumRowLoadUint4PerLane * 32 * sizeof(uint4) == kNumRowLoadBytes,
                          "Hidden is not a whole number of 16-byte vectors per lane");
 
-        // Verify combined shared memory budget at runtime
-        DG_DEVICE_ASSERT(kNumChunkSlots * kNumEpilogueWarps * kNumChunkBytes <= kNumReusableSmemBytes);
-
-        // Per-warp buffer: 2 stage load buffers + 1 store buffer
+        // Per-warp 2-stage load buffers, followed by shared FP32 RMSNorm weights and 2-stage partial sums
         const auto combine_load_buffer = utils::PatternVisitor([&](const uint32_t& i) {
             return math::advance_ptr<uint4>(smem_buffer, (epilogue_warp_idx + i * kNumEpilogueWarps) * kNumChunkBytes);
         });
-        const auto combine_store_buffer  = math::advance_ptr<uint4>(smem_buffer, (epilogue_warp_idx + kNumEpilogueWarps * 2) * kNumChunkBytes);
-        // Two stages of per-warp RMSNorm partial sums, for the two warps of a two-chunk token
-        const auto rms_sum_sq = math::advance_ptr<float>(smem_buffer, kNumChunkSlots * kNumEpilogueWarps * kNumChunkBytes);
-        DG_STATIC_ASSERT(not (kWithRMSNorm and kNumChunks == 2) or
-                         kNumChunkSlots * kNumEpilogueWarps * kNumChunkBytes + 2 * kNumEpilogueWarps * sizeof(float) <= kNumReusableSmemBytes,
-                         "No shared memory for the RMSNorm sums");
+        const auto smem_rms_weights = math::advance_ptr<float>(smem_buffer, kNumChunkSlots * kNumEpilogueWarps * kNumChunkBytes);
+        const auto rms_sum_sq = math::advance_ptr<float>(smem_rms_weights, kNumRMSWeightsSmemBytes);
         uint32_t rms_stage_idx = 0;
 
         // Per-warp barriers
@@ -2792,6 +2789,16 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
         // Barrier with dispatch warps, so that they can do clean workspace
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+
+        // Cache RMSNorm weights once as FP32 in shared memory for all epilogue warps
+        if constexpr (kWithRMSNorm) {
+            for (uint32_t i = epilogue_thread_idx; i < kHidden; i += kNumEpilogueThreads) {
+                smem_rms_weights[i] = kIsOutputFP32 ?
+                    reinterpret_cast<const float*>(rms_weights)[i] :
+                    __bfloat162float(reinterpret_cast<const nv_bfloat16*>(rms_weights)[i]);
+            }
+            ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
+        }
 
         // Iterate over all token chunks, 1 token 1 topk latency: ~3 us
         uint64_t known_ready_ranks = 0;
@@ -3075,14 +3082,17 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 }
 
                 if constexpr (kWithRMSNorm) {
-                    float sum_sq = 0.0f;
+                    float2 sum_sq_acc[4] = {};
                     #pragma unroll
                     for (uint32_t i = 0; i < kNumLoadUint4PerLane * kNumF32PairsPerLoadUint4; ++ i) {
                         if constexpr (not kIsOutputFP32)
-                            reduced[i] = __bfloat1622float2(__float22bfloat162_rn(reduced[i]));
-                        sum_sq = __fmaf_rn(reduced[i].x, reduced[i].x, __fmaf_rn(reduced[i].y, reduced[i].y, sum_sq));
+                            reduced[i] = ptx::cvt_bf16x2_to_fp32x2(__float22bfloat162_rn(reduced[i]));
+                        sum_sq_acc[i & 3] = __ffma2_rn(reduced[i], reduced[i], sum_sq_acc[i & 3]);
                     }
-                    sum_sq = math::warp_reduce_sum(sum_sq);
+                    const auto sum_01 = __fadd2_rn(sum_sq_acc[0], sum_sq_acc[1]);
+                    const auto sum_23 = __fadd2_rn(sum_sq_acc[2], sum_sq_acc[3]);
+                    const auto sum_all = __fadd2_rn(sum_01, sum_23);
+                    float sum_sq = math::warp_reduce_sum(sum_all.x + sum_all.y);
                     if constexpr (kNumChunks == 2) {
                         // The next token's barrier orders the partner's read before this stage is rewritten
                         const auto stage = rms_sum_sq + rms_stage_idx * kNumEpilogueWarps;
@@ -3092,19 +3102,16 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         sum_sq += ptx::ld_shared(stage + (epilogue_warp_idx ^ 1));
                         rms_stage_idx ^= 1;
                     }
-                    const float inv_rms = rsqrtf(sum_sq / static_cast<float>(kHidden) + rms_eps);
+                    const float inv_rms = rsqrtf(sum_sq * (1.0f / static_cast<float>(kHidden)) + rms_eps);
+                    const auto inv_rms2 = make_float2(inv_rms, inv_rms);
                     #pragma unroll
                     for (uint32_t j = 0; j < kNumLoadUint4PerLane; ++ j) {
                         const uint32_t base_elem_idx = chunk * kNumLoadElemsPerChunk + (j * 32 + lane_idx) * kNumElemsPerLoadUint4;
                         #pragma unroll
                         for (uint32_t l = 0; l < kNumF32PairsPerLoadUint4; ++ l) {
-                            float2 w;
-                            if constexpr (kIsOutputFP32)
-                                w = __ldg(reinterpret_cast<const float2*>(rms_weights) + base_elem_idx / 2 + l);
-                            else
-                                w = __bfloat1622float2(__ldg(reinterpret_cast<const nv_bfloat162*>(rms_weights) + base_elem_idx / 2 + l));
+                            const auto w = ptx::ld_shared(reinterpret_cast<const float2*>(smem_rms_weights + base_elem_idx + l * 2));
                             auto& acc = reduced[j * kNumF32PairsPerLoadUint4 + l];
-                            acc = __fmul2_rn(__fmul2_rn(acc, make_float2(inv_rms, inv_rms)), w);
+                            acc = __fmul2_rn(__fmul2_rn(acc, inv_rms2), w);
                         }
                     }
                 }
@@ -3124,13 +3131,24 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     continue;
                 }
 
-                // Cast & write to smem store-buffer.
-                // BF16 path: kNumUint4PerLane stores, mapping accumulator[j*4+l] → store-uint4 j.
-                // FP8 path: kNumLoadUint4PerLane * 2 stores, mapping accumulator[j*8+l] → store-uint4 (j*2 + (l/4)).
+                // Cast & write directly via coalesced global stores (or broadcast over NVLink to every rank's gathered `y`)
+                const auto y_chunk_ptr = kBroadcastY ?
+                    math::advance_ptr<uint4>(
+                        y, (static_cast<uint64_t>(sym_buffer.rank_idx) * num_tokens + token_idx) * kNumHiddenBytes + chunk * kNumChunkBytes) :
+                    math::advance_ptr<uint4>(
+                        y, static_cast<uint64_t>(token_idx) * kNumHiddenBytes + chunk * kNumChunkBytes);
+                const auto store_bf16_uint4 = [&](const uint32_t& dst_idx, const uint4& value) {
+                    if constexpr (kBroadcastY) {
+                        #pragma unroll
+                        for (uint32_t r = 0; r < kNumRanks; ++ r)
+                            *sym_buffer.map(y_chunk_ptr + dst_idx, (sym_buffer.rank_idx + r) % kNumRanks) = value;
+                    } else {
+                        ptx::st_evict_first(y_chunk_ptr + dst_idx, value);
+                    }
+                };
                 if constexpr (kUseFp8Combine) {
                     #pragma unroll
                     for (uint32_t j = 0; j < kNumLoadUint4PerLane; ++ j) {
-                        // Lower BF16 uint4 (8 elements: pairs 0..3 of this input uint4).
                         uint4 lo, hi;
                         auto lo_bf = reinterpret_cast<nv_bfloat162*>(&lo);
                         auto hi_bf = reinterpret_cast<nv_bfloat162*>(&hi);
@@ -3139,16 +3157,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             lo_bf[l] = __float22bfloat162_rn(reduced[j * kNumF32PairsPerLoadUint4 + l]);
                             hi_bf[l] = __float22bfloat162_rn(reduced[j * kNumF32PairsPerLoadUint4 + 4 + l]);
                         }
-                        if (j == 0) {
-                            ptx::tma_store_wait<0>();
-                            __syncwarp();
-                        }
-                        // Layout: each input uint4 j (16 elements) → 2 BF16 uint4 at
-                        //   indices (j * 32 + lane_idx) * 2 + {0, 1}.
-                        ptx::st_shared(combine_store_buffer + (j * 32 + lane_idx) * 2 + 0,
-                                       lo.x, lo.y, lo.z, lo.w);
-                        ptx::st_shared(combine_store_buffer + (j * 32 + lane_idx) * 2 + 1,
-                                       hi.x, hi.y, hi.z, hi.w);
+                        store_bf16_uint4((j * 32 + lane_idx) * 2 + 0, lo);
+                        store_bf16_uint4((j * 32 + lane_idx) * 2 + 1, hi);
                     }
                 } else {
                     #pragma unroll
@@ -3158,35 +3168,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         #pragma unroll
                         for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l)
                             casted_bf16[l] = __float22bfloat162_rn(reduced[j * kNumElemsPerUint4 + l]);
-                        if (j == 0) {
-                            ptx::tma_store_wait<0>();
-                            __syncwarp();
-                        }
-                        ptx::st_shared(combine_store_buffer + j * 32 + lane_idx,
-                                       casted.x, casted.y, casted.z, casted.w);
+                        store_bf16_uint4(j * 32 + lane_idx, casted);
                     }
-                }
-                __syncwarp();
-
-                // Broadcast: every rank's gathered `y` (in the symmetric buffer) gets this row at
-                // `rank_idx * num_tokens + token_idx`, written over NVLink
-                if constexpr (kBroadcastY) {
-                    const auto dst_ptr = math::advance_ptr<uint4>(
-                        y, (static_cast<uint64_t>(sym_buffer.rank_idx) * num_tokens + token_idx) * kNumHiddenBytes + chunk * kNumChunkBytes);
-                    #pragma unroll
-                    for (uint32_t j = lane_idx; j < kNumChunkUint4; j += 32) {
-                        const auto value = ptx::ld_shared(combine_store_buffer + j);
-                        #pragma unroll
-                        for (uint32_t r = 0; r < kNumRanks; ++ r)
-                            *sym_buffer.map(dst_ptr + j, (sym_buffer.rank_idx + r) % kNumRanks) = value;
-                    }
-                    __syncwarp();
-                } else if (cute::elect_one_sync()) {
-                    cute::tma_store_fence();
-                    ptx::tma_store_1d(
-                        math::advance_ptr(y, static_cast<uint64_t>(token_idx) * kNumHiddenBytes + chunk * kNumChunkBytes),
-                        combine_store_buffer, kNumChunkBytes);
-                    cute::tma_store_arrive();
                 }
                 __syncwarp();
             }
