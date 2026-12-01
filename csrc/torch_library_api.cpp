@@ -465,10 +465,10 @@ Tensor dg_fp8_fp4_paged_mqa_logits_legacy(const Tensor& q, const OptTensor& q_sf
                                           const Tensor& weights, const Tensor& context_lens,
                                           const Tensor& block_table, const Tensor& schedule_meta,
                                           int64_t max_context_len, bool clean_logits,
-                                          at::ScalarType logits_dtype, const OptTensor& indices) {
+                                          at::ScalarType logits_dtype, const OptTensor& indices, bool wide_q) {
     return attention::fp8_fp4_paged_mqa_logits_legacy(
         std::make_tuple(q, q_sf), fused_kv_cache, weights, context_lens, block_table, schedule_meta,
-        static_cast<int>(max_context_len), clean_logits, logits_dtype, indices);
+        static_cast<int>(max_context_len), clean_logits, logits_dtype, indices, wide_q);
 }
 
 Tensor dg_get_mqa_logits_metadata_legacy(const Tensor& cu_seq_len_k_start, const Tensor& cu_seq_len_k_end,
@@ -865,7 +865,7 @@ TORCH_LIBRARY(deep_gemm, m) {
           "ScalarType logits_dtype, Tensor? schedule_meta) -> Tensor");
     m.def("fp8_fp4_paged_mqa_logits_legacy(Tensor q, Tensor? q_sf, Tensor fused_kv_cache, Tensor weights, "
           "Tensor context_lens, Tensor block_table, Tensor schedule_meta, int max_context_len, bool clean_logits, "
-          "ScalarType logits_dtype, Tensor? indices) -> Tensor");
+          "ScalarType logits_dtype, Tensor? indices, bool wide_q=True) -> Tensor");
     m.def("get_mqa_logits_metadata_legacy(Tensor cu_seq_len_k_start, Tensor cu_seq_len_k_end, int num_kv_tokens, "
           "int num_heads) -> Tensor");
     m.def("get_sparse_mqa_logits_metadata(Tensor cu_seq_len_k_start, Tensor cu_seq_len_k_end, int num_kv_tokens, "

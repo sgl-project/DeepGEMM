@@ -707,7 +707,8 @@ static torch::Tensor fp8_fp4_paged_mqa_logits_legacy(const std::tuple<torch::Ten
                                                      const int& max_context_len,
                                                      const bool& clean_logits,
                                                      const at::ScalarType& logits_dtype,
-                                                     const std::optional<torch::Tensor>& indices) {
+                                                     const std::optional<torch::Tensor>& indices,
+                                                     const bool& wide_q) {
     const auto [q_fp, q_sf] = q;
     const auto qk_dtype = q_fp.scalar_type();
     const bool is_fp4 = qk_dtype == kPackedFP4;
@@ -821,7 +822,7 @@ static torch::Tensor fp8_fp4_paged_mqa_logits_legacy(const std::tuple<torch::Ten
         legacy::sm100_paged_mqa_logits(q_fp, q_sf, kv_cache, kv_cache_sf, weights, context_lens, logits, block_table, indices_tensor, schedule_meta,
                                        logits_dtype, batch_size, batch_size * next_n, next_n, num_heads, head_dim, num_kv_blocks, block_kv, is_context_lens_2d,
                                        is_varlen, aligned_max_context_len, block_table_stride, num_sms, split_kv, splits_per_chunk,
-                                       is_mx_sf, qk_dtype);
+                                       is_mx_sf, qk_dtype, wide_q);
     } else if (arch_major == 12) {
         DG_HOST_ASSERT(qk_dtype == torch::kFloat8_e4m3fn or qk_dtype == kPackedFP4);
         DG_HOST_ASSERT(num_heads == 8 or num_heads == 16 or num_heads == 32 or num_heads == 64);
@@ -895,7 +896,8 @@ static void register_apis(pybind11::module_& m) {
           py::arg("max_context_len"),
           py::arg("clean_logits") = false,
           py::arg("logits_dtype") = torch::kFloat,
-          py::arg("indices") = std::nullopt);
+          py::arg("indices") = std::nullopt,
+          py::arg("wide_q") = true);
 }
 
 #endif
