@@ -316,7 +316,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     DG_STATIC_ASSERT(kMmaKind == MmaKind::NVFP4 or kMmaKind == MmaKind::MXFP4 or kMmaKind == MmaKind::MXFP8FP4,
                      "Invalid MMA kind");
     constexpr bool kIsNVFP4 = kMmaKind == MmaKind::NVFP4;
-    constexpr bool kUseNVFP4SFInvLut = math::use_nvfp4_sf_inv_lut(kIsNVFP4, BLOCK_M);
     constexpr bool kIsMXFP4 = kMmaKind == MmaKind::MXFP4;
     constexpr bool kIsFP4Acts = kIsNVFP4 or kIsMXFP4;
 
@@ -502,7 +501,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         Barrier task_info_full_barriers[kNumScheduleStages];
         Barrier task_info_empty_barriers[kNumScheduleStages];
         uint32_t tmem_ptr_in_smem;
-        float nvfp4_sf_inv_lut[kUseNVFP4SFInvLut ? math::kNumNVFP4SFInvLutEntries : 1];
         // Cross-CTA amax exchange for blockwise-128 L2 activations: the peer stores its 64-column max into
         // our slots. Two barriers ping-pong with the two buffers so the peer never double-fills one phase.
         Barrier amax_exchange_barriers[kAmaxExchangeWGs][2];
@@ -588,9 +586,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     } else if (warp_idx == 3) {
         // Allocate tensor memory
         Allocator().allocate(kNumTmemCols, &shared_storage.tmem_ptr_in_smem);
-    } else if (warp_idx == 4) {
-        if constexpr (kUseNVFP4SFInvLut)
-            math::init_nvfp4_sf_inv_lut(shared_storage.nvfp4_sf_inv_lut, lane_idx);
     }
     cute::cluster_sync();
 
@@ -2148,9 +2143,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 // SwiGLU: silu(gate) * up
                                 const auto sigmoid_in = kIsOAISwiGLU ?
                                     __fmul2_rn(gate, {kSwiGLUAlpha, kSwiGLUAlpha}) : gate;
-                                const auto neg_gate_exp = make_float2(
-                                    kFastMath ? __expf(-sigmoid_in.x) : expf(-sigmoid_in.x),
-                                    kFastMath ? __expf(-sigmoid_in.y) : expf(-sigmoid_in.y));
+                                const auto neg_gate_exp = kFastMath ?
+                                    math::fast_exp_ftz(make_float2(-sigmoid_in.x, -sigmoid_in.y)) :
+                                    make_float2(expf(-sigmoid_in.x), expf(-sigmoid_in.y));
                                 const auto denom = __fadd2_rn({1.0f, 1.0f}, neg_gate_exp);
                                 float2 sig;
                                 if constexpr (kFastMath) {
@@ -2237,10 +2232,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         // Calculate SF
                         float2 sf, sf_inv;
                         uint2 sf_bits;
-                        if constexpr (kUseNVFP4SFInvLut) {
-                            math::get_nvfp4_sf_inv_from_lut(amax_values[i], shared_storage.nvfp4_sf_inv_lut,
-                                                            sf_inv, sf_bits);
-                        } else if constexpr (kIsNVFP4) {
+                        if constexpr (kIsNVFP4) {
                             math::get_nvfp4_sf_and_sf_inv(amax_values[i], sf, sf_inv, sf_bits);
                         } else {
                             // Reduce amax (warp-pair-level)
