@@ -342,6 +342,12 @@ else
   run_test test_sm90_fused_fp8.py --np "$((NPROC < 4 ? NPROC : 4))" --fused --m 64 \
     --capacity 1024 --bound --experts-per-rank 72 --experts-per-wave 1
   run_test test_sm90_fused_mxfp4.py --np "${NPROC}" --graph --bound
+  run_test test_sm90_fused_mxfp4.py --np 1 --m 64 --fm 1 --bound --hidden 1024 --ih 512 --topk 4 \
+    --expect-error 'SM90 MXFP4 register-A requires'
+  run_test test_sm90_fused_mxfp4.py --np 1 --m 64 --fm 1 --bound --hidden 1024 --ih 2048 \
+    --expect-error 'SM90 MXFP4 decode combine requires'
+  run_test test_sm90_fused_mxfp4.py --np 1 --m 64 --fm 1 --bound --graph --hidden 1024 --ih 2048 --topk 4
+  run_test test_sm90_fused_mxfp4.py --np 1 --m 64 --fm 1 --bound --graph --hidden 1536 --ih 1024
   run_test test_sm90_mxfp4_expand.py
   run_test test_sm90_fused_mxfp4.py --np "${NPROC}" --m 1024 --fm 1 --graph --bound --reuse full
   run_test test_sm90_fused_mxfp4.py --np "${NPROC}" --m 1024 --fm 1 --graph --bound --reuse mask --route concentrated

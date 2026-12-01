@@ -58,6 +58,14 @@ CUTLASS_HOST_DEVICE constexpr bool is_sm90_fused_moe_combine_vectorization_legal
            (hidden * kSM90FusedCombineElemBytes / num_chunks) % (32u * sizeof(uint4)) == 0u;
 }
 
+CUTLASS_HOST_DEVICE constexpr uint32_t get_sm90_fused_mxfp4_combine_slice_bytes(
+    const uint32_t hidden, const uint32_t num_topk,
+    const uint32_t num_combine_warps, const uint32_t num_chunk_bytes) {
+    const auto hidden_bytes = hidden * kSM90FusedCombineElemBytes;
+    return hidden_bytes % 1024u == 0 and num_topk * 1024u <= num_chunk_bytes and
+           hidden_bytes / 1024u >= num_combine_warps ? 1024u : 512u;
+}
+
 template <typename T>
 CUTLASS_HOST_DEVICE constexpr T get_sm90_fused_max_pool_tokens(T num_ranks, T num_max_tokens_per_rank, T num_topk,
                                                              T num_experts_per_rank) {

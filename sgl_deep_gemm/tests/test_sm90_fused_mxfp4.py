@@ -166,6 +166,22 @@ def run_case(name, m, fm, args, rank, nr, group, seed):
             **(dict(num_tokens_bound=m) if args.bound else {}),
             **(dict(split_k=True) if args.split_k else {}))
 
+    if args.expect_error:
+        matched = False
+        try:
+            launch(torch.empty(m, hidden, dtype=torch.bfloat16, device='cuda'), None)
+        except RuntimeError as error:
+            matched = args.expect_error in str(error)
+            if not matched:
+                dist_print(f'Unexpected launch error: {error}', once_in_node=True)
+        failed = torch.tensor([not matched], dtype=torch.int32, device='cuda')
+        dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=group)
+        ok = failed.item() == 0
+        dist_print(f'  [{name}] expected launch rejection: {"OK" if ok else "FAIL"}', once_in_node=True)
+        buf.destroy()
+        dist.barrier()
+        return ok
+
     outs = []
     if args.graph:
         y = torch.empty(m, hidden, dtype=torch.bfloat16, device='cuda')
@@ -245,5 +261,6 @@ if __name__ == '__main__':
     p.add_argument("--capacity", type=int, default=1)
     p.add_argument('--split-k', action='store_true')   # Optional performance hint for single-token decode.
     p.add_argument('--bound', action='store_true')   # All ranks in this test use the same local M.
+    p.add_argument('--expect-error', help='Require a RuntimeError containing this message at launch')
     a = p.parse_args()
     torch.multiprocessing.spawn(worker, args=(a.np, a), nprocs=a.np)

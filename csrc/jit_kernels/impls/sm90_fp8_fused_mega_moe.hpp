@@ -269,6 +269,14 @@ static void sm90_fp8_fused_mega_moe(
         num_max_tokens_per_rank, num_tokens, num_topk,
         hidden, intermediate_hidden, num_padded_sf_pool_tokens, l2_act_sf_gran_k,
         num_ring_tokens, num_tokens_bound, l2_lag_encoded, mxfp4_weights, mxfp4_tiled, split_k_hint, mxfp4_preexpanded);
+    // Register-A instances declare the compile-time stage loop for both GEMMs.
+    // Reject an empty round before JIT kernel instantiation hits its static assertion.
+    if (mxfp4_weights and config.mxfp4_swap_ab and config.mxfp4_decode_mode >= 4 and
+        (hidden / config.block_k < config.num_stages or intermediate_hidden / config.block_k < config.num_stages))
+        DG_HOST_UNREACHABLE(std::format(
+            "SM90 MXFP4 register-A requires H/block_k and I/block_k >= pipeline stages; "
+            "got H={}, I={}, block_k={}, stages={}",
+            hidden, intermediate_hidden, config.block_k, config.num_stages));
     DG_HOST_ASSERT(not mxfp4_preexpanded or (mxfp4_weights and mxfp4_tiled and
         config.block_m == 128 and config.block_n == 256 and config.block_k == 128 and
         config.num_epilogue_threads == 256 and config.cluster_size == 1 and
@@ -357,13 +365,27 @@ static void sm90_fp8_fused_mega_moe(
     const int wg_split_n = split_n_warpgroups ? num_epilogue_warpgroups_h :
         (split_mn_warpgroups ? 2 : 1);
     DG_HOST_ASSERT(wg_split_m * wg_split_n == num_epilogue_warpgroups_h);
+    const auto combine_smem_bytes = get_sm90_fused_pre_barrier_smem_size_for_combine(hidden, config);
     if (not layout::is_sm90_fused_moe_combine_vectorization_legal(
             static_cast<uint32_t>(hidden),
             static_cast<uint32_t>(config.num_epilogue_threads / 32),
-            get_sm90_fused_pre_barrier_smem_size_for_combine(hidden, config),
+            combine_smem_bytes,
             split_mn_warpgroups))
         DG_HOST_UNREACHABLE(
             "SM90 fused FP8 MegaMoE hidden size is incompatible with the selected combine vectorization");
+    if (mxfp4_weights and decode_split_n_path) {
+        const auto num_combine_warps = config.num_epilogue_threads / 32;
+        const auto num_chunks = layout::get_sm90_fused_moe_combine_num_chunks(
+            hidden, num_combine_warps, combine_smem_bytes, split_mn_warpgroups);
+        const auto hidden_bytes = hidden * layout::kSM90FusedCombineElemBytes;
+        const auto chunk_bytes = hidden_bytes / num_chunks;
+        const auto slice_bytes = layout::get_sm90_fused_mxfp4_combine_slice_bytes(
+            hidden, num_topk, num_combine_warps, chunk_bytes);
+        if (hidden_bytes % slice_bytes != 0 or num_topk * slice_bytes > chunk_bytes)
+            DG_HOST_UNREACHABLE(std::format(
+                "SM90 MXFP4 decode combine requires each chunk to hold topk slices; "
+                "got chunk_bytes={}, topk={}, slice_bytes={}", chunk_bytes, num_topk, slice_bytes));
+    }
     const int wg_block_m = config.block_m / wg_split_m;
     const int wg_block_n = config.block_n / wg_split_n;
     const int wg_l1_out_block_n = wg_block_n / 2;

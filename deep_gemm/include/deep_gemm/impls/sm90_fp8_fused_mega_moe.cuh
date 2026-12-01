@@ -4659,8 +4659,8 @@ sm90_fp8_fused_mega_moe_impl(void* y,
         // one warp per token, Pro M8 9 us on SM 0 after the barrier while the other SMs idled) with 1 KiB slices (512 B when the
         // warp's stage-0 buffer cannot stage kNumTopk of those), and SM-major token ownership (see combine_token_of)
         constexpr bool kCombineMXFP4 = kMXFP4Weights and kDecodeTopology;
-        constexpr uint32_t kMXFP4CombineSliceBytes =
-            (kNumHiddenBytes % 1024u == 0 and kNumTopk * 1024u <= kNumChunkBytes and kNumHiddenBytes / 1024u >= kNumCombineWarps) ? 1024u : 512u;
+        constexpr uint32_t kMXFP4CombineSliceBytes = layout::get_sm90_fused_mxfp4_combine_slice_bytes(
+            kHidden, kNumTopk, kNumCombineWarps, kNumChunkBytes);
         constexpr uint32_t kCombineSliced = kCombineMXFP4 ?
             ((kNumHiddenBytes % kMXFP4CombineSliceBytes == 0 and kNumTopk * kMXFP4CombineSliceBytes <= kNumChunkBytes) ? 2u : 0u) :
             ((kDecodeTopology and kNumChunks == 1 and kHidden % (kNumCombineWarps * 256) == 0 and kCombineSlicedFits) ? kCombineSlicedForm : 0u);

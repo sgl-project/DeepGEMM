@@ -72,6 +72,12 @@ covering the active row count on **every** rank; omitting it uses capacity.
 A rank's row count cannot by itself establish a valid peer bound. All ranks
 must use compatible allocation and schedule parameters.
 
+Small-shape support also depends on the selected pipeline and combine layout.
+Register-A instances require both GEMMs to have at least as many K blocks as
+pipeline stages. Decode combine must fit one selected slice per top-k slot in
+each chunk. Configurations violating these checks are rejected before JIT compilation;
+there is no single minimum hidden size independent of top-k and the schedule.
+
 The transform validates the processed relative scale offsets once at load
 time: every offset must be in `[1, 12]`. Raw checkpoint UE8M0 exponents are
 not valid processed offsets. If you load or concatenate processed triples
