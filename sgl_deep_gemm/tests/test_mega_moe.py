@@ -344,8 +344,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
     num_correctness_tests = 1 if args.num_correctness_tests is None else args.num_correctness_tests
     # SM107 sums K in a different order than the baseline GEMMs: packed K=64 FP8xFP4 vs K=32,
-    # and K=32 FP8xFP8 (routed and shared) vs the baseline's K=64 MXF8 MMA
-    allow_ulp_diff = torch.cuda.get_device_capability() == (10, 7) and not is_bf16xbf16
+    # and K=32 FP8xFP8 gran-32 (routed and shared) vs the baseline's K=64 MXF8 MMA
+    allow_ulp_diff = torch.cuda.get_device_capability() == (10, 7) and not is_bf16xbf16 and gran_k == 32
     ep_buffer_type = (getattr(deep_ep, 'EPBuffer', None) or deep_ep.ElasticBuffer) if is_legacy_loaded else None
     ep_buffer = ep_buffer_type(
         group,

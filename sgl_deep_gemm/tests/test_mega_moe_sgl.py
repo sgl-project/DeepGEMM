@@ -227,14 +227,14 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
     # Check correctness (bitwise identical, except where noted below).
     num_correctness_tests = 1 if args.num_correctness_tests is None else args.num_correctness_tests
-    can_compare_bitwise = is_bf16xbf16 or args.mma_type == 'fp8xfp4'
+    can_compare_baseline = is_bf16xbf16 or args.mma_type == 'fp8xfp4'
     # SM107's packed K=64 FP8xFP4 MMA sums K in a different order than the K=32 grouped GEMM baseline
     allow_ulp_diff = args.mma_type == 'fp8xfp4' and torch.cuda.get_device_capability() == (10, 7)
-    if is_legacy_loaded and num_correctness_tests > 0 and not can_compare_bitwise:
-        dist_print(f'Skipping bitwise correctness vs legacy baseline (FP8-acts only, '
+    if is_legacy_loaded and num_correctness_tests > 0 and not can_compare_baseline:
+        dist_print(f'Skipping correctness vs legacy baseline (FP8-acts only, '
                    f'undefined for `{args.mma_type}`)', once_in_node=True)
     # noinspection PyBroadException
-    if is_legacy_loaded and num_correctness_tests > 0 and can_compare_bitwise:
+    if is_legacy_loaded and num_correctness_tests > 0 and can_compare_baseline:
         dist_print('Running correctness tests:', once_in_node=True)
         for i in range(num_correctness_tests):
             create_inputs()
