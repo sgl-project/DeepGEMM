@@ -16,6 +16,9 @@ except Exception as exception:
 from .. import _C
 
 
+FP8_FP4_ACTIVATIONS = frozenset(('swiglu', 'swigluoai', 'situ', 'powlu_3p5'))
+
+
 def _check_legacy_fp4_acts_env() -> None:
     """The fork's `DG_USE_FP4_ACTS` / `DG_USE_MXF4_KIND` env vars are superseded by
     `mma_type`, and are refused rather than ignored.
@@ -67,7 +70,10 @@ class SymmBuffer:
                  base: Optional['SymmBuffer'] = None,
                  gather_output: bool = False):
         num_max_tokens_per_rank = align(num_max_tokens_per_rank, _C.get_token_alignment_for_mega_moe())
-        assert activation in ('swiglu', 'swigluoai', 'situ'), f'Unsupported activation `{activation}`'
+        assert activation in FP8_FP4_ACTIVATIONS, f'Unsupported activation `{activation}`'
+        if activation == 'powlu_3p5':
+            assert mma_type == 'fp8xfp4' and num_shared_experts == 0, \
+                '`powlu_3p5` requires routed FP8 x FP4 experts'
         assert activation != 'situ' or mma_type in ('fp8xfp4', 'fp8xfp8', 'nvfp4xnvfp4'), \
             '`situ` activation is supported only for `fp8xfp4`, `fp8xfp8` and `nvfp4xnvfp4` MegaMoE'
         _check_legacy_fp4_acts_env()
@@ -222,7 +228,10 @@ def transform_weights_for_mega_moe(
     mma_type: str = 'fp8xfp4'
 ) -> Tuple[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
            Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]]:
-    assert activation in ('swiglu', 'swigluoai', 'situ'), f'Unsupported activation `{activation}`'
+    assert activation in FP8_FP4_ACTIVATIONS, f'Unsupported activation `{activation}`'
+    if activation == 'powlu_3p5':
+        assert mma_type == 'fp8xfp4' and isinstance(l1_weights, tuple) and isinstance(l2_weights, tuple), \
+            '`powlu_3p5` requires quantized FP8 x FP4 MegaMoE weights'
     assert activation != 'situ' or (
         isinstance(l1_weights, tuple) and isinstance(l2_weights, tuple)
     ), '`situ` activation needs quantized (weight, sf) MegaMoE weights'
@@ -298,9 +307,9 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      recipe: Optional[Tuple[int, int, int]] = None,
                      recipe_a: Optional[Tuple[int, int]] = None,
                      recipe_b: Optional[Tuple[int, int]] = None,
-                     activation: str = 'swiglu',
+                     activation: Optional[str] = None,
                      activation_clamp: Optional[float] = None,
-                     fast_math: bool = True,
+                     fast_math: Optional[bool] = None,
                      use_x_scales: bool = False,
                      l1_alphas: Optional[torch.Tensor] = None,
                      l2_alphas: Optional[torch.Tensor] = None,
@@ -312,6 +321,18 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      post_expert_norm_eps: float = 1e-6,
                      post_expert_norm_weight_first: bool = False,
                      broadcast_y: bool = False):
+    """Launch MegaMoE with the buffer's activation and activation-specific math by default."""
+    buffer_activation = sym_buffer.activation
+    if activation is None:
+        activation = buffer_activation
+    if activation != buffer_activation and 'powlu_3p5' in (activation, buffer_activation):
+        raise ValueError(f'MegaMoE activation {activation!r} does not match buffer activation {buffer_activation!r}')
+    use_powlu = activation == 'powlu_3p5'
+    if fast_math is None:
+        fast_math = not use_powlu
+    elif use_powlu and fast_math:
+        raise ValueError('`powlu_3p5` requires fast_math=False')
+
     # `broadcast_y`: `y` is `sym_buffer.gathered_y[:num_ranks * num_tokens]`; every rank gets all ranks' rows, rank-major
     weight_layout = _validate_weight_layout(weight_layout, shared_l1_weights, shared_l2_weights)
     if broadcast_y:

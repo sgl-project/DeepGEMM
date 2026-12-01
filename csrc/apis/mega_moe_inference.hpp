@@ -72,13 +72,23 @@ get_symm_buffer_size_for_mega_moe(
 
     // SiTU is implemented by the SM100 FP8xFP4/FP8xFP8/NVFP4 MegaMoE kernel.
     const auto mma_kind = parse_mma_kind(mma_type);
-    DG_HOST_ASSERT(parse_activation(activation) != MegaMoEActivation::SiTU or
+    const auto activation_kind = parse_activation(activation);
+    DG_HOST_ASSERT(activation_kind != MegaMoEActivation::SiTU or
                    mma_kind == MmaKind::MXFP8FP4 or mma_kind == MmaKind::NVFP4);
-    DG_HOST_ASSERT(num_shared_experts >= 0);
+    const bool use_powlu = activation_kind == MegaMoEActivation::PowLU3p5;
+    if (use_powlu) {
+        DG_HOST_ASSERT(jit->device.get_arch_major() == 10 and mma_type == "fp8xfp4" and num_shared_experts == 0);
+        DG_HOST_ASSERT(hidden > 0 and hidden % 256 == 0);
+        DG_HOST_ASSERT(intermediate_hidden > 0 and intermediate_hidden % 128 == 0);
+    }
 
-    // Ring capacity: worst-case live pool blocks over all candidate BLOCK_M; mirrors the kernel assert.
-    // TODO: we temporarily assume the SM count is consistent with the runtime value
-    const auto num_sms = get_num_sms_for_mega_moe();
+    // PowLU pre-dispatch and launch must slice the same allocation even if
+    // SGLang lowers the SM budget for overlapping PP communication.
+    const auto num_sms = use_powlu ? jit->device.get_num_sms() : get_num_sms_for_mega_moe();
+    const int num_l1_n_clusters = intermediate_hidden / 128;
+    // At a smaller grid, the two warmup terms can round up by at most one
+    // physical-grid wave relative to the full-grid bound.
+    const int warmup_rounding_margin = use_powlu ? ceil_div(num_sms / 2, num_l1_n_clusters) : 0;
     const auto num_experts_per_rank = num_experts / num_ranks;
     const auto num_active_topk = std::min(num_topk, num_experts_per_rank);
     const auto num_max_routed_tokens = num_max_tokens_per_rank * num_ranks * num_active_topk;
@@ -92,7 +102,8 @@ get_symm_buffer_size_for_mega_moe(
         const auto num_pool_blocks = ceil_div(num_max_routed_tokens, block_m) + num_experts_per_rank;
         const auto num_live_pool_blocks = sched::get_num_max_live_pool_blocks(
             num_pool_blocks, num_sms, hidden, intermediate_hidden);
-        num_ring_tokens = std::max(num_ring_tokens, num_live_pool_blocks * block_m);
+        num_ring_tokens = std::max(num_ring_tokens,
+                                   std::min(num_pool_blocks, num_live_pool_blocks + warmup_rounding_margin) * block_m);
     }
     num_ring_tokens = math::align(num_ring_tokens, layout::kLCMCandidateBlockM);
     if (num_max_tokens_per_rank >= 6144) {
@@ -107,6 +118,7 @@ get_symm_buffer_size_for_mega_moe(
     const auto with_sf = is_mma_with_sf(mma_kind);
 
     const bool host_use_fp8_combine = with_sf and deep_jit::get_env<int>("DG_USE_FP8_COMBINE") != 0;
+    DG_HOST_ASSERT(not use_powlu or not host_use_fp8_combine);
 
     // Compute num_sf_ring_tokens (max across all candidate block sizes)
     int num_sf_ring_tokens = 0;
@@ -123,6 +135,7 @@ get_symm_buffer_size_for_mega_moe(
         get_granularities_for_mega_moe(recipe, recipe_a, recipe_b, mma_kind);
     DG_HOST_ASSERT(gran_m == 1 and gran_n == 1);
     DG_HOST_ASSERT(gran_k == get_sf_gran_k(mma_kind) or gran_k == 128);
+    DG_HOST_ASSERT(not use_powlu or gran_k == 32);
     const auto mega_buffer = layout::MegaMoEBuffer(
         nullptr, hidden, intermediate_hidden,
         num_ranks, num_experts, num_max_tokens_per_rank,
@@ -281,6 +294,12 @@ static void fp8_fp4_mega_moe(
     DG_HOST_ASSERT(activation_kind != MegaMoEActivation::SiTU or
                    mma_kind == MmaKind::MXFP8FP4 or mma_kind == MmaKind::NVFP4);
     DG_HOST_ASSERT(activation_kind != MegaMoEActivation::SiTU or not activation_clamp_opt.has_value());
+    if (activation_kind == MegaMoEActivation::PowLU3p5) {
+        DG_HOST_ASSERT(mma_type == "fp8xfp4" and gran_k == 32 and
+                       weight_layout == MegaMoEWeightLayout::GateUpBlock8);
+        DG_HOST_ASSERT(not shared_l1_weights_tuple_opt.has_value() and not post_expert_norm);
+        DG_HOST_ASSERT(not broadcast_y and not fast_math);
+    }
     // K3 SiTU config (activation_situ_{beta,linear_beta}). Passed to the kernel as template
     // parameters: it only takes its equal-transform shortcut for this pair, and computes the
     // literal SiTU for any other.
@@ -302,6 +321,7 @@ static void fp8_fp4_mega_moe(
     DG_HOST_ASSERT(not use_interleaved_weights or not is_localized(l1_weights));
     const auto weight_dtype = l1_weights.scalar_type();
     DG_HOST_ASSERT(weight_dtype == torch::kFloat8_e4m3fn or weight_dtype == kPackedFP4);
+    DG_HOST_ASSERT(activation_kind != MegaMoEActivation::PowLU3p5 or weight_dtype == kPackedFP4);
     DG_HOST_ASSERT(not use_interleaved_weights or mma_kind == MmaKind::NVFP4 or
                    (mma_kind == MmaKind::MXFP8FP4 and weight_dtype == torch::kFloat8_e4m3fn));
     DG_HOST_ASSERT(l2_weights.scalar_type() == weight_dtype);
