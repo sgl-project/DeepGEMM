@@ -361,7 +361,7 @@ class SM90SymmBuffer:
                  hidden: int, intermediate_hidden: int,
                  use_fp8_dispatch: bool = True,
                  activation: str = 'swiglu'):
-        import torch.distributed._symmetric_memory as symm_mem
+        from .mega._buffer import _allocate_symm_buffer
 
         self.group = group
         self.num_experts = num_experts
@@ -375,11 +375,7 @@ class SM90SymmBuffer:
                        hidden, intermediate_hidden,
                        use_fp8_dispatch, activation)
         num_bytes = _C.get_symm_buffer_size_for_sm90_mega_moe(*layout_args)
-        self.buffer = symm_mem.empty(num_bytes, dtype=torch.int8, device='cuda')
-        self.handle = symm_mem.rendezvous(self.buffer, group=group)
-        self.buffer.zero_()
-        self.group.barrier()
-        torch.cuda.synchronize()
+        self.buffer, self.handle = _allocate_symm_buffer(group, num_bytes)
 
         (x, x_sf, topk_idx, topk_weights,
          l1_acts, l1_acts_sf, l2_acts, l2_acts_sf) = _C.slice_symm_buffer_for_sm90_mega_moe(self.buffer, *layout_args)

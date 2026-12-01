@@ -16,7 +16,7 @@
 #include <deep_gemm/common/sm90_mxfp4_decode.cuh>
 #include <deep_gemm/common/tma_copy.cuh>
 #include <deep_gemm/common/utils.cuh>
-#include <deep_gemm/comm/sm90_fused_barrier.cuh>
+#include <deep_gemm/comm/barrier.cuh>
 #include <deep_gemm/layout/sym_buffer.cuh>
 #include <deep_gemm/layout/mega_moe_inference.cuh>
 #include <deep_gemm/layout/sm90_fused_mega_moe.cuh>
@@ -884,7 +884,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
         // count release. Keep remote flags and every subsequent grid barrier.
         if (num_tokens > kNumDispatchWarps * kNumTokensPerWarp)
 #endif
-        comm::sm90_fused::grid_sync<kNumSMs, kDispatchGridSyncIndex, comm::BarrierTimeoutPolicy::TrapOnly>(
+        comm::grid_sync<kNumSMs, kDispatchGridSyncIndex>(
             workspace, sm_idx, thread_idx,
             [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); }
         );
@@ -4914,9 +4914,8 @@ sm90_fp8_fused_mega_moe_impl(void* y,
         } else {
             // NVLink barrier first: signals remote ranks that this rank's GEMM
             // outputs (NVLink scatter targets) are fully written.
-            comm::sm90_fused::nvlink_barrier<kNumRanks, kNumSMs, kNumEpilogueThreads,
-                                 kEpilogueGridSyncIndex, kBeforeCombineReduceBarrierTag,
-                                 comm::BarrierTimeoutPolicy::TrapOnly>(
+            comm::nvlink_barrier<kNumRanks, kNumSMs, kNumEpilogueThreads,
+                                 kEpilogueGridSyncIndex, kBeforeCombineReduceBarrierTag>(
                 workspace, sym_buffer, sm_idx, epilogue_thread_idx,
                 [&]() { ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx); }
             );

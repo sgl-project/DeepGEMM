@@ -170,6 +170,7 @@ DEFAULT_SINGLE_GPU_TESTS=(
   test_attention_legacy.py
   test_legacy.py
   test_sm90_mxfp4_weights.py
+  test_sm90_symm_buffer.py
 )
 SM120_SINGLE_GPU_TESTS=(
   test_bf16.py

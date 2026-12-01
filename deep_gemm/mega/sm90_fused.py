@@ -1,6 +1,5 @@
 """Fused SM90 MegaMoE APIs, derived from PR #440 and extended with MXFP4."""
 import torch
-import types
 from typing import Optional, Tuple, Union
 
 from ..utils.math import align
@@ -8,12 +7,12 @@ from ..utils.math import align
 # noinspection PyBroadException
 try:
     # noinspection PyProtectedMember
-    import torch.distributed._symmetric_memory as symm_mem
     import torch.distributed as dist
 except Exception as exception:
     print(f'Failed to load mega kernels, please check your PyTorch version: {exception}')
 
 from .. import _C
+from ._buffer import _allocate_symm_buffer
 from .mxfp4 import (
     MXFP4ProcessedWeights as _MXFP4ProcessedWeights,
     transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90,
@@ -57,16 +56,8 @@ class SM90FusedSymmBuffer:
         # Ring capacity (0 = full pool) and encoded L2-lag schedule the buffer was sized for; passed back at every launch
         self.num_ring_tokens = num_ring_tokens
         self.l2_lag_encoded = l2_lag_encoded
-        allocator = torch if group.size() == 1 else symm_mem
-        self.buffer = allocator.empty(num_bytes, dtype=torch.int8, device='cuda')
-        self.handle = (
-            types.SimpleNamespace(buffer_ptrs=[self.buffer.data_ptr()])
-            if group.size() == 1
-            else symm_mem.rendezvous(self.buffer, group=group)
-        )
-        self.buffer.zero_()
-        self.group.barrier()
-        torch.cuda.synchronize()
+        self.buffer, self.handle = _allocate_symm_buffer(
+            group, num_bytes, local_single_rank=True)
 
         (self.x, self.x_sf,
          self.topk_idx, self.topk_weights,
