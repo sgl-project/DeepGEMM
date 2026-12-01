@@ -226,7 +226,7 @@ struct Workspace {
     CUTLASS_DEVICE
     uint64_t* get_expert_recv_count_ptr(
         const uint32_t& rank_idx = 0, const uint32_t& expert_idx = 0) const {
-        return signals->expert_recv_count + rank_idx * num_experts_per_rank + expert_idx;
+        return signals->expert_recv_count + expert_idx * num_ranks + rank_idx;
     }
 
     CUTLASS_DEVICE

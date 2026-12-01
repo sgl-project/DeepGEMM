@@ -1254,20 +1254,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     __syncwarp();
                 }
 
-                // Clean the used source slots, then the per-rank token count
-                for (uint32_t j = warp_idx; j < kNumRanks; j += kNumDispatchWarps) {
-                    const auto count_ptr = workspace.get_expert_recv_count_ptr(j, phys_expert_idx);
-                    uint64_t count;
-                    while (((count = ptx::ld_volatile(count_ptr)) >> 32) != 1);
-                    const auto num_source_tokens = static_cast<uint32_t>(count);
-                    for (uint32_t k = lane_idx; k < num_source_tokens; k += 32)
-                        *workspace.get_src_token_topk_idx_ptr(phys_expert_idx, j, k) = 0;
-                    __syncwarp();
-                    if (lane_idx == 0)
-                        *count_ptr = 0;
-                    __syncwarp();
-                }
-
                 // Clean L1 and L2 full stuffs and ring buffer counts
                 for (uint32_t j = thread_idx; j < num_recv_m_blocks; j += kNumDispatchThreads) {
                     *workspace.get_l1_full_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
@@ -1275,6 +1261,22 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     *workspace.get_l2_full_mask_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
                     *workspace.get_l2_empty_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
                 }
+                __syncwarp();
+            }
+            // Clear used source slots and per-rank counts across all non-zero SMs' dispatch warps
+            for (uint32_t pair_idx = (sm_idx - 1) * kNumDispatchWarps + warp_idx;
+                 pair_idx < kNumExperts; pair_idx += (kNumSMs - 1) * kNumDispatchWarps) {
+                const uint32_t local_expert_idx = pair_idx / kNumRanks;
+                const uint32_t src_rank_idx = pair_idx % kNumRanks;
+                const auto count_ptr = workspace.get_expert_recv_count_ptr(src_rank_idx, local_expert_idx);
+                uint64_t count;
+                while (((count = ptx::ld_volatile(count_ptr)) >> 32) != 1);
+                const auto num_source_tokens = static_cast<uint32_t>(count);
+                for (uint32_t k = lane_idx; k < num_source_tokens; k += 32)
+                    *workspace.get_src_token_topk_idx_ptr(local_expert_idx, src_rank_idx, k) = 0;
+                __syncwarp();
+                if (lane_idx == 0)
+                    *count_ptr = 0;
                 __syncwarp();
             }
         }

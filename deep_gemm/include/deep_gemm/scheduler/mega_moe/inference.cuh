@@ -510,9 +510,10 @@ struct MegaMoEScheduler {
 
     static CUTLASS_DEVICE uint32_t get_next_local_task_idx(const uint32_t* task_count_ptr, const uint32_t& locality_domain_idx) {
         uint32_t result = 0;
-        if (cute::elect_one_sync())
+        const auto [is_leader, leader_lane_idx] = cute::elect_one_leader_sync();
+        if (is_leader)
             result = ptx::atomic_add(task_count_ptr + locality_domain_idx, 1u);
-        return ptx::exchange(result, 0);
+        return ptx::exchange(result, leader_lane_idx);
     }
 
     template <uint32_t kNumClusters>
@@ -647,8 +648,8 @@ struct MegaMoEScheduler {
         }
 
         // Sentinel.
-        task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
         publish_task(task_info_t(BlockPhase::None, 0, 0, 0, 0, 0, 0, 0), lane_idx);
+        task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
     }
 };
 
