@@ -82,13 +82,10 @@ get_symm_buffer_size_for_mega_moe(
         DG_HOST_ASSERT(intermediate_hidden > 0 and intermediate_hidden % 128 == 0);
     }
 
-    // PowLU pre-dispatch and launch must slice the same allocation even if
-    // SGLang lowers the SM budget for overlapping PP communication.
-    const auto num_sms = use_powlu ? jit->device.get_num_sms() : get_num_sms_for_mega_moe();
-    const int num_l1_n_clusters = intermediate_hidden / 128;
-    // At a smaller grid, the two warmup terms can round up by at most one
-    // physical-grid wave relative to the full-grid bound.
-    const int warmup_rounding_margin = use_powlu ? ceil_div(num_sms / 2, num_l1_n_clusters) : 0;
+    // Size for the full device so a launch under a lowered SM budget still fits;
+    // a smaller grid's warmup terms round up by at most one full-grid wave.
+    const auto num_sms = jit->device.get_num_sms();
+    const int warmup_rounding_margin = ceil_div(num_sms / 2, intermediate_hidden / 128);
     const auto num_experts_per_rank = num_experts / num_ranks;
     const auto num_active_topk = std::min(num_topk, num_experts_per_rank);
     const auto num_max_routed_tokens = num_max_tokens_per_rank * num_ranks * num_active_topk;
