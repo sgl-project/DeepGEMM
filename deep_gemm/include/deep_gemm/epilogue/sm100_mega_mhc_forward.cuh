@@ -16,33 +16,12 @@ namespace deep_gemm::epilogue::mega_mhc {
 
 using namespace layout::mega_mhc;
 
-// Reduce one token's split partials and produce its Mix coefficients.
-template <uint32_t kHidden, uint32_t kNumSplits, bool kSaveStats = false>
-CUTLASS_DEVICE void run_mix_task(const Workspace<kNumSplits>& workspace, uint32_t* gmem_split_barriers,
-                                 const MixArgs& mix_args, const MixSaveArgs& save_args,
-                                 const uint32_t& token_idx, const uint32_t& lane_idx) {
-    const uint32_t m_block_idx = token_idx / BLOCK_M;
-    const uint32_t row_idx = token_idx % BLOCK_M;
-    sched::mega_mhc::Mix::wait(gmem_split_barriers, m_block_idx);
-
-    // Reduce HC norm statistics and GEMM outputs across the split tasks.
+// Shared affine/Sinkhorn phase after either warp or warpgroup Split-K reduction.
+template <uint32_t kHidden, bool kSaveStats = false>
+CUTLASS_DEVICE void finish_mix(float hc_output, const float hc_norm_sqr_sum,
+                               const MixArgs& mix_args, const MixSaveArgs& save_args,
+                               const uint32_t& token_idx, const uint32_t& lane_idx) {
     const bool is_hc_output_lane = lane_idx < kNumHCOutputs;
-    const uint32_t first_task_idx = m_block_idx * kNumSplits;
-    const auto hc_norm_sqr_sum_partials = workspace.get_hc_norm_sqr_sum_partial_ptr(first_task_idx);
-    float hc_norm_sqr_sum = 0.0f;
-    #pragma unroll
-    for (uint32_t k_split_idx = lane_idx; k_split_idx < kNumSplits; k_split_idx += 32)
-        hc_norm_sqr_sum += hc_norm_sqr_sum_partials[
-            k_split_idx * kNumSqrSumPartialElementsPerTask + row_idx];
-    hc_norm_sqr_sum = math::warp_reduce_sum(hc_norm_sqr_sum);
-
-    const uint32_t safe_hc_output_idx = cute::min(lane_idx, kNumHCOutputs - 1);
-    const auto gemm_partials = workspace.get_gemm_partial_ptr(first_task_idx);
-    float hc_output = 0.0f;
-    #pragma unroll
-    for (uint32_t k_split_idx = 0; k_split_idx < kNumSplits; ++ k_split_idx)
-        hc_output += gemm_partials[k_split_idx * kNumGemmPartialElementsPerTask +
-                                   row_idx * kNumHCOutputs + safe_hc_output_idx];
     hc_output = is_hc_output_lane ? hc_output : 0.0f;
     // NOTES: the backward rebuilds the mix value as `hc_output * hc_rms_scale`, so this
     // expression must stay identical to the one in the backward's `prepare_mix`.
@@ -111,6 +90,36 @@ CUTLASS_DEVICE void run_mix_task(const Workspace<kNumSplits>& workspace, uint32_
     __syncwarp();
 }
 
+// Reduce one token's split partials and produce its Mix coefficients.
+template <uint32_t kHidden, uint32_t kNumSplits, bool kSaveStats = false>
+CUTLASS_DEVICE void run_mix_task(const Workspace<kNumSplits>& workspace, uint32_t* gmem_split_barriers,
+                                 const MixArgs& mix_args, const MixSaveArgs& save_args,
+                                 const uint32_t& token_idx, const uint32_t& lane_idx) {
+    const uint32_t m_block_idx = token_idx / BLOCK_M;
+    const uint32_t row_idx = token_idx % BLOCK_M;
+    sched::mega_mhc::Mix::wait(gmem_split_barriers, m_block_idx);
+
+    // Reduce HC norm statistics and GEMM outputs across the split tasks.
+    const bool is_hc_output_lane = lane_idx < kNumHCOutputs;
+    const uint32_t first_task_idx = m_block_idx * kNumSplits;
+    const auto hc_norm_sqr_sum_partials = workspace.get_hc_norm_sqr_sum_partial_ptr(first_task_idx);
+    float hc_norm_sqr_sum = 0.0f;
+    #pragma unroll
+    for (uint32_t k_split_idx = lane_idx; k_split_idx < kNumSplits; k_split_idx += 32)
+        hc_norm_sqr_sum += hc_norm_sqr_sum_partials[
+            k_split_idx * kNumSqrSumPartialElementsPerTask + row_idx];
+    hc_norm_sqr_sum = math::warp_reduce_sum(hc_norm_sqr_sum);
+
+    const uint32_t safe_hc_output_idx = cute::min(lane_idx, kNumHCOutputs - 1);
+    const auto gemm_partials = workspace.get_gemm_partial_ptr(first_task_idx);
+    float hc_output = 0.0f;
+    #pragma unroll
+    for (uint32_t k_split_idx = 0; k_split_idx < kNumSplits; ++ k_split_idx)
+        hc_output += gemm_partials[k_split_idx * kNumGemmPartialElementsPerTask +
+                                   row_idx * kNumHCOutputs + safe_hc_output_idx];
+    finish_mix<kHidden, kSaveStats>(hc_output, hc_norm_sqr_sum, mix_args, save_args, token_idx, lane_idx);
+}
+
 // Hidden elements handled by one lane of a norm pack.
 constexpr uint32_t kHiddenPerNormLane = kHiddenPerNormPack / 32;
 constexpr uint32_t kNumBF16PairsPerLane = sizeof(uint4) / sizeof(nv_bfloat162);
@@ -120,7 +129,7 @@ constexpr uint32_t kNumLanesPerSFWord = kHiddenPerSFWord / kHiddenPerNormLane;
 
 // Shared normalization and FP8 output helpers.
 CUTLASS_DEVICE nv_bfloat162 normalize_pair(const float2& input, const float2& weight, const float& scale) {
-    return __float22bfloat162_rn(__fmul2_rn(__fmul2_rn(input, float2(scale, scale)), weight));
+    return __float22bfloat162_rn(math::mul2(math::mul2(input, float2(scale, scale)), weight));
 }
 
 CUTLASS_DEVICE nv_bfloat162 normalize_pair(const nv_bfloat162& input, const nv_bfloat162& weight, const float& scale) {
