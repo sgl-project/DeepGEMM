@@ -349,8 +349,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         (L2_SHAPE_K / BLOCK_K) <= 32;
     // The TMA pull batches whole tokens, one per lane, into a single transaction
     constexpr bool kBatchedPull = kNumPullTokens > 1 and not kUseSimtPull and not kUseFullPoolFP8FP4Path;
-    DG_STATIC_ASSERT(kNumPullTokens <= 32 and (not kBatchedPull or kNumHiddenTokenBytes == kNumBytesPerPull),
-                     "A pull batch holds whole tokens");
+    DG_STATIC_ASSERT(kNumPullTokens <= 32 and (not kBatchedPull or (kNumHiddenTokenBytes == kNumBytesPerPull and kRingCoversFullPool)),
+                     "A pull batch holds whole tokens and requires the ring to cover the full pool");
     const auto get_ring_block_idx = [](const uint32_t& pool_block_idx) {
         if constexpr (kRingCoversFullPool)
             return pool_block_idx;
@@ -813,17 +813,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             if (cute::elect_one_sync())
                 ptx::mbarrier_arrive_and_set_tx(pull_mbarrier, num_pulls * kNumBytesPerPull);
             __syncwarp();
-
-            // A token's ring slot must be free before its SF, metadata and data land
-            if constexpr (not kRingCoversFullPool) {
-                const uint32_t pool_block_idx = stored_pool_token_idx / BLOCK_M;
-                const auto l1_empty_count_target = get_ring_wave_idx(pool_block_idx) * (L1_SHAPE_N / BLOCK_N);
-                if (is_active and l1_empty_count_target > 0) {
-                    const auto empty_ptr = workspace.get_l1_empty_count_ptr(get_ring_block_idx(pool_block_idx));
-                    while (ptx::ld_acq(empty_ptr) < l1_empty_count_target);
-                }
-                __syncwarp();
-            }
 
             // Issue every remote load (weight, x_scale, SF) before any local store
             const float weight = is_active ? *sym_buffer.map(
@@ -1310,7 +1299,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                     task_info.block_phase == sched::BlockPhase::SharedLinear1 ? &tensor_map_shared_l1_acts :
                                   /*task_info.block_phase == sched::BlockPhase::SharedLinear2*/ &tensor_map_shared_l2_acts;
             // Routed blocks load only their valid (UMMA-aligned) rows
-            // ponytail: shared blocks keep full-row loads; add their maps if shared experts show up in decode
+            // NOTES: shared blocks keep full-row loads; add their maps if shared experts show up in decode
             const uint32_t num_tma_rows = task_info.get_umma_aligned_valid_m() / 2;
             const bool is_partial_load = not task_info.is_shared() and num_tma_rows < LOAD_BLOCK_M;
             if (is_partial_load) {
@@ -2774,7 +2763,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         const auto combine_store_buffer  = math::advance_ptr<uint4>(smem_buffer, (epilogue_warp_idx + kNumEpilogueWarps * 2) * kNumChunkBytes);
         // Two stages of per-warp RMSNorm partial sums, for the two warps of a two-chunk token
         const auto rms_sum_sq = math::advance_ptr<float>(smem_buffer, kNumChunkSlots * kNumEpilogueWarps * kNumChunkBytes);
-        DG_STATIC_ASSERT(not kWithRMSNorm or
+        DG_STATIC_ASSERT(not (kWithRMSNorm and kNumChunks == 2) or
                          kNumChunkSlots * kNumEpilogueWarps * kNumChunkBytes + 2 * kNumEpilogueWarps * sizeof(float) <= kNumReusableSmemBytes,
                          "No shared memory for the RMSNorm sums");
         uint32_t rms_stage_idx = 0;

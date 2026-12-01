@@ -442,11 +442,15 @@ static MegaMoEConfig get_mega_moe_config(
         store_block_m_l1, store_block_m_l2, has_tile_override,
         is_mma_with_sf(mma_kind) and num_token_bytes % 512 == 0);
 
-    // Opt-in: whole tokens of one pull chunk batch into one TMA transaction (not the SIMT pull, nor the one-shot full-pool pull)
-    const bool is_full_pool_pull = not has_shared and num_token_bytes == num_bytes_per_pull and intermediate_hidden / block_k <= 32 and
+    // Opt-in: whole tokens of one pull chunk batch into one TMA transaction (not the SIMT pull, nor the one-shot full-pool pull).
+    // A batch must not wait on its own unpublished tokens, so require the ring to cover the full pool.
+    const bool ring_covers_full_pool =
         num_ring_tokens >= layout::get_num_max_pool_tokens(num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
+    const bool is_full_pool_pull = not has_shared and num_token_bytes == num_bytes_per_pull and intermediate_hidden / block_k <= 32 and
+        ring_covers_full_pool;
     int num_pull_tokens = 1;
-    if (mma_kind != MmaKind::BF16 and not policy.use_simt_pull and not is_full_pool_pull and num_token_bytes == num_bytes_per_pull) {
+    if (mma_kind != MmaKind::BF16 and not policy.use_simt_pull and not is_full_pool_pull and ring_covers_full_pool and
+            num_token_bytes == num_bytes_per_pull) {
         num_pull_tokens = std::clamp(deep_jit::get_env<int>("DG_MEGA_MOE_PULL_TOKENS", 1), 1, 32);
     }
 

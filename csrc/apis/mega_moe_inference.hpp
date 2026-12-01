@@ -253,6 +253,8 @@ static void fp8_fp4_mega_moe(
     if (rms_weights.has_value()) {
         DG_HOST_ASSERT(rms_weights->dim() == 1 and rms_weights->size(0) == y.size(-1));
         DG_HOST_ASSERT(rms_weights->scalar_type() == y.scalar_type() and rms_weights->is_contiguous());
+        DG_HOST_ASSERT(rms_weights->device() == y.device());
+        DG_HOST_ASSERT(reinterpret_cast<uintptr_t>(rms_weights->data_ptr()) % (y.scalar_type() == torch::kFloat ? 8 : 4) == 0);
         DG_HOST_ASSERT(rms_eps.has_value() and std::isfinite(rms_eps.value()) and rms_eps.value() > 0);
     }
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;

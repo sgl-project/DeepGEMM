@@ -390,7 +390,9 @@ def nvfp4_mega_moe(y: torch.Tensor,
                    post_expert_norm: bool = False,
                    post_expert_norm_weight: Optional[torch.Tensor] = None,
                    post_expert_norm_eps: float = 1e-6,
-                   post_expert_norm_weight_first: bool = False):
+                   post_expert_norm_weight_first: bool = False,
+                   rms_weights: Optional[torch.Tensor] = None,
+                   rms_eps: Optional[float] = None):
     fp8_fp4_mega_moe(
         y, l1_weights, l2_weights, sym_buffer,
         shared_l1_weights, shared_l2_weights,
@@ -403,7 +405,8 @@ def nvfp4_mega_moe(y: torch.Tensor,
         post_expert_norm_weight=post_expert_norm_weight,
         post_expert_norm_eps=post_expert_norm_eps,
         post_expert_norm_weight_first=post_expert_norm_weight_first,
-        weight_layout=weight_layout, global_num_tokens=global_num_tokens
+        weight_layout=weight_layout, global_num_tokens=global_num_tokens,
+        rms_weights=rms_weights, rms_eps=rms_eps
     )
 
 
