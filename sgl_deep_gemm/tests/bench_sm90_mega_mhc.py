@@ -12,7 +12,7 @@ The optional baseline needs SGLang's deepseek_v4_mhc module. Checkpoint loading
 needs safetensors. Activations remain synthetic; this measures one shifted mHC
 boundary, including all outputs, not model inference or distributed collectives.
 Decode joins SGLang's mix_stats side stream before timing ends. Graphs contain
-16 calls; timing alternates baseline/optimized order and reports median latency.
+16 calls and 64 warmup replays; timing alternates baseline/optimized order and reports median latency.
 """
 
 import argparse
@@ -65,7 +65,7 @@ def time_graphs(runs, repetitions, rounds):
             for _ in range(repetitions):
                 run()
         graphs[name] = graph
-        for _ in range(2):
+        for _ in range(64):
             graph.replay()
     torch.cuda.synchronize()
     times = {name: [] for name in runs}
