@@ -2033,6 +2033,24 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
                 // Store blocks with at least one valid row (the last one may be partial); `<= kNumStoreBlocks` by construction
                 const uint32_t num_valid_store_blocks = math::ceil_div(num_valid_wg_rows, STORE_BLOCK_M_L1);
+                // Per-row top-k weights and x_scales of the whole task (one per lane per 32 rows), loaded before the TMEM reads
+                constexpr uint32_t kNumRowSlices = math::constexpr_ceil_div(WG_BLOCK_M, 32u);
+                float prefetched_weights[kNumRowSlices], prefetched_x_scales[kNumRowSlices];
+                #pragma unroll
+                for (uint32_t w = 0; w < kNumRowSlices; ++ w) {
+                    prefetched_weights[w] = 1.0f, prefetched_x_scales[w] = 1.0f;
+                    if (WG_BLOCK_M % 32 == 0 or w * 32 + lane_idx < WG_BLOCK_M) {
+                        const uint32_t row = epilogue_wg_idx * WG_BLOCK_M + w * 32 + lane_idx;
+                        if (not kWithPostExpertNorm and not task_info.is_shared())
+                            prefetched_weights[w] = *buffer.l1_topk_weights_buffer.get_data_buffer(ring_m_idx + row)
+                                .template get_base_ptr<float>();
+                        if constexpr (kUseXScales) {
+                            prefetched_x_scales[w] = task_info.is_shared() ?
+                                *buffer.input_x_scales_buffer.get_data_buffer(m_idx + row).template get_base_ptr<float>() :
+                                *buffer.l1_x_scales_buffer.get_data_buffer(ring_m_idx + row).template get_base_ptr<float>();
+                        }
+                    }
+                }
                 prefetch_prologue(num_valid_store_blocks, raw_values);
 
                 #pragma unroll
@@ -2055,9 +2073,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         if (not kUsePowLU and not kWithPostExpertNorm and not task_info.is_shared() and
                             (j * ATOM_M) % 32 == 0 and
                             (WG_BLOCK_M % 32 == 0 or j * ATOM_M + lane_idx < WG_BLOCK_M)) {
-                            stored_cached_weight = *buffer.l1_topk_weights_buffer
-                                .get_data_buffer(ring_m_idx + epilogue_wg_idx * WG_BLOCK_M + j * ATOM_M + lane_idx)
-                                .template get_base_ptr<float>();
+                            stored_cached_weight = prefetched_weights[(j * ATOM_M) / 32];
                         }
 
                         // Per-token L1 input outer scales, cached like the topk weights.
@@ -2066,10 +2082,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         if constexpr (kUseXScales) {
                             if ((j * ATOM_M) % 32 == 0 and
                                 (WG_BLOCK_M % 32 == 0 or j * ATOM_M + lane_idx < WG_BLOCK_M)) {
-                                const uint32_t row = epilogue_wg_idx * WG_BLOCK_M + j * ATOM_M + lane_idx;
-                                stored_cached_x_scale = task_info.is_shared() ?
-                                    *buffer.input_x_scales_buffer.get_data_buffer(m_idx + row).template get_base_ptr<float>() :
-                                    *buffer.l1_x_scales_buffer.get_data_buffer(ring_m_idx + row).template get_base_ptr<float>();
+                                stored_cached_x_scale = prefetched_x_scales[(j * ATOM_M) / 32];
                             }
                         }
                         const float2 x_scales = kUseXScales ? float2{
