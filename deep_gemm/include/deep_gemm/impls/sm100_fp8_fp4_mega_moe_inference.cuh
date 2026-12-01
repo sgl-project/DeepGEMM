@@ -2374,7 +2374,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         ptx::red_add_rel(
                             workspace.get_shared_l2_full_count_ptr(pool_block_idx), 1u);
                     } else {
-                        L2KBlockDependency::arrive(workspace.get_l2_full_mask_ptr(ring_block_idx), n_block_idx);
+                        // Non-blocking release when the L2 phase rarely waits on L1 readiness (hidden <= 2x intermediate)
+                        if constexpr (kHidden <= 2 * kIntermediateHidden)
+                            L2KBlockDependency::arrive_async(workspace.get_l2_full_mask_ptr(ring_block_idx), n_block_idx, pool_block_idx / kNumRingBlocks);
+                        else
+                            L2KBlockDependency::arrive(workspace.get_l2_full_mask_ptr(ring_block_idx), n_block_idx);
 
                         // Increment L1 empty count for this physical slot (one per N block)
                         ptx::red_add(
