@@ -64,6 +64,9 @@ struct MegaMoEConfig {
     MegaMoEMainloop mainloop;
     bool use_simt_pull;
 
+    // L1 tasks claimed one L2 wave ahead of the L2 tasks, no warmup waves (`get_mega_moe_config`)
+    bool use_l1_lead;
+
     friend std::ostream& operator << (std::ostream& os, const MegaMoEConfig& config) {
         os << "MegaMoEConfig("
            << "block_m=" << config.block_m << ", block_n=" << config.block_n << ", block_k=" << config.block_k
@@ -80,7 +83,8 @@ struct MegaMoEConfig {
            << ", num_epilogue_threads=" << config.num_epilogue_threads
            << ", num_bytes_per_pull=" << config.num_bytes_per_pull
            << ", mainloop=" << to_mainloop_name(config.mainloop)
-           << ", use_simt_pull=" << config.use_simt_pull << ")";
+           << ", use_simt_pull=" << config.use_simt_pull
+           << ", use_l1_lead=" << config.use_l1_lead << ")";
         return os;
     }
 };
@@ -443,6 +447,10 @@ static MegaMoEConfig get_mega_moe_config(
         store_block_m_l1, store_block_m_l2, has_tile_override,
         is_mma_with_sf(mma_kind) and num_token_bytes % 512 == 0);
 
+    // L1 lead (>= 192 rows per expert on average): no L1 warmup, L1 claims stay one L2 wave ahead
+    const int64_t num_total_tokens = global_num_tokens.value_or(static_cast<int64_t>(num_tokens) * num_ranks);
+    const bool use_l1_lead = mma_kind == MmaKind::NVFP4 and num_total_tokens * num_topk >= int64_t{192} * num_experts;
+
     // Pipeline
     auto [num_stages, smem_size] = get_pipeline_config_for_mega_moe(
         policy.smem_capacity,
@@ -471,7 +479,7 @@ static MegaMoEConfig get_mega_moe_config(
         num_stages, smem_size,
         num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads,
         num_bytes_per_pull,
-        policy.mainloop, policy.use_simt_pull
+        policy.mainloop, policy.use_simt_pull, use_l1_lead
     };
 
     // Print configs for the first time
