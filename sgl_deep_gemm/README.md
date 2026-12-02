@@ -22,7 +22,7 @@ The AG API accepts contiguous BF16 activations and produces BF16 outputs. Expert
 | MXFP4 | `fp8xfp4` | `False` |
 | NVFP4 | `nvfp4xnvfp4` | `False` |
 
-`fp8xfp4` selects the FP8 activation-buffer format for both FP8 and MXFP4 weights. BF16 expert weights are not supported. Hidden and intermediate dimensions must be multiples of 128, or 256 for NVFP4. NVFP4 additionally requires activation scales and per-expert scaling tables; see the API docstrings in [`deep_gemm/mega/m2n.py`](../deep_gemm/mega/m2n.py).
+`fp8xfp4` selects the FP8 activation-buffer format for both FP8 and MXFP4 weights. BF16 expert weights are not supported. The SIMT input-pull path requires hidden dimensions to be multiples of 512 for FP8 activations, or 1024 for NVFP4. Intermediate dimensions must be multiples of 128, or 256 for NVFP4. NVFP4 additionally requires activation scales and per-expert scaling tables; see the API docstrings in [`deep_gemm/mega/m2n.py`](../deep_gemm/mega/m2n.py).
 
 ### Build and install
 

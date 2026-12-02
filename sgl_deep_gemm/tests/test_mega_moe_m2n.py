@@ -109,7 +109,9 @@ def _make_nvfp4_scales(layer):
     return input_scale, l1_scales, l2_scales, l2_act_scales
 
 
-def _make_weights(layer: int, use_fp8_weights: bool = False, nvfp4_scales=None):
+def _make_weights(
+    layer: int, use_fp8_weights: bool = False, nvfp4_scales=None, activation="swiglu"
+):
     generator = torch.Generator(device="cuda").manual_seed(100 + layer)
     quantized, reference = [], []
     for projection, (n, k) in enumerate(
@@ -136,6 +138,13 @@ def _make_weights(layer: int, use_fp8_weights: bool = False, nvfp4_scales=None):
             packed, scales = _nvfp4_quantize(raw.float() * row_scales.reshape(-1, 1))
             reference.append(
                 cast_back_from_fp4(packed, scales, gran_k=16).view(EXPERTS, n, k)
+            )
+        elif activation == "swigluoai":
+            packed, scales = per_token_cast_to_fp8(raw, use_ue8m0=True, gran_k=32)
+            reference.append(
+                (
+                    packed.float().view(EXPERTS * n, k // 32, 32) * scales.unsqueeze(-1)
+                ).view(EXPERTS, n, k)
             )
         elif use_fp8_weights:
             blocks = raw.float().view(EXPERTS, n // 128, 128, k // 128, 128)
@@ -166,7 +175,14 @@ def _fp8_roundtrip(x: torch.Tensor) -> torch.Tensor:
 
 
 def _reference(
-    x, ids, weights, layer_weights, output_scale, clamp=CLAMP, nvfp4_scales=None
+    x,
+    ids,
+    weights,
+    layer_weights,
+    output_scale,
+    clamp=CLAMP,
+    nvfp4_scales=None,
+    activation="swiglu",
 ):
     # Match the actual quantized operands, not the original BF16 weights.
     if nvfp4_scales is not None:
@@ -188,15 +204,22 @@ def _reference(
         if clamp is not None:
             gate = gate.clamp(max=clamp)
             up = up.clamp(-clamp, clamp)
-        activation = (gate / (1 + torch.exp(-gate))) * up
+        if activation == "situ":
+            activated = (4 * torch.tanh(gate / 4) * torch.sigmoid(gate)) * (
+                25 * torch.tanh(up / 25)
+            )
+        elif activation == "swigluoai":
+            activated = (gate * torch.sigmoid(1.702 * gate)) * (up + 1)
+        else:
+            activated = (gate / (1 + torch.exp(-gate))) * up
         route_weights = weights[rows, slots, None]
         if nvfp4_scales is not None:
-            activation = _nvfp4_roundtrip(
-                activation.bfloat16().float() * l2_act_scales[expert]
+            activated = _nvfp4_roundtrip(
+                activated.bfloat16().float() * l2_act_scales[expert]
             )
         else:
-            activation = _fp8_roundtrip(activation * route_weights)
-        expert_output = activation @ layer_weights[1][expert].T
+            activated = _fp8_roundtrip(activated * route_weights)
+        expert_output = activated @ layer_weights[1][expert].T
         if nvfp4_scales is not None:
             expert_output *= (l2_scales[expert] * l2_act_scales[expert]).reciprocal()
         expert_output = expert_output.bfloat16().float()
@@ -261,6 +284,7 @@ def run_distributed(
     use_fp8_weights: bool = False,
     use_nvfp4: bool = False,
     deferred_combine: bool = False,
+    activation: str = "swiglu",
 ) -> None:
     dist.init_process_group(
         "nccl",
@@ -306,9 +330,12 @@ def run_distributed(
         _make_nvfp4_scales(layer) if use_nvfp4 else None for layer in range(2)
     ]
     layers = [
-        _make_weights(layer, use_fp8_weights, nvfp4_scales[layer]) for layer in range(2)
+        _make_weights(layer, use_fp8_weights, nvfp4_scales[layer], activation)
+        for layer in range(2)
     ]
-    clamp = None if use_fp8_weights or use_nvfp4 else CLAMP
+    clamp = None if use_fp8_weights or use_nvfp4 or activation == "situ" else CLAMP
+    if activation == "swigluoai":
+        clamp = 7.0
     weight_storage, descriptors = [], []
     l1_alphas = l2_alphas = l2_act_scales = None
     if rank >= 2:
@@ -409,6 +436,7 @@ def run_distributed(
                     expected_num_tokens_per_rank=max(1, max(map(max, counts))),
                     num_experts_per_rank=EXPERTS // 2,
                     use_fp8_weights=use_fp8_weights,
+                    activation=activation,
                     activation_clamp=clamp,
                     fast_math=True,
                     l1_alphas=l1_alphas,
@@ -450,6 +478,7 @@ def run_distributed(
                             OUTPUT_SCALES[layer],
                             clamp,
                             nvfp4_scales[layer],
+                            activation,
                         )
                         _check_output(
                             outputs[layer][lane],
@@ -476,7 +505,14 @@ if __name__ == "__main__":
     parser.add_argument("--hidden", type=int, default=HIDDEN)
     parser.add_argument("--intermediate", type=int, default=INTERMEDIATE)
     parser.add_argument("--deferred-combine", action="store_true")
+    parser.add_argument(
+        "--activation", choices=("swiglu", "situ", "swigluoai"), default="swiglu"
+    )
     args = parser.parse_args()
+    if args.activation != "swiglu" and args.nvfp4:
+        parser.error("SiTU and SwiGLU-OAI require FP8 activations")
+    if args.activation == "swigluoai" and not args.fp8:
+        parser.error("SwiGLU-OAI requires --fp8 for MXFP8 weights")
     HIDDEN, INTERMEDIATE = args.hidden, args.intermediate
     if int(os.environ.get("WORLD_SIZE", "1")) == 1:
         for capacity in (4, 128, 132):
@@ -486,5 +522,6 @@ if __name__ == "__main__":
             use_fp8_weights=args.fp8,
             use_nvfp4=args.nvfp4,
             deferred_combine=args.deferred_combine,
+            activation=args.activation,
         )
     print("OK")
