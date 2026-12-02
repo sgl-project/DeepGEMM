@@ -474,7 +474,6 @@ sm100_bf16_mega_moe_impl(void* y,
                 #pragma unroll
                 for (uint32_t i = 0; i < kNumRanksPerLane; ++ i) {
                     const uint32_t j = i * 32 + lane_idx;
-                    // TODO: this is not coalesced
                     uint64_t value = 0;
                     while (j < kNumRanks and ((value = ptx::ld_acq_sys(workspace.get_expert_recv_count_ptr(j, current_expert_idx))) >> 32) != 1);
                     stored_rank_count[i] = static_cast<uint32_t>(value);

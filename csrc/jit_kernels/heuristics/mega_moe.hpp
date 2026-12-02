@@ -326,7 +326,8 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const int& num_dispatch_warps, const int& num_epilogue_warps,
     const MmaKind& mma_kind,
     const bool& use_packed_fp4_k64 = false, const bool& use_simt_pull = false,
-    const int& num_pull_tokens = 1, int* capped_pull_tokens = nullptr) {
+    const int& num_pull_tokens = 1, int* capped_pull_tokens = nullptr,
+    const int& min_stages = 2) {
     constexpr int kSmemAlignment = 1024;
     constexpr int kNumEpilogueStages = 2;
     constexpr int kNumTMAStoreStages = 2;
@@ -383,10 +384,10 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const int smem_non_dispatch_fixed = smem_cd + smem_amax_reduction + smem_amax_exchange + smem_barriers +
         smem_task_info + smem_tmem_ptr + smem_sf_inv_lut;
 
-    // Cap `num_pull_tokens` to the largest batch that still leaves at least 2 pipeline stages
+    // Cap `num_pull_tokens` to the largest batch that still leaves at least `min_stages` pipeline stages
     int eff_pull_tokens = num_pull_tokens;
     if (not use_simt_pull and eff_pull_tokens > 1) {
-        const int max_dispatch_bytes = smem_capacity - smem_non_dispatch_fixed - 2 * smem_size_per_stage;
+        const int max_dispatch_bytes = smem_capacity - smem_non_dispatch_fixed - min_stages * smem_size_per_stage;
         const int max_send_bytes = (std::max(0, max_dispatch_bytes) / kSmemAlignment) * kSmemAlignment;
         const int per_token_send_bytes = static_cast<int>(
             layout::Buffer(layout::Data(num_bytes_per_pull), num_dispatch_warps, 1).get_num_bytes());
@@ -474,6 +475,7 @@ static MegaMoEConfig get_mega_moe_config(
     }
 
     // Pipeline
+    const int min_stages = policy.mainloop == MegaMoEMainloop::SM103UltraK96 ? 3 : 2;
     auto [num_stages, smem_size] = get_pipeline_config_for_mega_moe(
         policy.smem_capacity,
         num_experts, hidden,
@@ -482,7 +484,7 @@ static MegaMoEConfig get_mega_moe_config(
         sf_block_m, sf_block_n, gran_k,
         num_dispatch_threads / 32, num_epilogue_threads / 32,
         mma_kind, uses_packed_fp4_weights(policy.mainloop), policy.use_simt_pull,
-        num_pull_tokens, &num_pull_tokens);
+        num_pull_tokens, &num_pull_tokens, min_stages);
 
     // Fall back to `Default` if the pipeline has too few stages for the selected mainloop (e.g. `DG_MEGA_MOE_TILES`
     // with large store tiles on SM103 K=96, which groups 3 stages at a time)
