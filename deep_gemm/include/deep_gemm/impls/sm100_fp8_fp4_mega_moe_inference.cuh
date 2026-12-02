@@ -659,7 +659,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         kNumChunkSlots * kNumEpilogueWarps * kNumHiddenBytes <= kNumReusableSmemBytes and kHidden <= 32 * kNumMaxRegistersForBuffer ? 1 : 2;
 
     // A one-chunk BF16 combine computes each slot's post-expert norm from the row it loads into shared memory
-    constexpr bool kPostNormInCombine = kWithPostExpertNorm and not kUseFp8Combine and kNumCombineChunks == 1;
+    // NOTES: its weight follows the load buffers, between the dispatch union and `task_infos` (both may still be in use)
+    constexpr bool kPostNormInCombine = kWithPostExpertNorm and not kUseFp8Combine and kNumCombineChunks == 1 and
+        (not kPostNormHasWeight or
+         (kNumEpilogueWarps * 2 * kNumHiddenBytes >= offsetof(SharedStorage, smem_d) and
+          kNumEpilogueWarps * 2 * kNumHiddenBytes + kHidden * sizeof(float) <= offsetof(SharedStorage, task_infos)));
 
     // Weight-first folds the producing rank's `post_expert_norm_weight` into the sum of
     // squares, so that weight must be identical on every rank.
@@ -2661,11 +2665,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
         // Post norm: results reuse a load buffer, and w goes to the reusable shared memory
         constexpr uint32_t kNumCombineBuffersPerWarp = kPostNormInCombine ? 2 : 3;
-        // NOTES: the dispatch warps may still use the dispatch union at the start until the barrier below
-        DG_STATIC_ASSERT(not kPostNormInCombine or
-                         (kNumEpilogueWarps * 2 * kNumChunkBytes >= offsetof(SharedStorage, smem_d) and
-                          kNumEpilogueWarps * 2 * kNumChunkBytes + kHidden * sizeof(float) <= kNumReusableSmemBytes),
-                         "No shared memory for the post-norm weight");
         const auto smem_norm_w = math::advance_ptr<float4>(smem_buffer, kNumEpilogueWarps * kNumCombineBuffersPerWarp * kNumChunkBytes);
         const auto load_norm_w = [&](const uint32_t& j, const uint32_t& h) -> float4 {
             return smem_norm_w[(j * 2 + h) * 32 + lane_idx];
@@ -2872,6 +2871,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 const uint32_t chunk_byte_offset = chunk * kNumLoadBytesPerChunk;
 
                 // Move mask and load
+                // Post norm: the previous result is stored from this load buffer, wait once before reusing it
+                const uint32_t result_stage_idx = load_stage_idx ^ 1;
+                bool wait_result_store = kPostNormInCombine;
                 uint32_t mask = total_mask;
                 const auto move_mask_and_load = [&](const uint32_t& i) -> int {
                     if (mask) {
@@ -2887,9 +2889,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 buffer.combine_token_buffer.get_rank_buffer(slot_idx)
                                                     .get_data_buffer(token_idx).get_base_ptr(),
                                 chunk_byte_offset);
-                            // Post norm: the previous result is stored from a load buffer, so its store must finish reading first
-                            if constexpr (kPostNormInCombine)
+                            if (i == result_stage_idx and wait_result_store) {
                                 ptx::tma_store_wait<0>();
+                                wait_result_store = false;
+                            }
                             ptx::tma_load_1d(combine_load_buffer[i], src_ptr, combine_load_barriers[i], kNumLoadBytesPerChunk);
                             ptx::mbarrier_arrive_and_set_tx(combine_load_barriers[i], kNumLoadBytesPerChunk);
                         }
@@ -2924,20 +2927,20 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         for (uint32_t j = 0; j < kNumUint4PerLane; ++ j) {
                             const auto uint4_values = combine_load_buffer[load_stage_idx][j * 32 + lane_idx];
                             const auto words = reinterpret_cast<const uint32_t*>(&uint4_values);
+                            float4 w4[2];
+                            if constexpr (kPostNormHasWeight and kPostNormWeightFirst)
+                                w4[0] = load_norm_w(j, 0), w4[1] = load_norm_w(j, 1);
                             #pragma unroll
                             for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l) {
                                 float2 v = make_float2(__uint_as_float(words[l] << 16), __uint_as_float(words[l] & 0xffff0000u));
                                 if constexpr (kPostNormHasWeight and kPostNormWeightFirst) {
-                                    const float4 w4 = load_norm_w(j, l / 2);
-                                    v = __fmul2_rn(v, l % 2 == 0 ? make_float2(w4.x, w4.y) : make_float2(w4.z, w4.w));
+                                    const float4& w = w4[l / 2];
+                                    v = __fmul2_rn(v, l % 2 == 0 ? make_float2(w.x, w.y) : make_float2(w.z, w.w));
                                 }
                                 sum_sq2[l % 2] = __ffma2_rn(v, v, sum_sq2[l % 2]);
                             }
                         }
-                        float sum_sq = (sum_sq2[0].x + sum_sq2[0].y) + (sum_sq2[1].x + sum_sq2[1].y);
-                        #pragma unroll
-                        for (uint32_t d = 16; d > 0; d >>= 1)
-                            sum_sq += __shfl_xor_sync(0xffffffff, sum_sq, d);
+                        const float sum_sq = math::warp_reduce_sum((sum_sq2[0].x + sum_sq2[0].y) + (sum_sq2[1].x + sum_sq2[1].y));
                         slot_scale *= rsqrtf(sum_sq / static_cast<float>(kHidden) + kPostNormEps);
                     }
 
