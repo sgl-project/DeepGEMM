@@ -183,7 +183,8 @@ static void sm100_fp8_fp4_mega_moe(
     const float& situ_linear_beta = 25.0f,
     const bool& broadcast_y = false,
     const void* rms_weights = nullptr,
-    const float& rms_eps = 0.0f
+    const float& rms_eps = 0.0f,
+    const bool& post_norm_per_expert_weight = false
 ) {
     const bool use_shuffled_weights = weight_layout == MegaMoEWeightLayout::RowShuffled;
     const bool use_up_gate_block16 = weight_layout == MegaMoEWeightLayout::UpGateBlock16;
@@ -193,6 +194,8 @@ static void sm100_fp8_fp4_mega_moe(
     const auto num_ring_tokens = static_cast<int>(l1_acts.size(0));
     const auto num_sf_ring_tokens = static_cast<int>(l1_acts_sf.size(0));
     const auto shared_intermediate_hidden = intermediate_hidden * num_shared_experts;
+    const bool is_gated = is_gated_activation(activation);
+    const int l1_shape_n = is_gated ? intermediate_hidden * 2 : intermediate_hidden;
 
     // Heuristics
     const auto config = get_mega_moe_config(
@@ -201,7 +204,7 @@ static void sm100_fp8_fp4_mega_moe(
         num_ring_tokens, num_sf_ring_tokens,
         mma_kind, global_num_tokens,
         l1_weights.scalar_type() == kPackedFP4,
-        gran_k, num_shared_experts > 0);
+        gran_k, num_shared_experts > 0, is_gated);
 
     if (use_shuffled_weights or use_interleaved_weights) {
         DG_HOST_ASSERT(num_shared_experts == 0);
@@ -256,14 +259,13 @@ static void sm100_fp8_fp4_mega_moe(
         l1_weights_sf, true, num_experts_per_rank * intermediate_hidden * 2 / 128,
         hidden / (config.gran_k * 4), sf_smem_outer_dim, config.block_n / 128) :
         make_tma_sf_desc(cute::UMMA::Major::MN, l1_weights_sf,
-                                                           intermediate_hidden * 2, hidden,
+                                                           l1_shape_n, hidden,
                                                            config.block_n, config.gran_k,
                                                            num_experts_per_rank, 0, 0, false,
                                                            sf_smem_outer_dim, static_cast<int>(l1_weights_sf.stride(-1)));
     // NOTES: L1 output and L2 activations are essentially the same tensor.
-    // Post-SwiGLU output has half the N width (`BLOCK_N / 2` per input tile),
-    // so the swizzle mode is also halved (128 -> 64).
-    const int l1_out_block_n_bytes = to_inner(config.block_n / 2);
+    // Gated activations halve the N width (`BLOCK_N / 2`, 64B swizzle); non-gated keep full `BLOCK_N` (128B swizzle).
+    const int l1_out_block_n_bytes = to_inner(is_gated ? config.block_n / 2 : config.block_n);
     const auto tensor_map_l1_output = make_tma_2d_desc(l2_acts,
                                                        to_inner(intermediate_hidden), config.num_ring_tokens,
                                                        l1_out_block_n_bytes, config.store_block_m_l1,
@@ -386,7 +388,7 @@ static void __instantiate_kernel() {{
         {}, {}, {}, {}, {},
         {}, {},
         {}, {}, {}, {}, {},
-        {}, {}, {}, {}, {}, {}, {}
+        {}, {}, {}, {}, {}, {}, {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -423,7 +425,8 @@ static void __instantiate_kernel() {{
     broadcast_y ? "true" : "false",
     config.num_pull_tokens,
     rms_weights != nullptr ? "true" : "false",
-    y.scalar_type() == torch::kFloat ? "true" : "false"));
+    y.scalar_type() == torch::kFloat ? "true" : "false",
+    post_norm_per_expert_weight ? "true" : "false"));
     // Launch
     launch_with_shared_memory_mode(
         get_smem_mode_for_mega_moe(config.smem_size), kernel, {
