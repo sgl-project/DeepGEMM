@@ -397,7 +397,8 @@ sm100_bf16_mega_moe_impl(void* y,
                     const uint32_t i = k * 32 + lane_idx;
                     send_counts[k] = i < kNumExperts ? *workspace.get_expert_send_count_ptr(i) : 0;
                 }
-                // A per-rank count carries its own arrival word, so it needs no ordering against the sum
+                // Release this rank's prior input writes before publishing counts; peers acquire once per expert
+                ptx::fence_acq_rel_sys();
                 #pragma unroll
                 for (uint32_t k = 0; k < kNumExpertsPerLane; ++ k) {
                     const uint32_t i = k * 32 + lane_idx;
@@ -475,9 +476,10 @@ sm100_bf16_mega_moe_impl(void* y,
                     const uint32_t j = i * 32 + lane_idx;
                     // TODO: this is not coalesced
                     uint64_t value = 0;
-                    while (j < kNumRanks and ((value = ptx::ld_volatile(workspace.get_expert_recv_count_ptr(j, current_expert_idx))) >> 32) != 1);
+                    while (j < kNumRanks and ((value = ptx::ld_acq_sys(workspace.get_expert_recv_count_ptr(j, current_expert_idx))) >> 32) != 1);
                     stored_rank_count[i] = static_cast<uint32_t>(value);
                 }
+                __syncwarp();
             }
 
             // Round-robin rank selection via iterative min-peeling

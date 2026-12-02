@@ -758,10 +758,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             process(i, i / kNumExpertsPerRank, i % kNumExpertsPerRank, send_counts[k]);
                     }
                 };
-                // A per-rank count carries its own arrival word, so it needs no ordering against the sum
-                // The post-expert norm zeroes its sums before this push; peers add into them once they see it
-                if constexpr (kFusedPostNormPartials)
-                    ptx::fence_acq_rel_sys();
+                // Release this rank's prior input and workspace writes (including post-expert norm zeroes)
+                // before publishing counts; peers acquire once per expert on `expert_recv_count`.
+                ptx::fence_acq_rel_sys();
                 for_each_expert([&](const uint32_t& i, const uint32_t& dst_rank_idx, const uint32_t& dst_local_expert_idx, const uint32_t& count) {
                     ptx::st_relaxed_sys(sym_buffer.map(
                         workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, dst_local_expert_idx), dst_rank_idx),
@@ -928,13 +927,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 #pragma unroll
                 for (uint32_t i = 0; i < kNumRanksPerLane; ++ i) {
                     const uint32_t j = i * 32 + lane_idx;
-                    // A rank's count may land after the sum; wait for its arrival word
+                    // A rank's count may land after the sum; acquire its arrival word to order remote data reads
                     uint64_t value = 0;
-                    while (j < kNumRanks and ((value = ptx::ld_volatile(workspace.get_expert_recv_count_ptr(j, phys_expert_idx))) >> 32) != 1);
+                    while (j < kNumRanks and ((value = ptx::ld_acq_sys(workspace.get_expert_recv_count_ptr(j, phys_expert_idx))) >> 32) != 1);
                     stored_rank_count[i] = static_cast<uint32_t>(value);
                 }
-                if constexpr (kFusedPostNormPartials)
-                    ptx::fence_acq_rel_sys();
+                __syncwarp();
             }
 
             // Round-robin rank selection via iterative min-peeling

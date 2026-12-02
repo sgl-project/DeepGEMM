@@ -325,7 +325,8 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const int& sf_block_m, const int& sf_block_n, const int& gran_k,
     const int& num_dispatch_warps, const int& num_epilogue_warps,
     const MmaKind& mma_kind,
-    const bool& use_packed_fp4_k64 = false, const bool& use_simt_pull = false, const int& num_pull_tokens = 1) {
+    const bool& use_packed_fp4_k64 = false, const bool& use_simt_pull = false,
+    const int& num_pull_tokens = 1, int* capped_pull_tokens = nullptr) {
     constexpr int kSmemAlignment = 1024;
     constexpr int kNumEpilogueStages = 2;
     constexpr int kNumTMAStoreStages = 2;
@@ -333,15 +334,6 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
 
     // Always multicast on A
     const int load_block_m = block_m / 2;
-
-    // Dispatch region (`expert_token_count` and `dispatch_send_buffer` have disjoint lifetimes and share a union)
-    const int smem_expert_count_size = align(
-        num_experts * static_cast<int>(sizeof(uint32_t)), kSmemAlignment);
-    // NOTES: the SIMT pull goes through registers, and the kernel keeps 16 bytes per warp
-    const int smem_send_buffers_size = align(use_simt_pull ? 16 * num_dispatch_warps :
-        static_cast<int>(layout::Buffer(layout::Data(num_bytes_per_pull), num_dispatch_warps, num_pull_tokens).get_num_bytes()),
-        kSmemAlignment);
-    const int smem_dispatch_size = std::max(smem_expert_count_size, smem_send_buffers_size);
 
     // C/D output region: max of L1 output staging and L2 BF16 staging.
     const auto num_epilogue_warpgroups = num_epilogue_warps / 4;
@@ -387,9 +379,33 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const int smem_stage_barriers = 2 * 8;
     const int smem_size_per_stage = smem_a_size_per_stage + smem_b_size_per_stage + smem_sfa_per_stage + smem_sfb_per_stage + smem_stage_barriers;
 
-    // Fixed total
-    const int smem_fixed = smem_dispatch_size + smem_cd + smem_amax_reduction + smem_amax_exchange + smem_barriers +
+    // Non-dispatch fixed region
+    const int smem_non_dispatch_fixed = smem_cd + smem_amax_reduction + smem_amax_exchange + smem_barriers +
         smem_task_info + smem_tmem_ptr + smem_sf_inv_lut;
+
+    // Cap `num_pull_tokens` to the largest batch that still leaves at least 2 pipeline stages
+    int eff_pull_tokens = num_pull_tokens;
+    if (not use_simt_pull and eff_pull_tokens > 1) {
+        const int max_dispatch_bytes = smem_capacity - smem_non_dispatch_fixed - 2 * smem_size_per_stage;
+        const int max_send_bytes = (std::max(0, max_dispatch_bytes) / kSmemAlignment) * kSmemAlignment;
+        const int per_token_send_bytes = static_cast<int>(
+            layout::Buffer(layout::Data(num_bytes_per_pull), num_dispatch_warps, 1).get_num_bytes());
+        eff_pull_tokens = std::clamp(eff_pull_tokens, 1, std::max(1, max_send_bytes / per_token_send_bytes));
+    }
+    if (capped_pull_tokens != nullptr)
+        *capped_pull_tokens = eff_pull_tokens;
+
+    // Dispatch region (`expert_token_count` and `dispatch_send_buffer` have disjoint lifetimes and share a union)
+    const int smem_expert_count_size = align(
+        num_experts * static_cast<int>(sizeof(uint32_t)), kSmemAlignment);
+    // NOTES: the SIMT pull goes through registers, and the kernel keeps 16 bytes per warp
+    const int smem_send_buffers_size = align(use_simt_pull ? 16 * num_dispatch_warps :
+        static_cast<int>(layout::Buffer(layout::Data(num_bytes_per_pull), num_dispatch_warps, eff_pull_tokens).get_num_bytes()),
+        kSmemAlignment);
+    const int smem_dispatch_size = std::max(smem_expert_count_size, smem_send_buffers_size);
+
+    // Fixed total
+    const int smem_fixed = smem_dispatch_size + smem_non_dispatch_fixed;
 
     // Select maximum number of stages
     const int num_stages = (smem_capacity - smem_fixed) / smem_size_per_stage;
@@ -465,7 +481,8 @@ static MegaMoEConfig get_mega_moe_config(
         policy.store_block_m_l1, policy.store_block_m_l2,
         sf_block_m, sf_block_n, gran_k,
         num_dispatch_threads / 32, num_epilogue_threads / 32,
-        mma_kind, uses_packed_fp4_weights(policy.mainloop), policy.use_simt_pull, num_pull_tokens);
+        mma_kind, uses_packed_fp4_weights(policy.mainloop), policy.use_simt_pull,
+        num_pull_tokens, &num_pull_tokens);
 
     // Fall back to `Default` if the pipeline has too few stages for the selected mainloop (e.g. `DG_MEGA_MOE_TILES`
     // with large store tiles on SM103 K=96, which groups 3 stages at a time)
