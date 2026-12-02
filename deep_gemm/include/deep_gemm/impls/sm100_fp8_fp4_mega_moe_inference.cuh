@@ -676,11 +676,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
     // A one-chunk BF16 combine computes each slot's post-expert norm from the row it loads into shared memory
     // NOTES: its weight follows the load buffers, between the dispatch union and `task_infos` (both may still be in use)
+    constexpr uint32_t kPostNormWeightOffset = kNumChunkSlots * kNumEpilogueWarps * kNumHiddenBytes;
     constexpr bool kPostNormInCombine = kWithPostExpertNorm and not kUseFp8Combine and kNumCombineChunks == 1 and
         (not kPostNormHasWeight or
-         (kNumEpilogueWarps * 2 * kNumHiddenBytes >= offsetof(SharedStorage, smem_d) and
-          kNumEpilogueWarps * 2 * kNumHiddenBytes + kHidden * sizeof(float) <= offsetof(SharedStorage, task_infos) and
-          kNumEpilogueWarps * 2 * kNumHiddenBytes + kHidden * sizeof(float) + kNumRMSWeightsSmemBytes <= kNumReusableSmemBytes));
+         (kPostNormWeightOffset >= offsetof(SharedStorage, smem_d) and
+          kPostNormWeightOffset + kHidden * sizeof(float) <= offsetof(SharedStorage, task_infos) and
+          kPostNormWeightOffset + kHidden * sizeof(float) + kNumRMSWeightsSmemBytes <= kNumReusableSmemBytes));
 
     // Weight-first folds the producing rank's `post_expert_norm_weight` into the sum of
     // squares, so that weight must be identical on every rank.
@@ -3019,9 +3020,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 const uint32_t chunk_byte_offset = chunk * kNumLoadBytesPerChunk;
 
                 // Move mask and load
-                // Post norm: the previous result is stored from this load buffer, wait once before reusing it
-                const uint32_t result_stage_idx = load_stage_idx ^ 1;
-                bool wait_result_store = kPostNormInCombine;
                 uint32_t mask = total_mask;
                 const auto move_mask_and_load = [&](const uint32_t& i) -> int {
                     if (mask) {
@@ -3037,10 +3035,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 buffer.combine_token_buffer.get_rank_buffer(slot_idx)
                                                     .get_data_buffer(token_idx).get_base_ptr(),
                                 chunk_byte_offset);
-                            if (i == result_stage_idx and wait_result_store) {
-                                ptx::tma_store_wait<0>();
-                                wait_result_store = false;
-                            }
                             ptx::tma_load_1d(combine_load_buffer[i], src_ptr, combine_load_barriers[i], kNumLoadBytesPerChunk);
                             ptx::mbarrier_arrive_and_set_tx(combine_load_barriers[i], kNumLoadBytesPerChunk);
                         }
