@@ -131,7 +131,7 @@ static MegaMoEArchPolicy get_mega_moe_arch_policy(
             const bool small_stores = use_k96 and block_m == 192 and not has_tile_override;
             return {use_k96 ? MegaMoEMainloop::SM103UltraK96 : MegaMoEMainloop::Default,
                     small_stores ? 32 : store_block_m_l1, small_stores ? 8 : store_block_m_l2,
-                    simt_pull(false), SM100ArchSpec::smem_capacity};
+                    simt_pull(mma_kind == MmaKind::NVFP4 and block_m <= 128), SM100ArchSpec::smem_capacity};
         }
         case SM10xArch::SM100:
             return {MegaMoEMainloop::Default, store_block_m_l1, store_block_m_l2, simt_pull(false), SM100ArchSpec::smem_capacity};
@@ -190,6 +190,8 @@ static MegaMoEActivation parse_activation(const std::string& activation_str) {
         return MegaMoEActivation::SwiGLU;
     if (activation_str == "swigluoai")
         return MegaMoEActivation::SwiGLUOAI;
+    if (activation_str == "powlu_3p5")
+        return MegaMoEActivation::PowLU3p5;
     DG_HOST_ASSERT(activation_str == "situ");
     return MegaMoEActivation::SiTU;
 }
@@ -199,6 +201,7 @@ static std::string to_activation_name(const MegaMoEActivation& activation) {
         case MegaMoEActivation::SwiGLU:     return "MegaMoEActivation::SwiGLU";
         case MegaMoEActivation::SwiGLUOAI:  return "MegaMoEActivation::SwiGLUOAI";
         case MegaMoEActivation::SiTU:       return "MegaMoEActivation::SiTU";
+        case MegaMoEActivation::PowLU3p5:   return "MegaMoEActivation::PowLU3p5";
     }
     DG_HOST_UNREACHABLE("Unknown activation");
 }

@@ -281,7 +281,8 @@ def test_cublaslt_batched_syrk() -> None:
     for num_batches, m, k, out_dtype in enumerate_batched_syrk_symm():
         out_opt = 'FP32' if out_dtype == torch.float else 'BF16'
         rows, cols = min(m, k), max(m, k)
-        threshold = 6e-7
+        # BF16 rounding of the ~K-sized diagonal alone reaches 6e-7 at K=32768 (one ulp there is 256)
+        threshold = 2e-6 if out_dtype == torch.bfloat16 else 6e-7
         for k_major in (True, False):
             for batch_shape, padding in (((), (3, 5)), ((num_batches,), (3, 5)), ((num_batches,), (0, 0))):
                 shape = (rows, cols) if k_major else (cols, rows)
