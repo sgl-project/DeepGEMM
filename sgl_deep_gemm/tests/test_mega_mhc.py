@@ -282,13 +282,13 @@ def test_mega_mhc_api_contract() -> None:
     # FP8-only calls large enough to rotate every CTA's in-CTA Norm X1 buffers many times
     large_inputs, _ = make_inputs(8192, 5120, 2029)
     outputs = make_outputs(large_inputs, 'col')
-    run_mega_mhc(large_inputs, outputs)
     names = ('y_fp8', 'y_gemm_sf')
-    expected = {name: outputs[name].clone() for name in names}
     num_sms = deep_gemm.get_num_sms()
     try:
         for test_num_sms in (num_sms, 16):
             deep_gemm.set_num_sms(test_num_sms)
+            run_mega_mhc(large_inputs, outputs)
+            expected = {name: outputs[name].clone() for name in names}
             for _ in range(8):
                 for name in names:
                     outputs[name].zero_()
