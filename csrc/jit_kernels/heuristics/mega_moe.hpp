@@ -190,10 +190,13 @@ static MegaMoEActivation parse_activation(const std::string& activation_str) {
         return MegaMoEActivation::SwiGLU;
     if (activation_str == "swigluoai")
         return MegaMoEActivation::SwiGLUOAI;
+    if (activation_str == "situ")
+        return MegaMoEActivation::SiTU;
     if (activation_str == "powlu_3p5")
         return MegaMoEActivation::PowLU3p5;
-    DG_HOST_ASSERT(activation_str == "situ");
-    return MegaMoEActivation::SiTU;
+    if (activation_str == "relu2")
+        return MegaMoEActivation::ReLU2;
+    DG_HOST_UNREACHABLE("Unsupported MegaMoE activation: `" + activation_str + "`");
 }
 
 static std::string to_activation_name(const MegaMoEActivation& activation) {
@@ -202,6 +205,7 @@ static std::string to_activation_name(const MegaMoEActivation& activation) {
         case MegaMoEActivation::SwiGLUOAI:  return "MegaMoEActivation::SwiGLUOAI";
         case MegaMoEActivation::SiTU:       return "MegaMoEActivation::SiTU";
         case MegaMoEActivation::PowLU3p5:   return "MegaMoEActivation::PowLU3p5";
+        case MegaMoEActivation::ReLU2:      return "MegaMoEActivation::ReLU2";
     }
     DG_HOST_UNREACHABLE("Unknown activation");
 }
@@ -327,7 +331,7 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const MmaKind& mma_kind,
     const bool& use_packed_fp4_k64 = false, const bool& use_simt_pull = false,
     const int& num_pull_tokens = 1, int* capped_pull_tokens = nullptr,
-    const int& min_stages = 2) {
+    const int& min_stages = 2, const bool& is_gated = true) {
     constexpr int kSmemAlignment = 1024;
     constexpr int kNumEpilogueStages = 2;
     constexpr int kNumTMAStoreStages = 2;
@@ -338,7 +342,8 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
 
     // C/D output region: max of L1 output staging and L2 BF16 staging.
     const auto num_epilogue_warpgroups = num_epilogue_warps / 4;
-    const int smem_cd_l1 = num_epilogue_warpgroups * store_block_m_l1 * (block_n / 2) * kNumTMAStoreStages * elem_bits / 8;
+    const int l1_out_block_n = is_gated ? (block_n / 2) : block_n;
+    const int smem_cd_l1 = num_epilogue_warpgroups * store_block_m_l1 * l1_out_block_n * kNumTMAStoreStages * elem_bits / 8;
     const int smem_cd_l2 = num_epilogue_warpgroups * store_block_m_l2 * block_n * static_cast<int>(sizeof(nv_bfloat16));
     const int smem_cd = align(std::max(smem_cd_l1, smem_cd_l2), kSmemAlignment);
 
@@ -422,7 +427,7 @@ static MegaMoEConfig get_mega_moe_config(
     const std::optional<int64_t>& global_num_tokens,
     const bool& fp4_weights = false,
     const int& gran_k = 32,
-    const bool& has_shared = false) {
+    const bool& has_shared = false, const bool& is_gated = true) {
 
     // Block config
     auto [cluster_size, block_m, store_block_m_l1, store_block_m_l2, block_k, num_epilogue_threads] =
@@ -481,7 +486,7 @@ static MegaMoEConfig get_mega_moe_config(
         sf_block_m, sf_block_n, gran_k,
         num_dispatch_threads / 32, num_epilogue_threads / 32,
         mma_kind, uses_packed_fp4_weights(policy.mainloop), policy.use_simt_pull,
-        num_pull_tokens, &num_pull_tokens, min_stages);
+        num_pull_tokens, &num_pull_tokens, min_stages, is_gated);
 
     // Fall back to `Default` if the pipeline has too few stages for the selected mainloop (e.g. `DG_MEGA_MOE_TILES`
     // with large store tiles on SM103 K=96, which groups 3 stages at a time)

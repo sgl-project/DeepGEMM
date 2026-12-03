@@ -70,9 +70,11 @@ get_symm_buffer_size_for_mega_moe(
     DG_HOST_ASSERT(num_experts % num_ranks == 0);
     DG_HOST_ASSERT(num_shared_experts >= 0);
 
-    // SiTU is implemented by the SM100 FP8xFP4/FP8xFP8/NVFP4 MegaMoE kernel.
+    // SiTU is implemented by the SM100 FP8xFP4/FP8xFP8/NVFP4 MegaMoE kernel;
+    // ReLU2 is implemented by the SM100 FP8xFP4/FP8xFP8 MegaMoE kernel without shared experts.
     const auto mma_kind = parse_mma_kind(mma_type);
     const auto activation_kind = parse_activation(activation);
+    const bool is_gated = is_gated_activation(activation_kind);
     DG_HOST_ASSERT(activation_kind != MegaMoEActivation::SiTU or
                    mma_kind == MmaKind::MXFP8FP4 or mma_kind == MmaKind::NVFP4);
     const bool use_powlu = activation_kind == MegaMoEActivation::PowLU3p5;
@@ -81,11 +83,18 @@ get_symm_buffer_size_for_mega_moe(
         DG_HOST_ASSERT(hidden > 0 and hidden % 256 == 0);
         DG_HOST_ASSERT(intermediate_hidden > 0 and intermediate_hidden % 128 == 0);
     }
+    const bool use_relu2 = activation_kind == MegaMoEActivation::ReLU2;
+    if (use_relu2) {
+        DG_HOST_ASSERT(mma_kind == MmaKind::MXFP8FP4 and num_shared_experts == 0);
+        DG_HOST_ASSERT(hidden > 0 and hidden % 256 == 0);
+        DG_HOST_ASSERT(intermediate_hidden > 0 and intermediate_hidden % 256 == 0);
+    }
 
     // Size for the full device so a launch under a lowered SM budget still fits;
     // a smaller grid's warmup terms round up by at most one full-grid wave.
     const auto num_sms = jit->device.get_num_sms();
-    const int warmup_rounding_margin = ceil_div(num_sms / 2, intermediate_hidden / 128);
+    const int num_l1_n_clusters = (is_gated ? intermediate_hidden * 2 : intermediate_hidden) / 256;
+    const int warmup_rounding_margin = ceil_div(num_sms / 2, num_l1_n_clusters);
     const auto num_experts_per_rank = num_experts / num_ranks;
     const auto num_active_topk = std::min(num_topk, num_experts_per_rank);
     const auto num_max_routed_tokens = num_max_tokens_per_rank * num_ranks * num_active_topk;
@@ -98,7 +107,7 @@ get_symm_buffer_size_for_mega_moe(
     for (const auto& block_m: layout::kCandidateBlockM) {
         const auto num_pool_blocks = ceil_div(num_max_routed_tokens, block_m) + num_experts_per_rank;
         const auto num_live_pool_blocks = sched::get_num_max_live_pool_blocks(
-            num_pool_blocks, num_sms, hidden, intermediate_hidden);
+            num_pool_blocks, num_sms, hidden, intermediate_hidden, is_gated);
         num_ring_tokens = std::max(num_ring_tokens,
                                    std::min(num_pool_blocks, num_live_pool_blocks + warmup_rounding_margin) * block_m);
     }
@@ -132,7 +141,7 @@ get_symm_buffer_size_for_mega_moe(
         get_granularities_for_mega_moe(recipe, recipe_a, recipe_b, mma_kind);
     DG_HOST_ASSERT(gran_m == 1 and gran_n == 1);
     DG_HOST_ASSERT(gran_k == get_sf_gran_k(mma_kind) or gran_k == 128);
-    DG_HOST_ASSERT(not use_powlu or gran_k == 32);
+    DG_HOST_ASSERT((not use_powlu and not use_relu2) or gran_k == 32);
     const auto mega_buffer = layout::MegaMoEBuffer(
         nullptr, hidden, intermediate_hidden,
         num_ranks, num_experts, num_max_tokens_per_rank,
@@ -301,6 +310,8 @@ static void fp8_fp4_mega_moe(
     DG_HOST_ASSERT(not use_x_scales or mma_kind == MmaKind::NVFP4);
     DG_HOST_ASSERT(not use_shuffled_weights or mma_kind == MmaKind::NVFP4);
     const auto activation_kind = parse_activation(activation);
+    const bool is_gated = is_gated_activation(activation_kind);
+    const bool is_relu2 = activation_kind == MegaMoEActivation::ReLU2;
     DG_HOST_ASSERT(activation_kind != MegaMoEActivation::SiTU or
                    mma_kind == MmaKind::MXFP8FP4 or mma_kind == MmaKind::NVFP4);
     DG_HOST_ASSERT(activation_kind != MegaMoEActivation::SiTU or not activation_clamp_opt.has_value());
@@ -309,6 +320,11 @@ static void fp8_fp4_mega_moe(
                        weight_layout == MegaMoEWeightLayout::GateUpBlock8);
         DG_HOST_ASSERT(not shared_l1_weights_tuple_opt.has_value() and not post_expert_norm);
         DG_HOST_ASSERT(not broadcast_y and not fast_math);
+    }
+    if (is_relu2) {
+        DG_HOST_ASSERT(mma_kind == MmaKind::MXFP8FP4 and gran_k == 32);
+        DG_HOST_ASSERT(weight_layout == MegaMoEWeightLayout::GateUpBlock8);
+        DG_HOST_ASSERT(not activation_clamp_opt.has_value() and not shared_l1_weights_tuple_opt.has_value());
     }
     // K3 SiTU config (activation_situ_{beta,linear_beta}). Passed to the kernel as template
     // parameters: it only takes its equal-transform shortcut for this pair, and computes the
@@ -324,7 +340,7 @@ static void fp8_fp4_mega_moe(
 
     // Tensor checks
     const auto arch_major = jit->device.get_arch_major();
-    const auto [num_experts_per_rank, intermediate_hidden_2, hidden] = check_weights_layout_3d(l1_weights);
+    const auto [num_experts_per_rank, l1_n, hidden] = check_weights_layout_3d(l1_weights);
     const auto [num_experts_per_rank_, hidden_, intermediate_hidden] = check_weights_layout_3d(l2_weights);
     DG_HOST_ASSERT(is_localized(l1_weights) == is_localized(l2_weights));
     DG_HOST_ASSERT(not use_shuffled_weights or not is_localized(l1_weights));
@@ -338,7 +354,8 @@ static void fp8_fp4_mega_moe(
     DG_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
     DG_HOST_ASSERT(num_experts_per_rank == num_experts_per_rank_);
     DG_HOST_ASSERT(hidden == hidden_);
-    DG_HOST_ASSERT(intermediate_hidden_2 == 2 * intermediate_hidden);
+    const int l1_n_expected = is_gated ? 2 * intermediate_hidden : intermediate_hidden;
+    DG_HOST_ASSERT(l1_n == l1_n_expected);
 
     // Check weight SF layout for byte-packing, MN-major, and TMA alignment
     constexpr int kGranMN = 1;
@@ -348,11 +365,11 @@ static void fp8_fp4_mega_moe(
         DG_HOST_ASSERT(l1_weights_sf.is_contiguous() and l2_weights_sf.is_contiguous());
     if (use_interleaved_weights) {
         // CUTLASS 128x4 atoms: one byte per (row, K group) over 128-row-padded rows
-        DG_HOST_ASSERT(intermediate_hidden * 2 % 128 == 0 and hidden % 128 == 0);
-        DG_HOST_ASSERT(l1_weights_sf.nbytes() == int64_t(num_experts_per_rank) * intermediate_hidden * 2 * (hidden / kGranK));
+        DG_HOST_ASSERT(l1_n_expected % 128 == 0 and hidden % 128 == 0);
+        DG_HOST_ASSERT(l1_weights_sf.nbytes() == int64_t(num_experts_per_rank) * l1_n_expected * (hidden / kGranK));
         DG_HOST_ASSERT(l2_weights_sf.nbytes() == int64_t(num_experts_per_rank) * hidden * (intermediate_hidden / kGranK));
     } else {
-        check_sf_layout(l1_weights_sf, intermediate_hidden * 2, hidden, kGranMN, kGranK,
+        check_sf_layout(l1_weights_sf, l1_n_expected, hidden, kGranMN, kGranK,
                         num_experts_per_rank, not use_shuffled_weights, false, torch::kInt);
         check_sf_layout(l2_weights_sf, hidden, intermediate_hidden, kGranMN, kGranK,
                         num_experts_per_rank, not use_shuffled_weights, false, torch::kInt);
@@ -433,15 +450,21 @@ static void fp8_fp4_mega_moe(
         DG_HOST_ASSERT(l2_act_scales->size(0) == num_experts_per_rank);
     }
 
-    // `[hidden]` FP32 gain, optional; `weight_first` picks `rms_norm(w * x)`.
     DG_HOST_ASSERT(post_expert_norm or not post_expert_norm_weight.has_value());
     DG_HOST_ASSERT(not post_expert_norm or num_shared_experts == 0);
     DG_HOST_ASSERT(not post_expert_norm or post_expert_norm_eps >= 0.0f);
+    bool post_norm_per_expert_weight = false;
     if (post_expert_norm_weight.has_value()) {
-        DG_HOST_ASSERT(post_expert_norm_weight->scalar_type() == torch::kFloat);
-        DG_HOST_ASSERT(post_expert_norm_weight->is_contiguous());
-        DG_HOST_ASSERT(post_expert_norm_weight->dim() == 1);
-        DG_HOST_ASSERT(post_expert_norm_weight->size(0) == hidden);
+        const auto& w = post_expert_norm_weight.value();
+        DG_HOST_ASSERT(w.device() == y.device() and w.scalar_type() == torch::kFloat);
+        DG_HOST_ASSERT(w.is_contiguous() and (w.dim() == 1 or w.dim() == 2));
+        if (w.dim() == 1) {
+            DG_HOST_ASSERT(w.size(0) == hidden);
+        } else {
+            DG_HOST_ASSERT(w.size(0) == num_experts_per_rank and w.size(1) == hidden);
+            DG_HOST_ASSERT(not post_expert_norm_weight_first);
+            post_norm_per_expert_weight = true;
+        }
     }
 
     // Already registered tensors
@@ -486,7 +509,7 @@ static void fp8_fp4_mega_moe(
                                use_fp8_combine, gran_k, weight_layout, global_num_tokens,
                                situ_beta, situ_linear_beta, broadcast_y,
                                rms_weights.has_value() ? rms_weights->data_ptr() : nullptr,
-                               rms_eps.value_or(0.0f));
+                               rms_eps.value_or(0.0f), post_norm_per_expert_weight);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
