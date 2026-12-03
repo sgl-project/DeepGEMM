@@ -142,10 +142,9 @@ static MegaMoEArchPolicy get_mega_moe_arch_policy(
     DG_HOST_UNREACHABLE("Unknown SM10x arch");
 }
 
-// 256-row tiles need more than 512 tensor memory columns, i.e. SM107's exclusive allocation with the K=128 mainloop; NVFP4 only
+// 256-row tiles need more than 512 tensor memory columns, i.e. SM107's exclusive allocation; NVFP4 only
 static bool can_use_block_m_256(const MmaKind& mma_kind) {
-    return mma_kind == MmaKind::NVFP4 and get_sm10x_arch() == SM10xArch::SM107 and
-           deep_jit::get_env<int>("DG_MEGA_MOE_SM107_K128", 1) != 0;
+    return mma_kind == MmaKind::NVFP4 and get_sm10x_arch() == SM10xArch::SM107;
 }
 
 static std::optional<int> get_smem_mode_for_mega_moe(const int& smem_size) {

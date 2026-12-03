@@ -113,7 +113,12 @@ template <
 CUTLASS_HOST_DEVICE constexpr MegaMoEMainloopPlan make_mega_moe_mainloop_plan() {
     constexpr uint32_t kSFColsPerSlot = kNumSFATmemCols + kNumSFBTmemCols;
     constexpr bool kIsNVFP4 = (kMmaKind == MmaKind::NVFP4);
-    constexpr uint32_t kMaxTmemCols = kMainloop == MegaMoEMainloop::SM107K128 ? 576u : 512u;
+    // SM107 can allocate up to 576 columns with any mainloop
+#if defined(__CUDA_ARCH__) and (__CUDA_ARCH__ == 1070)
+    constexpr uint32_t kMaxTmemCols = 576u;
+#else
+    constexpr uint32_t kMaxTmemCols = 512u;
+#endif
     constexpr uint32_t kFreeTmemCols = kMaxTmemCols - kNumAccumTmemCols;
 
     MegaMoEMainloopPlan plan {
