@@ -1,14 +1,9 @@
-"""CPU contract tests; CUDA and the compiled extension are not required."""
-import importlib.util
-from pathlib import Path
+"""CPU contract tests for the package's SM90 MXFP4 weight preparation."""
 import unittest
 
 import torch
 
-_spec = importlib.util.spec_from_file_location(
-    'mxfp4_weights', Path(__file__).resolve().parents[2] / 'deep_gemm/mega/mxfp4.py')
-mxfp4 = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(mxfp4)
+from deep_gemm.mega import mxfp4
 
 
 class MXFP4WeightContracts(unittest.TestCase):

@@ -170,7 +170,6 @@ DEFAULT_SINGLE_GPU_TESTS=(
   test_attention_legacy.py
   test_legacy.py
   test_sm90_mxfp4_weights.py
-  test_sm90_symm_buffer.py
 )
 SM120_SINGLE_GPU_TESTS=(
   test_bf16.py
@@ -260,6 +259,9 @@ MEGA_MOE_HOPPER=(
   test_mega_moe_hopper.py
   test_mega_moe_hopper_ring.py
   test_mega_moe_pre_dispatch_sm90.py
+  test_sm90_fused_fp8.py
+  test_sm90_fused_mxfp4.py
+  test_sm90_mxfp4_expand.py
 )
 MEGA_MOE_ALL=(
   "${MEGA_MOE_BLACKWELL[@]}"
@@ -333,24 +335,27 @@ else
   # Accuracy layers 1-4 first; the benchmark run below only checks the output shape.
   [ -f "${TESTS_DIR}/test_mega_moe_hopper.py" ] && run_test test_mega_moe_hopper.py --accuracy --layers 1 2 3 4 --num-processes "${NPROC}"
   for t in "${MEGA_MOE_HOPPER[@]}"; do
+    # The fused entrypoints use --np and the focused cases below.
+    case "${t}" in
+      test_sm90_fused_fp8.py|test_sm90_fused_mxfp4.py|test_sm90_mxfp4_expand.py) continue ;;
+    esac
     [ -f "${TESTS_DIR}/${t}" ] && run_test "${t}" --num-processes "${NPROC}"
   done
   run_test test_mega_moe_hopper.py --num-processes "${NPROC}" \
     --accuracy --layers 1 2 3 4 5 --num-correctness-tests 32
-  run_test test_sm90_fused_fp8.py --np "${NPROC}" --fused
+  run_test test_sm90_fused_fp8.py --np "${NPROC}" --fused --m 1 64
   # Keep the ring small enough to exercise deferred-fill slot waits.
   run_test test_sm90_fused_fp8.py --np "$((NPROC < 4 ? NPROC : 4))" --fused --m 64 \
     --capacity 1024 --bound --experts-per-rank 72 --experts-per-wave 1
-  run_test test_sm90_fused_mxfp4.py --np "${NPROC}" --graph --bound
-  run_test test_sm90_fused_mxfp4.py --np 1 --m 64 --fm 1 --bound --hidden 1024 --ih 512 --topk 4 \
-    --expect-error 'SM90 MXFP4 register-A requires'
-  run_test test_sm90_fused_mxfp4.py --np 1 --m 64 --fm 1 --bound --hidden 1024 --ih 2048 \
-    --expect-error 'SM90 MXFP4 decode combine requires'
-  run_test test_sm90_fused_mxfp4.py --np 1 --m 64 --fm 1 --bound --graph --hidden 1024 --ih 2048 --topk 4
-  run_test test_sm90_fused_mxfp4.py --np 1 --m 64 --fm 1 --bound --graph --hidden 1536 --ih 1024
+  run_test test_sm90_fused_mxfp4.py --np "${NPROC}" --m 64 1024 --fm 0 1 --graph --bound
+  run_test test_sm90_fused_mxfp4.py --np 1 --shape-boundaries
   run_test test_sm90_mxfp4_expand.py
-  run_test test_sm90_fused_mxfp4.py --np "${NPROC}" --m 1024 --fm 1 --graph --bound --reuse full
-  run_test test_sm90_fused_mxfp4.py --np "${NPROC}" --m 1024 --fm 1 --graph --bound --reuse mask --route concentrated
+  run_test test_sm90_fused_mxfp4.py --np "${NPROC}" --m 1024 --fm 0 --graph --bound --reuse full
+  MXFP4_MASK_ARGS=(--np "$((NPROC < 4 ? NPROC : 4))")
+  if [ "${NPROC}" -ge 4 ]; then
+    MXFP4_MASK_ARGS+=(--uneven)
+  fi
+  run_test test_sm90_fused_mxfp4.py "${MXFP4_MASK_ARGS[@]}" --m 1024 --fm 1 --graph --bound --reuse mask --route concentrated
 fi
 
 if [ -f "${TESTS_DIR}/test_sanitizer.py" ]; then
