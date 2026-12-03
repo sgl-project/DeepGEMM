@@ -83,6 +83,9 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
         return 2u;
     }();
     constexpr bool kOverlapPromotion = kIsBlock32 and kAccumBanks == 2;
+    // Single math warp-group tiles issue the next K block's WGMMAs before promoting the current one
+    // NOTES: a second accumulator bank spills registers with two math warp-groups or `BLOCK_N > 160`
+    constexpr bool kOverlapKBlocks = not kIsBlock32 and BLOCK_M <= WGMMA::M and BLOCK_N <= 160;
 
     // Overwrite shape constants if the compiler gives
     shape_m = SHAPE_M != 0 ? SHAPE_M : shape_m;
@@ -305,6 +308,91 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
 
                 // Dispatch `num_former_iters` and launch MMAs
                 dispatch_num_former_iters<0, kGap, kEnd>(kShouldOptimize ? num_former_iters : 0, [&](auto _) {
+                    if constexpr (kOverlapKBlocks) {
+                        // Two accumulator banks: K block `i + 1` runs on the tensor cores while block `i` is promoted
+                        // NOTES: every block still starts from zero and is promoted in K order, so outputs are bitwise unchanged
+                        float accum_next[WGMMA::kNumAccum];
+                        float sa_0 = 0, sa_1 = 0, sb_0 = 0, sb_1 = 0;
+                        uint32_t prev_stage_idx = 0;
+
+                        auto issue = [&](float* acc) {
+                            // NOTES: A scales are read before `warpgroup_arrive`, and before this stage is released
+                            const float new_sa_0 = do_wgmma_store ? ptx::ld_shared(smem_sfa[stage_idx] + r_0) : 0;
+                            const float new_sa_1 = do_wgmma_store ? ptx::ld_shared(smem_sfa[stage_idx] + r_1) : 0;
+                            const auto a_desc_base_lo = a_desc_lo + stage_idx * (SMEM_A_SIZE_PER_STAGE / 16);
+                            const auto b_desc_base_lo = b_desc_lo + stage_idx * (SMEM_B_SIZE_PER_STAGE / 16);
+                            #pragma unroll
+                            for (uint32_t i = 0; i < WGMMA::kNumAccum; ++ i)
+                                ptx::warpgroup_fence_operand(acc[i]);
+                            ptx::warpgroup_arrive();
+                            #pragma unroll
+                            for (uint32_t k = 0; k < BLOCK_K / WGMMA::K; ++ k) {
+                                a_desc.reg32_[0] = a_desc_base_lo + k * WGMMA::K / 16;
+                                b_desc.reg32_[0] = b_desc_base_lo + k * WGMMA::K / 16;
+                                WGMMA::wgmma(a_desc, b_desc, acc, k);
+                            }
+                            ptx::warpgroup_commit_batch();
+                            #pragma unroll
+                            for (uint32_t i = 0; i < WGMMA::kNumAccum; ++ i)
+                                ptx::warpgroup_fence_operand(acc[i]);
+                            return make_float2(new_sa_0, new_sa_1);
+                        };
+                        auto release_and_promote = [&](float* acc, const uint32_t& s) {
+                            if constexpr (kNumTMAMulticast == 1) {
+                                lane_idx == 0 ? empty_barriers[s]->arrive() : void();
+                            } else {
+                                auto target_cta = scheduler.is_peer_cta_alive ? lane_idx : cute::block_rank_in_cluster();
+                                lane_idx < kNumTMAMulticast ? empty_barriers[s]->arrive(target_cta) : void();
+                            }
+                            if (not do_wgmma_store)
+                                return;
+                            float scale_0_0 = sa_0 * sb_0, scale_1_0 = sa_1 * sb_0;
+                            float scale_0_1, scale_1_1;
+                            if constexpr (not kMustUseUniformedScaleB)
+                                scale_0_1 = sa_0 * sb_1, scale_1_1 = sa_1 * sb_1;
+                            #pragma unroll
+                            for (uint32_t i = 0; i < WGMMA::kNumAccum / 4; ++ i) {
+                                const bool predicate = kMustUseUniformedScaleB or i < num_former_iters;
+                                final_accum[i * 4 + 0] += (predicate ? scale_0_0 : scale_0_1) * acc[i * 4 + 0];
+                                final_accum[i * 4 + 1] += (predicate ? scale_0_0 : scale_0_1) * acc[i * 4 + 1];
+                                final_accum[i * 4 + 2] += (predicate ? scale_1_0 : scale_1_1) * acc[i * 4 + 2];
+                                final_accum[i * 4 + 3] += (predicate ? scale_1_0 : scale_1_1) * acc[i * 4 + 3];
+                            }
+                        };
+                        // Launch block `k_block_idx` into `acc`, then retire and promote the previous block held in `prev`
+                        auto step = [&](float* acc, float* prev, uint32_t& k_block_idx) {
+                            const float next_sb_0 = ptx::ld_shared(smem_sfb + k_block_idx);
+                            float next_sb_1 = 0;
+                            if constexpr (not kMustUseUniformedScaleB)
+                                next_sb_1 = ptx::ld_shared(smem_sfb + k_block_idx + shape_k_scales);
+                            full_barriers[stage_idx]->wait(phase);
+                            const float2 next_sa = issue(acc);
+                            if (k_block_idx > 0) {
+                                ptx::warpgroup_wait<1>();
+                                release_and_promote(prev, prev_stage_idx);
+                            }
+                            sa_0 = next_sa.x, sa_1 = next_sa.y, sb_0 = next_sb_0, sb_1 = next_sb_1;
+                            prev_stage_idx = stage_idx;
+                            advance_pipeline(k_block_idx);
+                        };
+
+                        uint32_t k_block_idx = 0;
+                        while (true) {
+                            step(accum, accum_next, k_block_idx);
+                            if (k_block_idx == num_total_k_blocks) {
+                                ptx::warpgroup_wait<0>();
+                                release_and_promote(accum, prev_stage_idx);
+                                break;
+                            }
+                            step(accum_next, accum, k_block_idx);
+                            if (k_block_idx == num_total_k_blocks) {
+                                ptx::warpgroup_wait<0>();
+                                release_and_promote(accum_next, prev_stage_idx);
+                                break;
+                            }
+                        }
+                        return;
+                    }
                     #pragma unroll (kGemmType == GemmType::Normal && SHAPE_M == 0 && SHAPE_N == 0 && SHAPE_K == 0 && BLOCK_M == 256 && BLOCK_N == 128 ? 2 : 8)
                     for (uint32_t k_block_idx = 0; k_block_idx < num_total_k_blocks; advance_pipeline(k_block_idx)) {
                         const auto a_desc_base_lo = a_desc_lo + stage_idx * (SMEM_A_SIZE_PER_STAGE / 16);

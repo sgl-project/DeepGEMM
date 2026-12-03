@@ -542,6 +542,46 @@ def test_sm90_block32() -> None:
             os.environ["DG_PRINT_CONFIGS"] = previous_print_configs
 
 
+def test_sm90_k_block_tails() -> None:
+    # Single-warpgroup 1D2D tiles alternate two accumulator banks across K blocks and leave the loop on
+    # either bank, so cover odd and even K block counts, N tails and two B-scale rows against an exact reference.
+    if get_arch_major() != 9:
+        return
+    torch.manual_seed(128)
+    previous_print_configs = os.environ.get("DG_PRINT_CONFIGS")
+    os.environ["DG_PRINT_CONFIGS"] = "1"
+    covered = set()
+    try:
+        for block_n in (16, 48, 96, 144, 160, 192):
+            deep_gemm.set_block_size_multiple_of((1, block_n))
+            for m in (1, 33, 64):
+                for num_k_blocks in (1, 2, 3, 9):
+                    n, k = 2 * block_n + 16, num_k_blocks * 128
+                    a = torch.randint(0, 4, (m, k), device="cuda").float().to(torch.float8_e4m3fn)
+                    b = torch.randint(0, 4, (n, k), device="cuda").float().to(torch.float8_e4m3fn)
+                    sa = torch.pow(2.0, torch.randint(-3, 1, (m, num_k_blocks), device="cuda").float())
+                    sb = torch.pow(2.0, torch.randint(-3, 1, (ceil_div(n, 128), num_k_blocks), device="cuda").float())
+                    actual, config_log = _sm90_run(a, sa, b, sb, capture_config=True, recipe=(1, 128, 128))
+                    sb_32 = sb.repeat_interleave(4, dim=0).repeat_interleave(4, dim=1)
+                    expected = _sm90_reference(a, sa.repeat_interleave(4, dim=1), b, sb_32)
+                    assert torch.equal(actual, expected), (
+                        f"1D2D mismatch at {m=}, {n=}, {k=}, {block_n=}; "
+                        f"max error={(actual.float() - expected.float()).abs().max().item()}")
+                    match = re.search(r"block_m=(\d+), block_n=(\d+)", config_log)
+                    assert match is not None, f"SM90 did not report a selected tile: {config_log}"
+                    selected_m, selected_n = map(int, match.groups())
+                    if selected_m <= 64 and selected_n <= 160:
+                        covered.add(num_k_blocks % 2)
+    finally:
+        deep_gemm.set_block_size_multiple_of(1)
+        if previous_print_configs is None:
+            os.environ.pop("DG_PRINT_CONFIGS", None)
+        else:
+            os.environ["DG_PRINT_CONFIGS"] = previous_print_configs
+    assert covered == {0, 1}, covered
+    print('PASS SM90 1D2D K block tails')
+
+
 if __name__ == '__main__':
     torch.manual_seed(0)
     random.seed(0)
@@ -550,5 +590,5 @@ if __name__ == '__main__':
     print(f' > {deep_gemm.__path__}\n')
 
     for name in sys.argv[1:] or ['test_gemm', 'test_m_grouped_gemm_contiguous', 'test_m_grouped_gemm_masked',
-                                 'test_k_grouped_gemm_contiguous', 'test_sm90_block32']:
+                                 'test_k_grouped_gemm_contiguous', 'test_sm90_block32', 'test_sm90_k_block_tails']:
         globals()[name]()
