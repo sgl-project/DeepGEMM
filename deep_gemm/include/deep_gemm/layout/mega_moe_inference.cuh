@@ -26,6 +26,19 @@ struct MegaMoEPartialActMaps {
     CUtensorMap maps[2][kNumMaps];
 };
 
+// Optional post-combine epilogue inputs/outputs (residual add, RMSNorm, MXFP8 output scales)
+struct MegaMoECombineEpilogueArgs {
+    const void* rms_weights = nullptr;
+    float rms_eps = 0.0f;
+    float rms_weight_offset = 0.0f;
+    const void* residual = nullptr;
+    const void* extra_residual = nullptr;
+    void* residual_out = nullptr;
+    int32_t* y_sf = nullptr;
+    uint32_t y_sf_stride_i32 = 0;
+    bool y_sf_swizzled = false;
+};
+
 // Pool capacity for shared expert token pool: worst-case total tokens + per-expert BLOCK_M alignment padding, among all possible BLOCK_M
 template <typename T>
 CUTLASS_HOST_DEVICE constexpr T get_num_max_pool_tokens(T num_ranks, T num_max_tokens_per_rank, T num_topk,

@@ -267,19 +267,64 @@ static void fp8_fp4_mega_moe(
     const std::optional<int64_t>& global_num_tokens = std::nullopt,
     const bool& broadcast_y = false,
     const std::optional<torch::Tensor>& rms_weights = std::nullopt,
-    const std::optional<float>& rms_eps = std::nullopt
+    const std::optional<float>& rms_eps = std::nullopt,
+    const float& rms_weight_offset = 0.0f,
+    const std::optional<torch::Tensor>& residual = std::nullopt,
+    const std::optional<torch::Tensor>& extra_residual = std::nullopt,
+    const std::optional<torch::Tensor>& residual_out = std::nullopt,
+    const std::optional<torch::Tensor>& y_sf = std::nullopt
 ) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
-    // `y` is BF16 or FP32; RMSNorm weights match `y` and need an explicit epsilon
-    DG_HOST_ASSERT((y.scalar_type() == torch::kBFloat16 or y.scalar_type() == torch::kFloat) and y.is_contiguous());
+    // `y` is BF16, FP32, or FP8 E4M3 (MXFP8 with `y_sf`); RMSNorm weights match `y` (BF16 for FP8 `y`)
+    const bool is_y_mxfp8 = y.scalar_type() == torch::kFloat8_e4m3fn;
+    DG_HOST_ASSERT((y.scalar_type() == torch::kBFloat16 or y.scalar_type() == torch::kFloat or is_y_mxfp8) and y.is_contiguous());
     DG_HOST_ASSERT(y.scalar_type() == torch::kBFloat16 or not broadcast_y);
-    DG_HOST_ASSERT(reinterpret_cast<uintptr_t>(y.data_ptr()) % (y.scalar_type() == torch::kFloat ? 32 : 16) == 0);
+    DG_HOST_ASSERT(is_y_mxfp8 == y_sf.has_value());
+    DG_HOST_ASSERT(reinterpret_cast<uintptr_t>(y.data_ptr()) % (y.scalar_type() == torch::kFloat ? 32 : (is_y_mxfp8 ? 8 : 16)) == 0);
     if (rms_weights.has_value()) {
+        const auto expected_w_dtype = y.scalar_type() == torch::kFloat ? torch::kFloat : torch::kBFloat16;
         DG_HOST_ASSERT(rms_weights->dim() == 1 and rms_weights->size(0) == y.size(-1));
-        DG_HOST_ASSERT(rms_weights->scalar_type() == y.scalar_type() and rms_weights->is_contiguous());
+        DG_HOST_ASSERT(rms_weights->scalar_type() == expected_w_dtype and rms_weights->is_contiguous());
         DG_HOST_ASSERT(rms_weights->device() == y.device());
-        DG_HOST_ASSERT(reinterpret_cast<uintptr_t>(rms_weights->data_ptr()) % (y.scalar_type() == torch::kFloat ? 8 : 4) == 0);
+        DG_HOST_ASSERT(reinterpret_cast<uintptr_t>(rms_weights->data_ptr()) % 16 == 0);
         DG_HOST_ASSERT(rms_eps.has_value() and std::isfinite(rms_eps.value()) and rms_eps.value() > 0);
+    }
+    DG_HOST_ASSERT(not extra_residual.has_value() or residual.has_value());
+    DG_HOST_ASSERT(not residual_out.has_value() or residual.has_value());
+    if (residual.has_value()) {
+        DG_HOST_ASSERT(not broadcast_y and y.scalar_type() != torch::kFloat);
+        auto check_res_tensor = [&](const torch::Tensor& t) {
+            DG_HOST_ASSERT(t.dim() == 2 and t.size(0) == y.size(0) and t.size(1) == y.size(1));
+            DG_HOST_ASSERT(t.scalar_type() == torch::kBFloat16 and t.is_contiguous());
+            DG_HOST_ASSERT(t.device() == y.device());
+            DG_HOST_ASSERT(reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0);
+        };
+        check_res_tensor(residual.value());
+        if (extra_residual.has_value())
+            check_res_tensor(extra_residual.value());
+        if (residual_out.has_value())
+            check_res_tensor(residual_out.value());
+    }
+    int64_t y_sf_stride_i32 = 0;
+    bool y_sf_swizzled = false;
+    if (y_sf.has_value()) {
+        const int64_t m = y.size(0), d = y.size(1);
+        DG_HOST_ASSERT(d > 0 and d % 128 == 0);
+        const auto& s = y_sf.value();
+        DG_HOST_ASSERT(s.scalar_type() == torch::kInt32 and s.device() == y.device());
+        if (s.dim() == 4) {
+            const int64_t row_tiles = (m + 127) / 128;
+            const int64_t num_g4 = d / 128;
+            DG_HOST_ASSERT(s.size(0) == row_tiles and s.size(1) == num_g4 and
+                           s.size(2) == 32 and s.size(3) == 4 and s.is_contiguous());
+            y_sf_stride_i32 = num_g4;
+            y_sf_swizzled = true;
+        } else {
+            DG_HOST_ASSERT(s.dim() == 2 and s.size(0) == m and s.size(1) == d / 128 and
+                           (m <= 1 or s.stride(0) == 1) and s.stride(1) >= m);
+            y_sf_stride_i32 = s.stride(1);
+        }
+        DG_HOST_ASSERT(y_sf_stride_i32 >= 0 and y_sf_stride_i32 <= std::numeric_limits<uint32_t>::max());
     }
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
     const auto weight_layout = parse_weight_layout(weight_layout_str);
@@ -359,6 +404,7 @@ static void fp8_fp4_mega_moe(
     DG_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
     DG_HOST_ASSERT(num_experts_per_rank == num_experts_per_rank_);
     DG_HOST_ASSERT(hidden == hidden_);
+    DG_HOST_ASSERT(y.dim() == 2 and y.size(1) == hidden);
     const int l1_n_expected = is_gated ? 2 * intermediate_hidden : intermediate_hidden;
     DG_HOST_ASSERT(l1_n == l1_n_expected);
 
@@ -477,6 +523,7 @@ static void fp8_fp4_mega_moe(
                 shared_l1_acts, shared_l1_acts_sf, shared_l2_acts, shared_l2_acts_sf,
                 l1_acts, l1_acts_sf, l2_acts, l2_acts_sf, x_scales] = slice(sym_buffer);
     const bool use_fp8_combine = deep_jit::get_env<int>("DG_USE_FP8_COMBINE") != 0;
+    DG_HOST_ASSERT(not use_fp8_combine or (not residual.has_value() and not is_y_mxfp8));
 
     // Dispatch into different architectures
     if (arch_major == 10) {
@@ -513,8 +560,18 @@ static void fp8_fp4_mega_moe(
                                mma_kind,
                                use_fp8_combine, gran_k, weight_layout, global_num_tokens,
                                situ_beta, situ_linear_beta, broadcast_y,
-                               rms_weights.has_value() ? rms_weights->data_ptr() : nullptr,
-                               rms_eps.value_or(0.0f), post_norm_per_expert_weight);
+                               post_norm_per_expert_weight,
+                               layout::MegaMoECombineEpilogueArgs{
+                                   .rms_weights = rms_weights.has_value() ? rms_weights->data_ptr() : nullptr,
+                                   .rms_eps = rms_eps.value_or(0.0f),
+                                   .rms_weight_offset = rms_weight_offset,
+                                   .residual = residual.has_value() ? residual->data_ptr() : nullptr,
+                                   .extra_residual = extra_residual.has_value() ? extra_residual->data_ptr() : nullptr,
+                                   .residual_out = residual_out.has_value() ? residual_out->data_ptr() : nullptr,
+                                   .y_sf = y_sf.has_value() ? y_sf->data_ptr<int32_t>() : nullptr,
+                                   .y_sf_stride_i32 = static_cast<uint32_t>(y_sf_stride_i32),
+                                   .y_sf_swizzled = y_sf_swizzled,
+                               });
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
@@ -577,6 +634,7 @@ static void bf16_mega_moe(
     DG_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
     DG_HOST_ASSERT(num_experts_per_rank == num_experts_per_rank_);
     DG_HOST_ASSERT(hidden == hidden_);
+    DG_HOST_ASSERT(y.dim() == 2 and y.size(1) == hidden);
     DG_HOST_ASSERT(intermediate_hidden_2 == 2 * intermediate_hidden);
 
     int num_shared_experts = 0, shared_intermediate_hidden = 0;
