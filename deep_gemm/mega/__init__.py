@@ -518,9 +518,10 @@ def get_block_m_for_mega_moe(num_ranks: int, num_experts: int,
                              num_max_tokens_per_rank: int, num_tokens: int,
                              num_topk: int, mma_type: str = 'fp8xfp4',
                              global_num_tokens: Optional[int] = None) -> int:
-    """`BLOCK_M` the kernel will pick — callers need it to lay out shared-expert SFs.
+    """`BLOCK_M` the kernel will pick with shared experts — callers need it to lay out shared-expert SFs.
 
-    Pass the same `global_num_tokens` as the kernel call, or the two selections can differ.
+    Pass the same `global_num_tokens` as the kernel call, or the two selections can differ. Without shared experts the
+    kernel may pick a larger tile (NVFP4 on SM107 with `intermediate_hidden >= 4096`), which no layout depends on.
     """
     _validate_global_num_tokens(global_num_tokens, num_ranks, num_max_tokens_per_rank)
     return int(_C.get_block_m_for_mega_moe(
