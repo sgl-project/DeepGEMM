@@ -279,14 +279,18 @@ def test_mega_mhc_api_contract() -> None:
     for name in names:
         assert_bitwise_equal(outputs[name], expected[name], f'FP8-only: {name}')
 
-    # FP8-only calls large enough to rotate every CTA's in-CTA Norm X1 buffers many times
+    # FP8-only calls large enough to rotate every CTA's in-CTA Norm X1 buffers many times.
+    # The Split-K heuristic picks the split count from the SM count (e.g. 16 splits on 152 SMs
+    # but 20 on 16 SMs), which reorders the FP32 reductions, so pin the splits with
+    # deterministic mode to compare grids of different sizes bitwise.
     large_inputs, _ = make_inputs(8192, 5120, 2029)
     outputs = make_outputs(large_inputs, 'col')
-    run_mega_mhc(large_inputs, outputs)
     names = ('y_fp8', 'y_gemm_sf')
-    expected = {name: outputs[name].clone() for name in names}
     num_sms = deep_gemm.get_num_sms()
+    deep_gemm.use_deterministic_algorithms(True)
     try:
+        run_mega_mhc(large_inputs, outputs)
+        expected = {name: outputs[name].clone() for name in names}
         for test_num_sms in (num_sms, 16):
             deep_gemm.set_num_sms(test_num_sms)
             for _ in range(8):
@@ -297,6 +301,7 @@ def test_mega_mhc_api_contract() -> None:
                     assert_bitwise_equal(outputs[name], expected[name], f'FP8-only, {test_num_sms} SMs: {name}')
     finally:
         deep_gemm.set_num_sms(num_sms)
+        deep_gemm.use_deterministic_algorithms(False)
 
     # A stream must initialize its split barriers before CUDA Graph capture
     outputs = make_outputs(inputs, 'bf16')
