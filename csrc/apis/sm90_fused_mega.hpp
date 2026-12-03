@@ -448,6 +448,7 @@ static void expand_mxfp4_mega_moe_weight(const torch::Tensor& packed, const torc
     DG_HOST_ASSERT(packed.dim() == 4 and sf.dim() == 3 and output.dim() == 4);
     DG_HOST_ASSERT(packed.scalar_type() == kPackedFP4 and sf.scalar_type() == torch::kUInt8 and
                    output.scalar_type() == torch::kFloat8_e4m3fn);
+    DG_HOST_ASSERT(packed.size(0) > 0 and packed.size(1) > 0 and packed.size(2) > 0);
     DG_HOST_ASSERT(packed.size(3) == 16384 and output.size(3) == 32768);
     for (int i = 0; i < 3; ++ i)
         DG_HOST_ASSERT(packed.size(i) == output.size(i));

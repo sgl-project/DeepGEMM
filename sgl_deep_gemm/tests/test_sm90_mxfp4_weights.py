@@ -12,6 +12,19 @@ _spec.loader.exec_module(mxfp4)
 
 
 class MXFP4WeightContracts(unittest.TestCase):
+    def test_hidden_size_limit(self):
+        for hidden in (8192, 9216):
+            l1 = (torch.empty((1, 512, hidden // 2), dtype=torch.int8),
+                  torch.empty((1, 512, hidden // 32), dtype=torch.uint8))
+            l2 = (torch.empty((1, hidden, 128), dtype=torch.int8),
+                  torch.empty((1, hidden, 8), dtype=torch.uint8))
+            if hidden == 8192:
+                mxfp4._validate_mxfp4_layer_pair(l1, l2)
+            else:
+                for layout in ('row', 'tiled'):
+                    with self.subTest(layout=layout), self.assertRaisesRegex(ValueError, 'at most 8192'):
+                        mxfp4.transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90(l1, l2, layout=layout)
+
     def test_ue8m0_endpoints(self):
         powers = torch.exp2(torch.tensor([-127., -126., -1., 0., 127.]))
         expected = torch.tensor([0, 1, 126, 127, 254], dtype=torch.uint8)

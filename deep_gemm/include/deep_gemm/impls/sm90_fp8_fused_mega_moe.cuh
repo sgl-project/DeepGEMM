@@ -3052,8 +3052,8 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                     const float a0 = ptx::ld_shared(smem_sfa[stage_idx] + row_offset_r0);
                     const float a1 = ptx::ld_shared(smem_sfa[stage_idx] + row_offset_r1);
                     if (k) {
-                        const float r0 = prev0 * math::fast_rcp(a0);
-                        const float r1 = prev1 * math::fast_rcp(a1);
+                        const float r0 = prev0 * (kFastMath ? math::fast_rcp(a0) : 1.0f / a0);
+                        const float r1 = prev1 * (kFastMath ? math::fast_rcp(a1) : 1.0f / a1);
                         #pragma unroll
                         for (uint32_t i = 0; i < kAccumPerThread / 4; ++ i) {
                             accum[4 * i] *= r0; accum[4 * i + 1] *= r0;

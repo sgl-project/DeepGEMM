@@ -557,9 +557,11 @@ static MegaMoESM90FusedConfig get_mega_moe_config_sm90_fused(
     // caller hint for the MXFP4 small-B split-K instance (see split_k_max_tokens below)
     const bool& split_k_hint = false,
     const bool& mxfp4_preexpanded = false) {
+    // Reuse needs the split-M tile on every rank, including ranks with few or no local tokens.
+    const int tile_tokens = mxfp4_preexpanded ? sm90_fused_rule_tokens_per_rank(num_tokens, num_tokens_bound) : num_tokens;
     const auto [block_m, block_n, num_epilogue_threads] = get_block_mn_config_sm90_fused(
         num_ranks, num_experts, num_experts_per_rank,
-        num_tokens, num_topk, hidden, intermediate_hidden, l2_act_sf_gran_k, mxfp4_weights, mxfp4_tiled);
+        tile_tokens, num_topk, hidden, intermediate_hidden, l2_act_sf_gran_k, mxfp4_weights, mxfp4_tiled);
     // MXFP4 split-M tile: shared-memory decode (mode 3) into two shared expanded tiles, no swapAB
     const bool mxfp4_split_m = mxfp4_weights and block_m == 128;
     const int l2_lag_encoded = l2_lag_encoded_in >= 0 ? l2_lag_encoded_in : 0;

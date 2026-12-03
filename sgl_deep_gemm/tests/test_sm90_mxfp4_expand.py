@@ -121,6 +121,15 @@ class MXFP4ExpansionContracts(unittest.TestCase):
                     l1, l2, output, active_mask=mask, expert_offset=2
                 )
 
+    def test_empty_dimensions_are_rejected_by_native_expansion(self):
+        for shape in ((0, 1, 1), (1, 0, 1), (1, 1, 0)):
+            experts, n_tiles, k_tiles = shape
+            packed = torch.empty((*shape, 16384), device='cuda', dtype=torch.int8)
+            sf = torch.empty((experts, n_tiles * 256, k_tiles * 4), device='cuda', dtype=torch.uint8)
+            output = torch.empty((*shape, 32768), device='cuda', dtype=torch.float8_e4m3fn)
+            with self.subTest(shape=shape), self.assertRaisesRegex(RuntimeError, 'packed.size'):
+                self.dg._C.expand_mxfp4_mega_moe_weight(packed, sf, output, None, 0)
+
 
 if __name__ == '__main__':
     unittest.main()

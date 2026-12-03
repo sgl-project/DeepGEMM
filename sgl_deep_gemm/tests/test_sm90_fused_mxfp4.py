@@ -85,6 +85,9 @@ def reference(x_fp8, x_sf, topk_idx, topk_w, l1, l2, rank, nr, group, num_expert
     return out[st:st + sizes[rank]].contiguous()
 
 def run_case(name, m, fm, args, rank, nr, group, seed):
+    num_tokens_bound = m
+    if args.uneven:
+        m = (m, m // 4, 1, 0)[rank]
     hidden, ih, topk = args.hidden, args.ih, args.topk
     num_experts = args.experts_per_rank * nr
     epr = args.experts_per_rank
@@ -137,7 +140,7 @@ def run_case(name, m, fm, args, rank, nr, group, seed):
     buf_kwargs = dict(fused=True)
     if args.gran:
         buf_kwargs['l2_act_sf_gran_k'] = args.gran
-    buf = deep_gemm.get_symm_buffer_for_sm90_mega_moe(group, num_experts, max(m, args.capacity), topk, hidden, ih, **buf_kwargs)
+    buf = deep_gemm.get_symm_buffer_for_sm90_mega_moe(group, num_experts, max(num_tokens_bound, args.capacity), topk, hidden, ih, **buf_kwargs)
     gran = buf.l2_act_sf_gran_k
     buf.x[:m].copy_(x_fp8); buf.x_sf[:m].copy_(x_sf)
     buf.topk_idx[:m].copy_(topk_idx); buf.topk_weights[:m].copy_(topk_w)
@@ -163,7 +166,7 @@ def run_case(name, m, fm, args, rank, nr, group, seed):
             y, tl1, tl2, buf, cumulative_local_expert_recv_stats=recv_stats,
             activation_clamp=args.clamp, fast_math=bool(fm),
             preexpanded_weights=expanded,
-            **(dict(num_tokens_bound=m) if args.bound else {}),
+            **(dict(num_tokens_bound=num_tokens_bound) if args.bound else {}),
             **(dict(split_k=True) if args.split_k else {}))
 
     if args.expect_error:
@@ -202,6 +205,9 @@ def run_case(name, m, fm, args, rank, nr, group, seed):
             outs.append(y)
 
     y_ref = reference(x_fp8, x_sf, topk_idx, topk_w, ref_l1, ref_l2, rank, nr, group, num_experts, hidden, ih, args.clamp, gran)
+    error = outs[0].float() - y_ref.float()
+    max_abs = error.abs().max().item() if m > 0 else 0.0
+    relative_l2 = (error.norm() / y_ref.float().norm().clamp_min(1e-20)).item()
     diff = calc_diff(outs[0], y_ref) if m > 0 and y_ref.abs().sum() > 0 else float((outs[0].float() - y_ref.float()).abs().max()) if m > 0 else 0.0
     bitwise = all(torch.equal(outs[0], o) for o in outs[1:])
     nan = any(bool(torch.isnan(o).any()) for o in outs)
@@ -212,7 +218,8 @@ def run_case(name, m, fm, args, rank, nr, group, seed):
     stats_ok = torch.equal(stats, exp_stats)
     ok = diff < args.tol and bitwise and finite and stats_ok
     f = torch.tensor([0 if ok else 1], device='cuda'); dist.all_reduce(f, op=dist.ReduceOp.MAX, group=group)
-    dist_print(f'  [{name:<24}] gran={gran} diff={diff:.6f} bitwise_repeat={bitwise} nan={nan} finite={finite} stats={stats_ok} '
+    dist_print(f'  [{name:<24}] gran={gran} diff={diff:.6f} max_abs={max_abs:.6f} relative_l2={relative_l2:.6f} '
+               f'bitwise_repeat={bitwise} nan={nan} finite={finite} stats={stats_ok} '
                f'{"OK" if f.item() == 0 else "FAIL"}', once_in_node=True)
     if args.dump_y:   # output only (small): bitwise comparisons between kernel variants
         torch.save(outs[0].cpu(), os.path.join(args.dump_y, f'{name}.rank{rank}.pt'))
@@ -260,7 +267,11 @@ if __name__ == '__main__':
     p.add_argument('--input-root', default='')
     p.add_argument("--capacity", type=int, default=1)
     p.add_argument('--split-k', action='store_true')   # Optional performance hint for single-token decode.
-    p.add_argument('--bound', action='store_true')   # All ranks in this test use the same local M.
+    p.add_argument('--bound', action='store_true')
+    p.add_argument('--uneven', action='store_true', help='Use per-rank token counts M, M/4, 1, 0 for four-rank weight-reuse regression')
     p.add_argument('--expect-error', help='Require a RuntimeError containing this message at launch')
     a = p.parse_args()
+    if a.uneven and (not a.bound or a.np != 4 or a.layout != 'tiled' or
+                     a.reuse == 'none' or min(a.m) <= 256):
+        p.error('--uneven requires --bound, --np 4, --layout tiled, --reuse full/mask and M > 256')
     torch.multiprocessing.spawn(worker, args=(a.np, a), nprocs=a.np)

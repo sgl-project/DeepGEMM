@@ -16,8 +16,8 @@ _SM90_MXFP4_COALESCED_SCALE_MAX_HIDDEN = 8192
 
 
 def _is_valid_sm90_mxfp4_hidden_size(hidden: int) -> bool:
-    """Match the vectorized SM90 combine-chunk divisibility contract."""
-    return hidden % 512 == 0 and (hidden <= 8192 or hidden % 1024 == 0)
+    """Match the SM90 combine divisibility and coalesced-scale size limit."""
+    return 0 < hidden <= _SM90_MXFP4_COALESCED_SCALE_MAX_HIDDEN and hidden % 512 == 0
 
 
 def _require(condition: bool, message: str) -> None:
@@ -117,8 +117,7 @@ def _validate_mxfp4_layer_pair(
     intermediate_hidden = l1_w.size(1) // 2
     _require(
         _is_valid_sm90_mxfp4_hidden_size(hidden),
-        'SM90 MXFP4 MegaMoE hidden size must be divisible by 512 and, '
-        'when greater than 8192, divisible by 1024')
+        'SM90 MXFP4 MegaMoE hidden size must be divisible by 512 and at most 8192')
     _require(intermediate_hidden % 256 == 0,
              'SM90 MXFP4 MegaMoE intermediate hidden size must be divisible by 256')
 
@@ -378,11 +377,10 @@ def transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90(
 
     Each result is ``(processed_e2m1, relative_ue8m0, weight_scale_2)``.
     ``weight_scale_2`` is FP32 ``[E]`` and includes the optional Humming
-    checkpoint secondary scale. For hidden sizes up to 8192, the scale tensor
-    keeps its public ``[E, N, K/32]`` shape but stores an opaque physical
-    ``[E, K/128, N, 4]`` payload for coalesced producer-warp loads. Larger
-    hidden sizes retain natural row-major storage. This is the only routed
-    MXFP4 weight contract accepted by the SM90 runtime.
+    checkpoint secondary scale. Hidden sizes must be at most 8192. The scale
+    tensor keeps its public ``[E, N, K/32]`` shape but stores an opaque physical
+    ``[E, K/128, N, 4]`` payload for coalesced producer-warp loads. This is the
+    only routed MXFP4 weight contract accepted by the SM90 runtime.
 
     ``layout='tiled'`` additionally re-lays each packed weight as
     ``[E, N/256, K/128, 16384]`` stage chunks (see
