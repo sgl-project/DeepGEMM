@@ -24,6 +24,10 @@ from deep_gemm.utils import (
 from generators import get_arch_major, generate_normal, get_ue8m0_usage, get_kernel_types, reset_seed, MajorTypeAB
 
 
+# (next_n, num_heads) pairs outside the SM100 paged product that fill the 256-wide Q tile
+PAGED_WIDE_Q_EXTRAS = ((4, 64), (2, 128))
+
+
 def select_release_mqa_cases(name: str, cases: List[tuple]) -> List[tuple]:
     """Select deterministic representatives from the full attention matrix."""
     def _groups(cases, key):
@@ -72,6 +76,8 @@ def select_release_mqa_cases(name: str, cases: List[tuple]) -> List[tuple]:
         # Four representatives per normal/varlen + format/dtype pair. Cover every
         # page size and both NextN (normal) or max tokens per request (varlen) values.
         for family in _groups(cases, lambda c: c[:4]):
+            extras = [c for c in family if not c[0] and (c[8], c[10]) in PAGED_WIDE_Q_EXTRAS]
+            family = [c for c in family if c not in extras]
             is_varlen, fmt = family[0][:2]
             group_index = format_groups[fmt]
             format_groups[fmt] += 1
@@ -102,6 +108,9 @@ def select_release_mqa_cases(name: str, cases: List[tuple]) -> List[tuple]:
                     11: max(dims),
                     12: min(c[12] for c in family),
                 }))
+            for next_n, num_heads in PAGED_WIDE_Q_EXTRAS:
+                if any(c[8] == next_n and c[10] == num_heads for c in extras):
+                    selected.append(_pick(extras, {8: next_n, 10: num_heads, 12: min(c[12] for c in extras)}))
         return selected
 
 
@@ -491,6 +500,11 @@ def test_paged_mqa_logits():
                                                         if is_varlen and batch_size * max_tokens_per_batch > max_varlen_tokens:
                                                             continue
                                                         yield is_varlen, fmt, logits_dtype, weights_dtype, block_kv, use_2d_context_lens, clean_logits, batch_size, next_n, max_tokens_per_batch, num_heads, head_dim, avg_kv
+        if arch_major == 10:
+            for next_n, num_heads in PAGED_WIDE_Q_EXTRAS:
+                for block_kv in (128, 32, 64):
+                    for avg_kv in (8192, 65536):
+                        yield False, 'fp8', torch.float, torch.float, block_kv, True, False, 256, next_n, 1, num_heads, 128, avg_kv
 
 
     print('Testing FP8/MXFP4/MXFP8 Paged MQA Logits:')
@@ -622,8 +636,15 @@ def test_paged_mqa_logits():
                 assert_bitwise_equal(old_call().masked_fill(~self_mask, 0), masked_logits, 'paged mqa logits through the 0.2.3 signature')
 
         if not is_varlen and fmt == 'fp8' and logits_dtype == torch.float and weights_dtype == torch.float and next_n * num_heads == 256:
-            narrow_logits = deep_gemm.fp8_fp4_paged_mqa_logits_legacy(**kernel_kwargs, wide_q=False).masked_fill(~self_mask, 0)
-            assert_bitwise_equal(narrow_logits, masked_logits, 'paged mqa logits wide_q vs narrow')
+            narrow_calls = [
+                lambda: deep_gemm.fp8_fp4_paged_mqa_logits_legacy(**kernel_kwargs, wide_q=False),
+                lambda: deep_gemm.fp8_fp4_paged_mqa_logits(k['q'], k['kv_cache'], k['weights'], context_lens_nextn, block_table,
+                                                           schedule_meta, max_model_len, wide_q=False),
+                lambda: deep_gemm.fp8_paged_mqa_logits(k['q'][0], k['kv_cache'], k['weights'], context_lens_nextn, block_table,
+                                                       schedule_meta, max_model_len, clean_logits=False, wide_q=False),
+            ]
+            for narrow_call in narrow_calls:
+                assert_bitwise_equal(narrow_call().masked_fill(~self_mask, 0), masked_logits, 'paged mqa logits wide_q vs narrow')
 
         # Validation
         assert logits.dtype == logits_dtype
