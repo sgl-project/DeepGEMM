@@ -221,19 +221,33 @@ def comparable(tensor: torch.Tensor):
     return tensor.contiguous().view(torch.uint8) if tensor.dtype == torch.int32 else tensor
 
 
+def calc_diff_bounded_memory(x: torch.Tensor, y: torch.Tensor):
+    if x.numel() <= 1 << 24:
+        return calc_diff(x, y)
+    # Preserve calc_diff's FP64 formula without materializing several full-size
+    # FP64 residual tensors in the largest common cases on shared GPU workers.
+    numerator = torch.zeros((), dtype=torch.float64, device=x.device)
+    denominator = torch.zeros_like(numerator)
+    for x_chunk, y_chunk in zip(x.flatten().split(1 << 20), y.flatten().split(1 << 20)):
+        a, b = x_chunk.double(), y_chunk.double()
+        denominator += (a * a + b * b).sum()
+        numerator += 2 * (a * b).sum()
+    return 0.0 if denominator == 0 else 1 - numerator / denominator
+
+
 def check_correctness(actual, reference, case):
     max_diffs = []
     for name in actual:
         actual_tensor = comparable(actual[name])
         reference_tensor = comparable(reference[name])
-        diff = float(calc_diff(actual_tensor, reference_tensor))
+        diff = float(calc_diff_bounded_memory(actual_tensor, reference_tensor))
         limit = 2e-4 if name == 'y_fp8' else 5e-5
         assert_check(diff < limit, f'{case}, {name=}, {diff=}')
         max_diffs.append(diff)
     return max_diffs
 
 
-@test_filter(lambda: get_arch_major() == 10)
+@test_filter(lambda: get_arch_major() in (9, 10))
 @torch.no_grad()
 def test_mega_mhc_api_contract() -> None:
     def check_outputs(outputs, expected, label):
@@ -361,7 +375,7 @@ def test_mega_mhc_api_contract() -> None:
                 check_outputs(eager_outputs, eager_expected, f'Eager between replays: {replay_idx}')
 
 
-@test_filter(lambda: get_arch_major() == 10)
+@test_filter(lambda: get_arch_major() in (9, 10))
 @torch.no_grad()
 def test_mega_mhc() -> None:
     print('Testing Mega shifted mHC:')
@@ -389,7 +403,7 @@ def test_mega_mhc() -> None:
                 assert_bitwise_equal(tensor[token_idx], tensor[0], f'{name}, token={token_idx}')
 
         kernel_t = bench_kineto(lambda: run_mega_mhc(inputs, outputs),
-                                'sm100_mega_mhc', suppress_kineto_output=True)
+                                f'sm{get_arch_major()}0_mega_mhc', suppress_kineto_output=True)
         logical_inputs = [tensor for tensor in inputs.values() if isinstance(tensor, torch.Tensor)]
         logical_bytes = count_bytes(*logical_inputs, *actual.values())
         intermediate_io_bytes = 2 * count_bytes(outputs['y_bf16'])
@@ -400,7 +414,7 @@ def test_mega_mhc() -> None:
     print()
 
 
-@test_filter(lambda: get_arch_major() == 10)
+@test_filter(lambda: get_arch_major() in (9, 10))
 @torch.no_grad()
 def test_mega_mhc_flashinfer_sf() -> None:
     print('Testing Mega mHC with FlashInfer 128x4 SF:')

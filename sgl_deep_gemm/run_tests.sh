@@ -208,13 +208,21 @@ for t in "${SINGLE_GPU_TESTS[@]}"; do
   fi
 done
 
-for t in test_mega_gate.py test_mega_mhc.py test_locality_domain.py; do
+for t in test_mega_gate.py test_locality_domain.py; do
   if [ "${ARCH_MAJOR}" -eq 10 ]; then
     SINGLE_GPU_JOBS+=("${t}")
   else
     skip_test "${t}" "SM100-only, arch major ${ARCH_MAJOR}"
   fi
 done
+
+if [ "${ARCH_MAJOR}" -eq 9 ] || [ "${ARCH_MAJOR}" -eq 10 ]; then
+  SINGLE_GPU_JOBS+=("test_mega_mhc.py")
+fi
+
+if [ "${ARCH_MAJOR}" -eq 9 ]; then
+  SINGLE_GPU_JOBS+=("test_sm90_mega_mhc.py")
+fi
 
 run_parallel "${SINGLE_GPU_JOBS[@]}"
 

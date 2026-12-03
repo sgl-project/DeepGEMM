@@ -56,6 +56,14 @@ CUTLASS_DEVICE void swap(T& a, T& b) {
 }
 
 #ifdef DG_IN_CUDA_COMPILATION
+CUTLASS_DEVICE float2 mul2(const float2& a, const float2& b) {
+#if defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)
+    return __fmul2_rn(a, b);
+#else
+    return make_float2(__fmul_rn(a.x, b.x), __fmul_rn(a.y, b.y));
+#endif
+}
+
 CUTLASS_DEVICE float2 fma2(const float2& a, const float2& b, const float2& c) {
 #if defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)
     return __ffma2_rn(a, b, c);
@@ -75,7 +83,7 @@ CUTLASS_HOST_DEVICE float fast_rcp(const float& x) {
 
 // Approximate exp with FTZ; subnormal outputs disappear in the sigmoid's FP32 `1 + exp`.
 CUTLASS_HOST_DEVICE float2 fast_exp_ftz(const float2& x) {
-    const auto scaled = __fmul2_rn(x, make_float2(1.4426950408889634f, 1.4426950408889634f));
+    const auto scaled = mul2(x, make_float2(1.4426950408889634f, 1.4426950408889634f));
     float2 ret;
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(ret.x) : "f"(scaled.x));
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(ret.y) : "f"(scaled.y));
@@ -188,7 +196,7 @@ template <bool kUseUE8M0 = true>
 CUTLASS_DEVICE void get_e4m3_sf_and_sf_inv(const float2& amax, float2& sf, float2& sf_inv) {
     DG_STATIC_ASSERT(kUseUE8M0, "Must use UE8M0");
     const float2 finfo_factor = {1.0 / 448.0, 1.0 / 448.0};
-    const auto scaled = __fmul2_rn(amax, finfo_factor);
+    const auto scaled = mul2(amax, finfo_factor);
     const auto exp_x = fast_log2_ceil(scaled.x);
     const auto exp_y = fast_log2_ceil(scaled.y);
     sf.x = fast_pow2(exp_x), sf_inv.x = fast_pow2(-exp_x);
@@ -202,7 +210,7 @@ template <bool kUseUE8M0 = true>
 CUTLASS_DEVICE void get_e2m1_sf_and_sf_inv(const float2& amax, float2& sf, float2& sf_inv) {
     DG_STATIC_ASSERT(kUseUE8M0, "Must use UE8M0");
     const float2 finfo_factor = {1.0f / 6.0f, 1.0f / 6.0f};
-    const auto scaled = __fmul2_rn(amax, finfo_factor);
+    const auto scaled = mul2(amax, finfo_factor);
     const auto exp_x = fast_log2_ceil(scaled.x);
     const auto exp_y = fast_log2_ceil(scaled.y);
     sf.x = fast_pow2(exp_x), sf_inv.x = fast_pow2(-exp_x);
@@ -212,7 +220,7 @@ CUTLASS_DEVICE void get_e2m1_sf_and_sf_inv(const float2& amax, float2& sf, float
 // `rcp.approx` is exact on every positive finite E4M3 value, so `sf_inv` is bit-identical to `__frcp_rn(sf)`; zero SF -> 0
 CUTLASS_DEVICE void get_nvfp4_sf_and_sf_inv(const float2& amax, float2& sf, float2& sf_inv, uint2& sf_bits) {
     constexpr float kInvMax = 1.0f / 6.0f;
-    const float2 scaled = __fmul2_rn(amax, {kInvMax, kInvMax});
+    const float2 scaled = mul2(amax, {kInvMax, kInvMax});
     const __nv_fp8_e4m3 qx(scaled.x), qy(scaled.y);
     sf_bits = {qx.__x, qy.__x};
     sf = {static_cast<float>(qx), static_cast<float>(qy)};
