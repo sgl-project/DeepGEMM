@@ -3,6 +3,7 @@
 #include "../utils/compatibility.hpp"
 
 #include "../jit_kernels/impls/sm100_mega_mhc_inference.hpp"
+#include "../jit_kernels/impls/sm90_mega_mhc_inference.hpp"
 #include "../utils/layout.hpp"
 
 namespace deep_gemm::mega_mhc {
@@ -199,7 +200,8 @@ static void mega_mhc(
         DG_HOST_ASSERT(num_required_bytes <= y_shared_sf->storage().nbytes());
     }
 
-    DG_HOST_ASSERT(jit->device.get_arch_major() == 10);
+    const auto arch_major = jit->device.get_arch_major();
+    DG_HOST_ASSERT(arch_major == 9 or arch_major == 10);
     // Split barriers need every CTA resident: a cooperative launch, or one oversized-smem CTA per SM
     DG_HOST_ASSERT(runtime->get_num_sms() <= jit->device.get_num_sms());
     const auto num_sms = runtime->get_num_sms();
@@ -217,7 +219,10 @@ static void mega_mhc(
         (SM107ArchSpec::oversized_smem_capacity - mhc_layout::get_x1_tiles_smem_offset() - kNumStaticSmemReserveBytes -
          mhc_layout::get_in_cta_norm_smem_size(0, static_cast<uint32_t>(hidden))) /
         mhc_layout::get_x1_tiles_smem_size(1);
-    const auto num_splits = get_num_splits(num_m_blocks, static_cast<uint32_t>(hidden), static_cast<uint32_t>(num_sms));
+    const bool use_decode_mix = num_tokens >= 16 and num_tokens <= mhc_layout::BLOCK_M;
+    const auto num_splits = arch_major == 9
+        ? get_num_sm90_splits(num_m_blocks, static_cast<uint32_t>(hidden), static_cast<uint32_t>(num_sms), use_decode_mix)
+        : get_num_splits(num_m_blocks, static_cast<uint32_t>(hidden), static_cast<uint32_t>(num_sms));
     // A CTA holding more than kNumX1Buffers splits of one m-block would wait on its own Post, so in-CTA Norm keeps
     // grid-stride task ownership and needs a grid at least as wide as the split count
     in_cta_norm = in_cta_norm and num_splits <= static_cast<uint32_t>(num_sms) and
@@ -239,15 +244,27 @@ static void mega_mhc(
     // GEMM and routed SF differ only in strides and share one primary writer.
     const auto& y_primary_sf = y_routed_sf.has_value() ? y_routed_sf : y_gemm_sf;
 
-    sm100_mega_mhc(
-        x, residual, post_mix, comb_res_mix, shifted_prev_mix,
-        fn, mix_scales, mix_bases,
-        hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters,
-        rmsnorm_weight, rmsnorm_eps,
-        new_residual, new_prev_mix, new_post_mix, new_comb_res_mix,
-        y_bf16_storage, y_bf16.has_value(), scratch, split_barriers,
-        y_fp8, y_primary_sf, y_shared_sf,
-        shared_sf_block_m, rmsnorm_scale, num_tokens, hidden, num_splits, num_sms, in_cta_norm);
+    if (arch_major == 9) {
+        sm90_mega_mhc(
+            x, residual, post_mix, comb_res_mix, shifted_prev_mix,
+            fn, mix_scales, mix_bases,
+            hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters,
+            rmsnorm_weight, rmsnorm_eps,
+            new_residual, new_prev_mix, new_post_mix, new_comb_res_mix,
+            y_bf16_storage, y_bf16.has_value(), scratch, split_barriers,
+            y_fp8, y_primary_sf, y_shared_sf,
+            shared_sf_block_m, rmsnorm_scale, num_tokens, hidden, num_splits, num_sms);
+    } else {
+        sm100_mega_mhc(
+            x, residual, post_mix, comb_res_mix, shifted_prev_mix,
+            fn, mix_scales, mix_bases,
+            hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters,
+            rmsnorm_weight, rmsnorm_eps,
+            new_residual, new_prev_mix, new_post_mix, new_comb_res_mix,
+            y_bf16_storage, y_bf16.has_value(), scratch, split_barriers,
+            y_fp8, y_primary_sf, y_shared_sf,
+            shared_sf_block_m, rmsnorm_scale, num_tokens, hidden, num_splits, num_sms, in_cta_norm);
+    }
 }
 
 #ifndef DG_USE_TORCH_LIBRARY

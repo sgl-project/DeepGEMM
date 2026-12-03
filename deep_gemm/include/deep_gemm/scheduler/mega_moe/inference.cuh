@@ -443,6 +443,12 @@ struct MegaMoEScheduler {
         const bool is_l1_first = num_total_m_blocks <= kNumRingBlocks and
             num_total_l1_waves <= min_l1_warmup_waves + kMaxL1FirstExtraWaves;
         num_sched_l1_waves = is_l1_first ? num_total_l1_waves : cute::min(min_l1_warmup_waves, num_total_l1_waves);
+
+        // Past the L1-first cap, still advance a short resident L1 tail, leaving a wave for L1/L2 overlap
+        if (not is_l1_first and num_total_m_blocks <= kNumRingBlocks and num_total_l1_waves > 1 and
+                num_total_l1_waves <= min_l1_warmup_waves + kNumScheduleStages)
+            num_sched_l1_waves = cute::max(num_sched_l1_waves, cute::min(kNumScheduleStages + 1, num_total_l1_waves - 1));
+
         // An L1 task waits for its ring slot's previous M block, so the lead only runs when the ring does not wrap
         use_l1_lead = kL1Lead and not is_l1_first and num_total_m_blocks <= kNumRingBlocks;
         if (use_l1_lead)
@@ -513,9 +519,10 @@ struct MegaMoEScheduler {
 
     static CUTLASS_DEVICE uint32_t get_next_local_task_idx(const uint32_t* task_count_ptr, const uint32_t& locality_domain_idx) {
         uint32_t result = 0;
-        if (cute::elect_one_sync())
+        const auto [is_leader, leader_lane_idx] = cute::elect_one_leader_sync();
+        if (is_leader)
             result = ptx::atomic_add(task_count_ptr + locality_domain_idx, 1u);
-        return ptx::exchange(result, 0);
+        return ptx::exchange(result, leader_lane_idx);
     }
 
     template <uint32_t kNumClusters>
@@ -678,8 +685,8 @@ struct MegaMoEScheduler {
         }
 
         // Sentinel.
-        task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
         publish_task(task_info_t(BlockPhase::None, 0, 0, 0, 0, 0, 0, 0), lane_idx);
+        task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
     }
 };
 
