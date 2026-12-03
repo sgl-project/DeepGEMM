@@ -262,7 +262,7 @@ struct MegaMoEScheduler {
     static constexpr uint32_t kNumSchedL1WavesDone = 0xffffffffu;
     uint32_t num_sched_l1_waves = 0;
 
-    // `kL1Lead` unless L1-first: no warmup waves, `get_next_task` keeps the L1 claims one L2 wave ahead
+    // `kL1Lead` unless L1-first or the ring wraps: no warmup waves, `get_next_task` keeps the L1 claims one L2 wave ahead
     bool use_l1_lead = false;
 
     // Locality domain affinity. When a queue is drained, we try work stealing to ensure load balancing.
@@ -443,7 +443,8 @@ struct MegaMoEScheduler {
         const bool is_l1_first = num_total_m_blocks <= kNumRingBlocks and
             num_total_l1_waves <= min_l1_warmup_waves + kMaxL1FirstExtraWaves;
         num_sched_l1_waves = is_l1_first ? num_total_l1_waves : cute::min(min_l1_warmup_waves, num_total_l1_waves);
-        use_l1_lead = kL1Lead and not is_l1_first;
+        // An L1 task waits for its ring slot's previous M block, so the lead only runs when the ring does not wrap
+        use_l1_lead = kL1Lead and not is_l1_first and num_total_m_blocks <= kNumRingBlocks;
         if (use_l1_lead)
             num_sched_l1_waves = 0;
     }
