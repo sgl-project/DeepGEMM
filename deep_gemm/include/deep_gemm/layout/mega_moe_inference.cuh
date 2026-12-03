@@ -11,11 +11,13 @@
 
 namespace deep_gemm::layout {
 
-static constexpr int kNumCandidateBlockMs = 8;
-static constexpr int kCandidateBlockM[kNumCandidateBlockMs] = {8, 16, 32, 64, 96, 128, 192, 240};
-static constexpr int kMaxCandidateBlockM = 240;
+// NOTES: 256 is only reachable for NVFP4 on SM107 (more than 512 TMEM columns), which never takes 240
+static constexpr int kNumCandidateBlockMs = 9;
+static constexpr int kCandidateBlockM[kNumCandidateBlockMs] = {8, 16, 32, 64, 96, 128, 192, 240, 256};
+static constexpr int kMaxCandidateBlockM = 256;
 static constexpr int kMinCandidateBlockM = 8;
 static constexpr int kLCMCandidateBlockM = 1920;
+static constexpr int kLCMCandidateBlockMWith256 = 768;
 
 // Routed L1/L2 activation maps with fewer rows than `LOAD_BLOCK_M`, indexed `[phase - 1][rows / kRowStep - 1]`
 struct MegaMoEPartialActMaps {

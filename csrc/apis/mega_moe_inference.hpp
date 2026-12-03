@@ -93,16 +93,18 @@ get_symm_buffer_size_for_mega_moe(
     // Shared
     const int shared_intermediate_hidden = intermediate_hidden * num_shared_experts;
 
-    // Iterate all block candidates to get the maximum ring size
+    // Iterate all reachable block candidates to get the maximum ring size
+    const bool reaches_256 = can_use_block_m_256(parse_mma_kind(mma_type));
     int num_ring_tokens = 0;
     for (const auto& block_m: layout::kCandidateBlockM) {
+        if (block_m == 256 and not reaches_256)
+            continue;
         const auto num_pool_blocks = ceil_div(num_max_routed_tokens, block_m) + num_experts_per_rank;
         const auto num_live_pool_blocks = sched::get_num_max_live_pool_blocks(
             num_pool_blocks, num_sms, hidden, intermediate_hidden);
         num_ring_tokens = std::max(num_ring_tokens,
                                    std::min(num_pool_blocks, num_live_pool_blocks + warmup_rounding_margin) * block_m);
     }
-    num_ring_tokens = math::align(num_ring_tokens, layout::kLCMCandidateBlockM);
     if (num_max_tokens_per_rank >= 6144) {
         // Preserve the tuned non-wrapping prefill path from dev. The dynamic
         // scheduler still uses a smaller live-ring bound for decode-sized
@@ -110,6 +112,7 @@ get_symm_buffer_size_for_mega_moe(
         num_ring_tokens = layout::get_num_max_pool_tokens(
             num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
     }
+    num_ring_tokens = math::align(num_ring_tokens, reaches_256 ? layout::kLCMCandidateBlockMWith256 : layout::kLCMCandidateBlockM);
 
     // Parse MMA type
     const auto with_sf = is_mma_with_sf(mma_kind);
@@ -121,6 +124,8 @@ get_symm_buffer_size_for_mega_moe(
     int num_sf_ring_tokens = 0;
     if (with_sf) {
         for (auto block_m: layout::kCandidateBlockM) {
+            if (block_m == 256 and not reaches_256)
+                continue;
             num_sf_ring_tokens = std::max(
                 num_sf_ring_tokens,
                 layout::get_num_sf_ring_tokens(num_ring_tokens, block_m));

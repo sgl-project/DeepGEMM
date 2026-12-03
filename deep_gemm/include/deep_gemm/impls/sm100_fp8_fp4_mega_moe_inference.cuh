@@ -155,7 +155,7 @@ CUTLASS_HOST_DEVICE constexpr MegaMoEMainloopPlan make_mega_moe_mainloop_plan() 
 
     const uint32_t raw_tmem_cols = kNumAccumTmemCols + plan.total_sf_cols;
     // Above 512 columns only SM107's exclusive allocation exists (any multiple of 32 up to 576).
-    // Safe here: MegaMoE at BM=240 runs 1 CTA/SM with a single TMEM allocation; BM <= 192 stays <= 512.
+    // Safe here: MegaMoE at BM >= 240 runs 1 CTA/SM with a single TMEM allocation; BM <= 192 stays <= 512.
     plan.use_exclusive_tmem = (raw_tmem_cols > 512u);
     plan.alloc_tmem_cols = plan.use_exclusive_tmem
         ? math::constexpr_align<uint32_t>(raw_tmem_cols, 32u)
@@ -532,7 +532,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     // Tensor memory plan of the host-selected mainloop:
     // - SM103UltraK96: 3-chunk SF slots (36 cols/slot for BM=192 -> 3 slots = 108 cols)
     // - SM107K128: 2 MMAs per BLOCK_K=256 stage (no cross-stage grouping, no `Default` tail),
-    //   up to 4 SF ring slots (using up to 576-col exclusive TMEM at BM=240)
+    //   up to 4 SF ring slots (using up to 576-col exclusive TMEM at BM >= 240)
     constexpr uint32_t kNumAccumTmemCols = UMMA_N * kNumEpilogueStages;
     constexpr uint32_t kNumSFATmemCols = SF_BLOCK_M / 32;
     constexpr uint32_t kNumSFBTmemCols = SF_BLOCK_N / 32;
