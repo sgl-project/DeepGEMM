@@ -162,9 +162,9 @@ try:
         (q, q_sf), (kv_data, kv_sf) = (q if isinstance(q, (tuple, list)) else (q, None)), _parse_tensor_or_tuple(kv)
         return _C.fp8_fp4_mqa_logits(q, q_sf, kv_data, kv_sf, weights, cu_seq_len_k_start, cu_seq_len_k_end, max_seqlen_k, schedule_meta)
 
-    # 0.2.3 signatures: a bool `clean_logits` follows the fixed arguments, or `clean_logits` / `logits_dtype` is a keyword
+    # 0.2.3 signatures: a bool `clean_logits` follows the fixed arguments, or `clean_logits` / `logits_dtype` / `wide_q` is a keyword
     def _is_legacy_mqa_call(args, kwargs):
-        return (len(args) > 0 and isinstance(args[0], bool)) or 'clean_logits' in kwargs or 'logits_dtype' in kwargs
+        return (len(args) > 0 and isinstance(args[0], bool)) or 'clean_logits' in kwargs or 'logits_dtype' in kwargs or 'wide_q' in kwargs
 
     def fp8_fp4_paged_mqa_logits(q, kv_cache, weights, context_lens, block_table, schedule_meta, max_context_len, *args, **kwargs):
         fn = fp8_fp4_paged_mqa_logits_legacy if _is_legacy_mqa_call(args, kwargs) else _fp8_fp4_paged_mqa_logits

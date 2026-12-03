@@ -236,7 +236,7 @@ struct SM100PagedMQALogitsScheduler : SM100IndicesStorage<kIsVarlen> {
     static constexpr bool kIsVarlenLayout = kIsVarlen;
     static constexpr bool kIsContextLens2DLayout = kIsContextLens2D;
     static constexpr uint32_t kTokensPerRequest = kNextN;
-    static constexpr bool kHasPartialBlock = true;
+    static constexpr bool kHasPartialBlock = kIsVarlen or (kNextN % kBlockQ != 0);
     static constexpr uint32_t kPageKV = PAGE_KV;
     static constexpr uint32_t kNumPagesPerSplit = SPLIT_KV / PAGE_KV;
     static constexpr uint32_t BLOCK_Q = kBlockQ;

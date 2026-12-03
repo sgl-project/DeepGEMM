@@ -330,13 +330,13 @@ static void sm100_paged_mqa_logits(const torch::Tensor& q,
 
     DG_HOST_ASSERT(num_heads > 0 and num_heads <= 128 and num_heads % 4 == 0);
     // One request per Q block when its tokens fill a 256-wide UMMA, so each KV split is loaded once
-    const bool wide_q = not is_mx_sf and not is_varlen and tokens_per_request * num_heads == 256 and
+    const bool wide_q = not is_mx_sf and not is_varlen and num_heads >= 32 and tokens_per_request * num_heads == 256 and
         logits_dtype == torch::kFloat and weights.scalar_type() == torch::kFloat and allow_wide_q;
     const int block_q = wide_q ? tokens_per_request : 128 / num_heads;
     const int num_q_stages = wide_q ? 2 : 3;
     // Match contiguous-KV pipeline depth.
     const int num_kv_stages = is_fp4 ? 10 : (wide_q ? 4 : 5);
-    const int num_tmem_stages = block_q * num_heads * 3 <= 512 ? 3 : 2;
+    const int num_tmem_stages = math::align(block_q * num_heads, 8) * 3 <= 512 ? 3 : 2;
 
     // MX SF formats consume `sf_q`; FP8 fills that descriptor slot with KV scales
     CUtensorMap tensor_map_q, tensor_map_sf_q, tensor_map_kv, tensor_map_sf_kv;

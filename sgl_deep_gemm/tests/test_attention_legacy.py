@@ -93,6 +93,15 @@ def select_release_mqa_cases(name: str, cases: List[tuple]) -> List[tuple]:
                 if group_index == 0 and slot == 0:
                     fields[12] = max(c[12] for c in family)
                 selected.append(_pick(family, fields))
+            if not is_varlen and fmt == 'fp8' and family[0][2] == torch.float and family[0][3] == torch.float and 8 in tokens and 32 in heads:
+                selected.append(_pick(family, {
+                    4: 64 if 64 in blocks else blocks[0],
+                    7: min(c[7] for c in family),
+                    8: 8,
+                    10: 32,
+                    11: max(dims),
+                    12: min(c[12] for c in family),
+                }))
         return selected
 
 
@@ -611,6 +620,10 @@ def test_paged_mqa_logits():
                                                                         block_table, schedule_meta, max_model_len, clean_logits=False))
             for old_call in old_calls:
                 assert_bitwise_equal(old_call().masked_fill(~self_mask, 0), masked_logits, 'paged mqa logits through the 0.2.3 signature')
+
+        if not is_varlen and fmt == 'fp8' and logits_dtype == torch.float and weights_dtype == torch.float and next_n * num_heads == 256:
+            narrow_logits = deep_gemm.fp8_fp4_paged_mqa_logits_legacy(**kernel_kwargs, wide_q=False).masked_fill(~self_mask, 0)
+            assert_bitwise_equal(narrow_logits, masked_logits, 'paged mqa logits wide_q vs narrow')
 
         # Validation
         assert logits.dtype == logits_dtype

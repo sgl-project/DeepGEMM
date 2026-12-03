@@ -445,9 +445,10 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
         constexpr uint32_t kNumWeightsInRegPerToken = BLOCK_Q * kNumWeightsRegPerToken <= 128 ?
             kNumWeightsRegPerToken : 128 / BLOCK_Q / 4 * 4;
         constexpr uint32_t kNumWeightsInSmemPerToken = kNumWeightsRegPerToken - kNumWeightsInRegPerToken;
-        DG_STATIC_ASSERT(kNumWeightsInSmemPerToken == 0 or (not kIsReduceBF16 and kNumWeightsInSmemPerToken % 4 == 0),
-                         "Shared-memory weights need FP32 reduction and float4 granularity");
-        weights_reg_dtype_t weights[BLOCK_Q][kNumWeightsInRegPerToken];
+        DG_STATIC_ASSERT(kNumWeightsInSmemPerToken == 0 or
+                         (not kIsReduceBF16 and kNumWeightsInRegPerToken > 0 and kNumWeightsInSmemPerToken % 4 == 0),
+                         "Shared-memory weights need FP32 reduction, non-empty register prefix, and float4 granularity");
+        weights_reg_dtype_t weights[BLOCK_Q][kNumWeightsInRegPerToken > 0 ? kNumWeightsInRegPerToken : 1];
         float accum[kNumHeads];
 
         auto scheduler = make_scheduler(kReuseSchedulerIndex ? sm_idx : uint32_t(blockIdx.x));
