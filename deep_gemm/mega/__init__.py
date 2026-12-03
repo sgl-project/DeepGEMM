@@ -16,7 +16,7 @@ except Exception as exception:
 from .. import _C
 
 
-_MEGA_MOE_ACTIVATIONS = frozenset(('swiglu', 'swigluoai', 'situ', 'powlu_3p5'))
+_MEGA_MOE_ACTIVATIONS = frozenset(('swiglu', 'swigluoai', 'situ', 'powlu_3p5', 'relu2'))
 
 
 def _check_legacy_fp4_acts_env() -> None:
@@ -76,6 +76,8 @@ class SymmBuffer:
                 '`powlu_3p5` requires routed FP8 x FP4 experts'
         assert activation != 'situ' or mma_type in ('fp8xfp4', 'fp8xfp8', 'nvfp4xnvfp4'), \
             '`situ` activation is supported only for `fp8xfp4`, `fp8xfp8` and `nvfp4xnvfp4` MegaMoE'
+        assert activation != 'relu2' or (mma_type in ('fp8xfp4', 'fp8xfp8') and num_shared_experts == 0), \
+            '`relu2` activation is supported only for `fp8xfp4` and `fp8xfp8` MegaMoE without shared experts'
         _check_legacy_fp4_acts_env()
         self.group = group
         self.num_experts = num_experts
@@ -145,6 +147,17 @@ class SymmBuffer:
         self.group = None
         self.x = None
         self.x_sf = None
+        self.topk_idx = None
+        self.topk_weights = None
+        self.shared_l1_acts = None
+        self.shared_l1_acts_sf = None
+        self.shared_l2_acts = None
+        self.shared_l2_acts_sf = None
+        self.l1_acts = None
+        self.l1_acts_sf = None
+        self.l2_acts = None
+        self.l2_acts_sf = None
+        self.x_scales = None
         self.gathered_y = None
 
 
@@ -242,6 +255,11 @@ def transform_weights_for_mega_moe(
     assert activation != 'situ' or (
         isinstance(l1_weights, tuple) and isinstance(l2_weights, tuple)
     ), '`situ` activation needs quantized (weight, sf) MegaMoE weights'
+    if activation == 'relu2':
+        assert isinstance(l1_weights, tuple) and isinstance(l2_weights, tuple) and mma_type in ('fp8xfp4', 'fp8xfp8'), \
+            '`relu2` activation needs quantized (weight, sf) `fp8xfp4` or `fp8xfp8` MegaMoE weights'
+        return ((l1_weights[0], _transpose_sf_for_utccp(l1_weights[1])),
+                (l2_weights[0], _transpose_sf_for_utccp(l2_weights[1])))
     if isinstance(l1_weights, tuple):
         # FP8/MXFP4/NVFP4: interleave gate/up for weight and SF, then transpose L1 SF for UTCCP.
         interleave = _interleave_weights_packed_fp4 if mma_type in ('mxf4xmxf4', 'nvfp4xnvfp4') \
@@ -330,12 +348,20 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      broadcast_y: bool = False,
                      rms_weights: Optional[torch.Tensor] = None,
                      rms_eps: Optional[float] = None):
-    """Launch MegaMoE with the buffer's activation and activation-specific math by default."""
+    """Launch MegaMoE with the buffer's activation and activation-specific math by default.
+
+    2D FP32 post-norm gains fuse before transport, with RMS computed from pre-gain values.
+    Nonzero products must be normal finite FP32/BF16; FP8 tile scales and reciprocals must also be normal finite,
+    and dequantized normalized results BF16-finite after rounding. Zero tiles are valid; ranges are caller-checked.
+    """
     buffer_activation = sym_buffer.activation
     if activation is None:
         activation = buffer_activation
-    if activation != buffer_activation and 'powlu_3p5' in (activation, buffer_activation):
-        raise ValueError(f'MegaMoE activation {activation!r} does not match buffer activation {buffer_activation!r}')
+    assert activation in _MEGA_MOE_ACTIVATIONS, f'Unsupported activation `{activation}`'
+    if activation != buffer_activation and ('powlu_3p5' in (activation, buffer_activation) or
+                                            'relu2' in (activation, buffer_activation)):
+        raise ValueError(f'MegaMoE activation {activation!r} '
+                         f'does not match buffer activation {buffer_activation!r}')
     use_powlu = activation == 'powlu_3p5'
     if fast_math is None:
         fast_math = not use_powlu
@@ -354,10 +380,20 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
             y.storage_offset() == gathered_y.storage_offset(), \
             '`broadcast_y` needs `y` to be a leading slice of `sym_buffer.gathered_y`'
     _validate_global_num_tokens(global_num_tokens, sym_buffer.group.size(), sym_buffer.num_max_tokens_per_rank)
+    if activation == 'relu2' and weight_layout != 'gate_up_block8':
+        raise ValueError('ReLU2 requires gate_up_block8 weight layout')
     if weight_layout == 'row_shuffled' and sym_buffer.mma_type != 'nvfp4xnvfp4':
         raise ValueError('Row-shuffled (TRT-LLM) weights require NVFP4 MMA')
     if weight_layout in ('gate_up_interleaved', 'up_gate_block16') and sym_buffer.mma_type not in ('nvfp4xnvfp4', 'fp8xfp8'):
         raise ValueError('Gate/up interleaved weights require NVFP4 or FP8xFP8 MMA')
+    if post_expert_norm_weight is not None and post_expert_norm_weight.dim() == 2:
+        num_experts_per_rank = sym_buffer.num_experts // sym_buffer.group.size()
+        if post_expert_norm_weight.shape != (num_experts_per_rank, sym_buffer.hidden) or post_expert_norm_weight_first:
+            raise ValueError(
+                f'2D per-expert `post_expert_norm_weight` must have shape '
+                f'{(num_experts_per_rank, sym_buffer.hidden)} with post_expert_norm_weight_first=False; '
+                f'got shape={tuple(post_expert_norm_weight.shape)}, weight_first={post_expert_norm_weight_first}'
+            )
     if use_x_scales and sym_buffer.mma_type != 'nvfp4xnvfp4':
         raise ValueError(
             '`use_x_scales` is only supported for `nvfp4xnvfp4`; '
