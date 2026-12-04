@@ -216,6 +216,17 @@ for t in test_mega_gate.py test_locality_domain.py; do
   fi
 done
 
+# The experimental kernels are SM100-only; their tests stay with upstream's under tests/experimental.
+if [ "${ARCH_MAJOR}" -eq 10 ]; then
+  for t in test_sm100_bf16_gemm_nt_with_swiglu_n5632_k1024.py \
+           test_sm100_bf16_gemm_nt_with_add_norm_n1024_k2816.py \
+           test_sm100_bf16_gemm_nt_with_bias_add_norm_n1024_k1024.py \
+           test_sm100_fp8_gemm_nt_segmented_k256.py \
+           test_bf16_newton_schulz.py; do
+    SINGLE_GPU_JOBS+=("../../tests/experimental/${t}")
+  done
+fi
+
 if [ "${ARCH_MAJOR}" -eq 9 ] || [ "${ARCH_MAJOR}" -eq 10 ]; then
   SINGLE_GPU_JOBS+=("test_mega_mhc.py")
 fi
