@@ -343,13 +343,14 @@ static std::tuple<int, int, int> get_block_mn_config_sm90_fused(
     const int& num_ranks, const int& num_experts, const int& num_experts_per_rank,
     const int& num_tokens, const int& num_topk,
     const int& hidden, const int& intermediate_hidden, const int& l2_act_sf_gran_k,
-    const bool& mxfp4_weights = false, const bool& mxfp4_tiled = false) {
+    const bool& mxfp4_weights = false, const bool& mxfp4_tiled = false,
+    const bool& mxfp4_preexpanded = false) {
     // MXFP4 weights run the routed split-N tile (BLOCK_M 64 x BLOCK_N 256 over two math warpgroups, each decoding its own 128 B
     // rows) or, for tiled weights at large token counts, the split-M 128 x 256 tile (kernel kMXFP4Weights static_assert)
     if (mxfp4_weights) {
         DG_HOST_ASSERT((2 * intermediate_hidden) % 512 == 0 and hidden % 512 == 0 and
                        "SM90 fused MXFP4 MegaMoE needs hidden and 2 x intermediate_hidden to be multiples of 512 (256-wide tile)");
-        if (use_mxfp4_split_m_sm90_fused(num_tokens, l2_act_sf_gran_k, mxfp4_tiled))
+        if (mxfp4_preexpanded or use_mxfp4_split_m_sm90_fused(num_tokens, l2_act_sf_gran_k, mxfp4_tiled))
             return {128, 256, 256};
         return {64, 256, 256};
     }
@@ -557,11 +558,11 @@ static MegaMoESM90FusedConfig get_mega_moe_config_sm90_fused(
     // caller hint for the MXFP4 small-B split-K instance (see split_k_max_tokens below)
     const bool& split_k_hint = false,
     const bool& mxfp4_preexpanded = false) {
-    // Reuse needs the split-M tile on every rank, including ranks with few or no local tokens.
-    const int tile_tokens = mxfp4_preexpanded ? sm90_fused_rule_tokens_per_rank(num_tokens, num_tokens_bound) : num_tokens;
+    // The preexpanded layout requires split-M, independently of the local token count.
     const auto [block_m, block_n, num_epilogue_threads] = get_block_mn_config_sm90_fused(
         num_ranks, num_experts, num_experts_per_rank,
-        tile_tokens, num_topk, hidden, intermediate_hidden, l2_act_sf_gran_k, mxfp4_weights, mxfp4_tiled);
+        num_tokens, num_topk, hidden, intermediate_hidden, l2_act_sf_gran_k,
+        mxfp4_weights, mxfp4_tiled, mxfp4_preexpanded);
     // MXFP4 split-M tile: shared-memory decode (mode 3) into two shared expanded tiles, no swapAB
     const bool mxfp4_split_m = mxfp4_weights and block_m == 128;
     const int l2_lag_encoded = l2_lag_encoded_in >= 0 ? l2_lag_encoded_in : 0;
@@ -660,7 +661,11 @@ static MegaMoESM90FusedConfig get_mega_moe_config_sm90_fused(
 
     // Early combine (kernel kEarlyCombineMode 1) is selected from hidden >= 512 x topk (the staging bound of the original dispatch-warp
     // receiver, kept as the selection threshold)
-    const int early_combine_fits_smem = hidden >= 512 * num_topk ? 1 : 0;
+    const int num_combine_warps = num_epilogue_threads / 32;
+    const int num_ec_token_stripes = ceil_div(num_max_tokens_per_rank, num_sms * num_combine_warps);
+    const int num_ec_claim_words = ceil_div(num_ec_token_stripes * num_combine_warps, 32);
+    const bool early_combine_fits_smem = hidden >= 512 * num_topk and
+        num_ec_token_stripes <= 32 and 32 + num_ec_claim_words * 4 <= 64;
     const int num_task_pool_tokens = num_max_pool_tokens;
     DG_HOST_ASSERT(num_task_pool_tokens <= num_max_pool_tokens and num_task_pool_tokens % block_m == 0);
     const int tile_table_entries = layout::get_sm90_fused_tile_table_entries_compact<int>(
@@ -680,18 +685,9 @@ static MegaMoESM90FusedConfig get_mega_moe_config_sm90_fused(
         DG_HOST_ASSERT(pull_publish_batch_fits_ring(pull_publish_batch) &&
                        "publish batch too large for the ring: a warp's pending rows could be needed by the ring slot it waits for");
     }
-    auto [num_stages, smem_size] = get_pipeline_config_sm90_fused(
-        SM90ArchSpec::smem_capacity,
-        num_experts, hidden, intermediate_hidden,
-        block_m, block_n, block_k,
-        num_dispatch_threads / 32, num_epilogue_threads / 32,
-        /*half_l2_cd=*/false,
-        0, tile_table_entries, l2_act_sf_gran_k, early_combine_fits_smem != 0, pull_publish_batch, mxfp4_weights,
-        mxfp4_expanded_buffers, mxfp4_preexpanded);
-
     const bool split_phase_prefill =
         block_m == 128 and block_n == 256 and hidden >= 4096;
-    bool half_l2_cd = false;
+    bool half_l2_cd = split_m2;
     int l2_cd_passes = 0;
     int l2_stage_mode = 0;
     if (split_m2) {
@@ -700,18 +696,16 @@ static MegaMoESM90FusedConfig get_mega_moe_config_sm90_fused(
             get_weight_sf_floats_per_warpgroup_sm90_fused(hidden, intermediate_hidden, block_n) * static_cast<int>(sizeof(float));
         l2_stage_mode = weight_sf_slot_bytes >= kSm90FusedStmatrixJunkSlotBytes ? 4 : 2;
         l2_cd_passes = l2_stage_mode != 0 ? 4 : 2;
-        const auto [ns_half, sz_half] = get_pipeline_config_sm90_fused(
-            SM90ArchSpec::smem_capacity,
-            num_experts, hidden, intermediate_hidden,
-            block_m, block_n, block_k,
-            num_dispatch_threads / 32, num_epilogue_threads / 32,
-            /*half_l2_cd=*/true,
-            l2_cd_passes, tile_table_entries, l2_act_sf_gran_k, early_combine_fits_smem != 0, pull_publish_batch,
-            mxfp4_weights, mxfp4_expanded_buffers, mxfp4_preexpanded);
-        half_l2_cd = true;
-        num_stages = ns_half;
-        smem_size = sz_half;
-    } else if (split_phase_prefill and num_stages < 3 and not mxfp4_weights) {
+    }
+    auto [num_stages, smem_size] = get_pipeline_config_sm90_fused(
+        SM90ArchSpec::smem_capacity,
+        num_experts, hidden, intermediate_hidden,
+        block_m, block_n, block_k,
+        num_dispatch_threads / 32, num_epilogue_threads / 32,
+        half_l2_cd, l2_cd_passes, tile_table_entries, l2_act_sf_gran_k,
+        early_combine_fits_smem, pull_publish_batch, mxfp4_weights,
+        mxfp4_expanded_buffers, mxfp4_preexpanded);
+    if (not split_m2 and split_phase_prefill and num_stages < 3 and not mxfp4_weights) {
         const auto [ns_half, sz_half] = get_pipeline_config_sm90_fused(
             SM90ArchSpec::smem_capacity,
             num_experts, hidden, intermediate_hidden,
@@ -732,6 +726,10 @@ static MegaMoESM90FusedConfig get_mega_moe_config_sm90_fused(
     const int early_combine = (early_combine_fits_smem != 0 and
                                hidden / block_k > num_stages and
                                intermediate_hidden / block_k > num_stages) ? 1 : 0;
+    const auto split_k_half_fits = [&](const int& num_k_blocks) {
+        const int half1 = 2 * (num_k_blocks * kSm90FusedSplitKHalf1Sixteenths / 32);
+        return std::min(half1, num_k_blocks - half1) > num_stages;
+    };
 
     // MXFP4 small-B split-K (notes §52): compiled only on the caller's hint (`split_k`: a decode step of one global token, where a rank
     // typically holds <= 2 experts) on the register-A swap kernel with a wave schedule. The kernel decides per launch from the recv counts
@@ -741,6 +739,8 @@ static MegaMoESM90FusedConfig get_mega_moe_config_sm90_fused(
     const int split_k_max_tokens = (split_k_hint and mxfp4_tiled and mxfp4_swap_ab and
                                     mxfp4_decode_mode >= 4 and l2_lag_units == 0 and cluster_size == 1 and num_epilogue_threads == 256 and
                                     (hidden / block_k) % 2 == 0 and (intermediate_hidden / block_k) % 2 == 0 and
+                                    (not early_combine or (split_k_half_fits(hidden / block_k) and
+                                                         split_k_half_fits(intermediate_hidden / block_k))) and
                                     // both halves of two experts' L1 tiles fit the grid: one-expert-only splitting (Pro: 2 x 24 L1 n-blocks per
                                     // m-block, 78 SMs) almost never triggers and the instance still pays the code (Pro B=1 +1.3 us, notes §52)
                                     4 * ((2 * intermediate_hidden) / block_n) <= num_sms) ? 32 : 0;

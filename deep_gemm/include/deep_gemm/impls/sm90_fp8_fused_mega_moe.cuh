@@ -80,7 +80,7 @@ template <
     bool kL2ArrivalCounter,
     bool kL2EpilogueRequiresFullSync,
     bool kHalfL2CD = false,
-    // 2-CTA cluster with TMA multicast on A
+    // 2-CTA cluster with TMA multicast (selected by kMulticastOnB)
     uint32_t kClusterSize = 1,
     bool kMulticastOnB = false,
     // L2-lag interleaved schedule (scheduler/sm90_fused_mega_moe.cuh); 0 = wave schedule
@@ -912,8 +912,6 @@ sm90_fp8_fused_mega_moe_impl(void* y,
             }
         }
         ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
-        if (sm_idx == 0)
-
         {
             // SM0 publishes "my counts for you are stored" to every rank (release: cumulative over this CTA's stores
             // through the barrier above and over every CTA's pass-2 slot stores through the routing grid sync); then every CTA
@@ -4802,8 +4800,11 @@ sm90_fp8_fused_mega_moe_impl(void* y,
             // before any warp's post / grab
             if constexpr (not kEarlyCombine)
                 sync_tile_math();
-            if (epilogue_warp_idx < kNumCombineWarps and lane_idx < kNumECTokenStripes)
-                ptx::st_shared(wl_words + 1 + epilogue_warp_idx * kNumECTokenStripes + lane_idx, 0xffffffffu);
+            if (epilogue_warp_idx < kNumCombineWarps) {
+                #pragma unroll
+                for (uint32_t j = lane_idx; j < kNumECTokenStripes; j += 32)
+                    ptx::st_shared(wl_words + 1 + epilogue_warp_idx * kNumECTokenStripes + j, 0xffffffffu);
+            }
             if (epilogue_thread_idx == 0)
                 ptx::st_shared(wl_words, 0u);
         }
@@ -4941,13 +4942,14 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                              "dynamic sliced combine: hidden slices of a multiple of 512 bytes");
             DG_STATIC_ASSERT(kNumTopk * kSliceBytes <= kNumChunkBytes, "the slot slices of one item fit the warp's stage-0 buffer");
             const auto wl_entries = wl_words + 1;
-            if (lane_idx < kNumECTokenStripes) {
-                const uint32_t token_idx = combine_token_of(lane_idx, epilogue_warp_idx);
+            #pragma unroll
+            for (uint32_t j = lane_idx; j < kNumECTokenStripes; j += 32) {
+                const uint32_t token_idx = combine_token_of(j, epilogue_warp_idx);
                 bool pending = token_idx < num_tokens;
                 if constexpr (kEarlyCombine) {
-                    pending = pending and not ((ec_wait_done >> lane_idx) & 1u);
+                    pending = pending and not ((ec_wait_done >> j) & 1u);
                 }
-                ptx::st_shared(wl_entries + epilogue_warp_idx * kNumECTokenStripes + lane_idx, pending ? token_idx : 0xfffffffeu);
+                ptx::st_shared(wl_entries + epilogue_warp_idx * kNumECTokenStripes + j, pending ? token_idx : 0xfffffffeu);
             }
             __syncwarp();
             const auto sl_load_buffer = [&](const uint32_t& s) { return math::advance_ptr<uint4>(combine_load_buffer[0], s * kSliceBytes); };

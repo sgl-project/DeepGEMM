@@ -186,6 +186,11 @@ def run_case(name, m, fm, args, rank, nr, group, seed):
         return ok
 
     outs = []
+    vary_routes = args.graph and args.reuse == 'mask' and args.repeat > 1
+    routes = [topk_idx]
+    if vary_routes:
+        shift = epr if nr > 1 else topk
+        routes.append(torch.where(topk_idx >= 0, (topk_idx + shift) % num_experts, topk_idx))
     if args.graph:
         y = torch.empty(m, hidden, dtype=torch.bfloat16, device='cuda')
         launch(y, None)
@@ -193,7 +198,12 @@ def run_case(name, m, fm, args, rank, nr, group, seed):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             launch(y, stats)
-        for _ in range(args.repeat):
+        for i in range(args.repeat):
+            buf.topk_idx[:m].copy_(routes[i % len(routes)])
+            y.fill_(float('nan'))
+            if mask is not None:
+                for expanded_weight in expanded:
+                    expanded_weight.view(torch.uint8).fill_(0x7f)
             graph.replay()
             outs.append(y.clone())
         torch.cuda.synchronize()
@@ -204,17 +214,24 @@ def run_case(name, m, fm, args, rank, nr, group, seed):
             torch.cuda.synchronize()
             outs.append(y)
 
-    y_ref = reference(x_fp8, x_sf, topk_idx, topk_w, ref_l1, ref_l2, rank, nr, group, num_experts, hidden, ih, args.clamp, gran)
-    error = outs[0].float() - y_ref.float()
-    max_abs = error.abs().max().item() if m > 0 else 0.0
-    relative_l2 = (error.norm() / y_ref.float().norm().clamp_min(1e-20)).item()
-    diff = calc_diff(outs[0], y_ref) if m > 0 and y_ref.abs().sum() > 0 else float((outs[0].float() - y_ref.float()).abs().max()) if m > 0 else 0.0
-    bitwise = all(torch.equal(outs[0], o) for o in outs[1:])
+    refs = [reference(x_fp8, x_sf, route, topk_w, ref_l1, ref_l2, rank, nr, group,
+                      num_experts, hidden, ih, args.clamp, gran) for route in routes]
+    errors = [out.float() - refs[i % len(refs)].float() for i, out in enumerate(outs)]
+    max_abs = max(error.abs().max().item() for error in errors) if m > 0 else 0.0
+    relative_l2 = max((error.norm() / refs[i % len(refs)].float().norm().clamp_min(1e-20)).item()
+                      for i, error in enumerate(errors))
+    diff = max(calc_diff(out, refs[i % len(refs)]) if m > 0 and refs[i % len(refs)].abs().sum() > 0
+               else (error.abs().max().item() if m > 0 else 0.0)
+               for i, (out, error) in enumerate(zip(outs, errors)))
+    bitwise = all(torch.equal(outs[i % len(routes)], out) for i, out in enumerate(outs))
     nan = any(bool(torch.isnan(o).any()) for o in outs)
     finite = all(bool(torch.isfinite(o).all()) for o in outs)
-    # recv stats: every launch counts this rank's received routes
-    gi = topk_idx if nr == 1 else uneven_all_gather(topk_idx, group=group)
-    exp_stats = torch.bincount(gi[gi >= 0].long(), minlength=num_experts)[rank * epr:(rank + 1) * epr].int() * args.repeat
+    # Each route variant is replayed ceil/floor(repeat / 2) times when inputs alternate.
+    exp_stats = torch.zeros_like(stats)
+    for i, route in enumerate(routes):
+        gi = route if nr == 1 else uneven_all_gather(route, group=group)
+        replays = (args.repeat + len(routes) - 1 - i) // len(routes)
+        exp_stats += torch.bincount(gi[gi >= 0].long(), minlength=num_experts)[rank * epr:(rank + 1) * epr].int() * replays
     stats_ok = torch.equal(stats, exp_stats)
     ok = diff < args.tol and bitwise and finite and stats_ok
     f = torch.tensor([0 if ok else 1], device='cuda'); dist.all_reduce(f, op=dist.ReduceOp.MAX, group=group)
@@ -233,19 +250,29 @@ def worker(local_rank, nlr, args):
     fails = []
     if args.shape_boundaries:
         cases = (
-            (1024, 512, 4, 'SM90 MXFP4 register-A requires'),
-            (1024, 2048, 6, 'SM90 MXFP4 decode combine requires'),
-            (1024, 2048, 4, None),
-            (1536, 1024, 6, None),
+            dict(hidden=1024, ih=512, topk=4, expect_error='SM90 MXFP4 register-A requires'),
+            dict(hidden=1024, ih=2048, topk=6, expect_error='SM90 MXFP4 decode combine requires'),
+            dict(hidden=1024, ih=2048, topk=4),
+            dict(hidden=1536, ih=1024, topk=6),
+            dict(hidden=4096, ih=1024, topk=6, split_k=True, m=[1]),
+            dict(hidden=4096, ih=2048, topk=6, capacity=20480, sms=78),
+            dict(hidden=8192, ih=2048, topk=6, m=[1024], capacity=131072),
+            # Each combine warp must publish more than one stripe per lane.
+            dict(hidden=4096, ih=1024, topk=1, experts_per_rank=8, layout='row',
+                 m=[deep_gemm.get_num_sms() * 8 * 32 + 128]),
         )
-        for hidden, ih, topk, expected in cases:
+        default_sms = deep_gemm.get_num_sms()
+        for index, overrides in enumerate(cases):
             case_args = argparse.Namespace(**vars(args))
-            case_args.hidden, case_args.ih, case_args.topk = hidden, ih, topk
-            case_args.expect_error = expected
+            case_args.expect_error = None
             case_args.bound, case_args.graph = True, True
-            name = f'mxfp4.boundary.h{hidden}.i{ih}.topk{topk}'
-            if not run_case(name, 64, 1, case_args, rank, nr, group, seed=448):
+            case_args.m = [64]
+            vars(case_args).update(overrides)
+            deep_gemm.set_num_sms(case_args.sms or default_sms)
+            name = f'mxfp4.boundary.{index}.h{case_args.hidden}.i{case_args.ih}'
+            if not run_case(name, case_args.m[0], 1, case_args, rank, nr, group, seed=448):
                 fails.append(name)
+        deep_gemm.set_num_sms(default_sms)
         total = len(cases)
     else:
         for m in args.m:
@@ -288,11 +315,11 @@ if __name__ == '__main__':
     p.add_argument('--bound', action='store_true')
     p.add_argument('--uneven', action='store_true', help='Use per-rank token counts M, M/4, 1, 0 for four-rank weight-reuse regression')
     p.add_argument('--expect-error', help='Require a RuntimeError containing this message at launch')
-    p.add_argument('--shape-boundaries', action='store_true', help='Run the four single-rank launch-shape boundary cases')
+    p.add_argument('--shape-boundaries', action='store_true', help='Run single-rank launch-shape boundary cases')
     a = p.parse_args()
     if a.uneven and (not a.bound or a.np != 4 or a.layout != 'tiled' or
-                     a.reuse == 'none' or min(a.m) <= 256):
-        p.error('--uneven requires --bound, --np 4, --layout tiled, --reuse full/mask and M > 256')
+                     a.reuse == 'none' or min(a.m) < 1):
+        p.error('--uneven requires --bound, --np 4, --layout tiled, --reuse full/mask and positive M')
     if a.shape_boundaries and (a.np != 1 or a.reuse != 'none' or a.layout != 'tiled' or a.uneven or a.split_k):
         p.error('--shape-boundaries requires --np 1, --layout tiled and no reuse, uneven or split-K mode')
     torch.multiprocessing.spawn(worker, args=(a.np, a), nprocs=a.np)
