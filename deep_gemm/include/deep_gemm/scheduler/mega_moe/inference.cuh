@@ -164,6 +164,12 @@ struct L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K, L1_OUT_BLOCK_N, true> {
         ptx::red_xor_rel(mask_ptr, 1ull << n_block_idx);
     }
 
+    // Non-blocking release: toggling the bit of generation `generation_idx` is +bit (even) or -bit (odd)
+    CUTLASS_DEVICE static void arrive_async(const uint64_t* mask_ptr, const uint32_t& n_block_idx, const uint32_t& generation_idx) {
+        const uint64_t bit = 1ull << n_block_idx;
+        ptx::red_async_add_rel_gpu(mask_ptr, generation_idx & 1 ? 0ull - bit : bit);
+    }
+
     // Re-read the mask only when the K block is not fed yet
     CUTLASS_DEVICE void wait(const uint32_t& k_block_idx) {
         const auto k_block_mask = ((1ull << kNumL1BlockNsPerL2KBlock) - 1) << (k_block_idx * kNumL1BlockNsPerL2KBlock);
@@ -194,6 +200,10 @@ struct L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K, L1_OUT_BLOCK_N, false> {
 
     CUTLASS_DEVICE static void arrive(const uint64_t* count_ptr, const uint32_t&) {
         ptx::red_add_rel(count_ptr, uint64_t{1});
+    }
+
+    CUTLASS_DEVICE static void arrive_async(const uint64_t* count_ptr, const uint32_t&, const uint32_t&) {
+        ptx::red_async_add_rel_gpu(count_ptr, uint64_t{1});
     }
 
     CUTLASS_DEVICE void wait(const uint32_t&) {

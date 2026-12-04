@@ -388,7 +388,7 @@ static void __instantiate_kernel() {{
         {}, {},
         {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, {}, {}, {}, {},
-        {}, {}, {}, {}
+        {}, {}, {}, {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -431,7 +431,8 @@ static void __instantiate_kernel() {{
     combine_epilogue.residual != nullptr ? "true" : "false",
     combine_epilogue.extra_residual != nullptr ? "true" : "false",
     combine_epilogue.residual_out != nullptr ? "true" : "false",
-    y.scalar_type() == torch::kFloat8_e4m3fn ? "true" : "false"));
+    y.scalar_type() == torch::kFloat8_e4m3fn ? "true" : "false",
+    config.use_async_l2_release ? "true" : "false"));
     // Launch
     launch_with_shared_memory_mode(
         get_smem_mode_for_mega_moe(config.smem_size), kernel, {

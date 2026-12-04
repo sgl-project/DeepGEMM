@@ -460,6 +460,11 @@ CUTLASS_DEVICE void red_or_rel_sys(const uint64_t* ptr, const uint64_t& value) {
     asm volatile("red.release.sys.global.or.b64 [%0], %1;" :: "l"(ptr), "l"(value));
 }
 
+// Release reduction the memory system orders: the issuing thread does not wait for its pending stores
+CUTLASS_DEVICE void red_async_add_rel_gpu(const uint64_t* ptr, const uint64_t& value) {
+    asm volatile("red.async.release.gpu.global.add.u64 [%0], %1;" :: "l"(ptr), "l"(value) : "memory");
+}
+
 CUTLASS_DEVICE void red_or_rel_gpu(uint64_t* ptr, const uint64_t& value) {
     asm volatile("red.release.gpu.global.or.b64 [%0], %1;" :: "l"(ptr), "l"(value));
 }
