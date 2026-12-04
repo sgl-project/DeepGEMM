@@ -220,6 +220,8 @@ template <
     bool kIsOutputFP32 = false,
     bool kPostNormPerExpertWeight = false,
     bool kWithResidual = false,
+    bool kWithExtraResidual = false,
+    bool kWriteResidualOut = false,
     bool kIsOutputMXFP8 = false,
     bool kHasShared = (kNumSharedExperts > 0),
     bool kIsGated = is_gated_activation(kActivation),
@@ -669,6 +671,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     DG_STATIC_ASSERT(not kWithResidual or not kBroadcastY, "Residual add does not support broadcast `y`");
     DG_STATIC_ASSERT(not kWithResidual or not kIsOutputFP32, "Residual add does not support FP32 `y`");
     DG_STATIC_ASSERT(not kWithResidual or not kUseFp8Combine, "Residual add requires BF16 combine");
+    DG_STATIC_ASSERT(not kWithExtraResidual or kWithResidual, "`extra_residual` requires `residual`");
+    DG_STATIC_ASSERT(not kWriteResidualOut or kWithResidual, "`residual_out` requires `residual`");
 
     // NVLink barrier tags
     constexpr uint32_t kAfterWorkspaceCleanBarrierTag = 1;
@@ -3176,7 +3180,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             static_cast<uint64_t>(token_idx) * kNumHiddenBytes + chunk * kNumChunkBytes;
                         ptx::prefetch_bulk_l2(
                             reinterpret_cast<const uint8_t*>(combine_epilogue.residual) + res_byte_offset, kNumChunkBytes);
-                        if (combine_epilogue.extra_residual != nullptr) {
+                        if constexpr (kWithExtraResidual) {
                             ptx::prefetch_bulk_l2(
                                 reinterpret_cast<const uint8_t*>(combine_epilogue.extra_residual) + res_byte_offset, kNumChunkBytes);
                         }
@@ -3317,22 +3321,20 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 if constexpr (kWithResidual) {
                     const uint64_t res_byte_offset =
                         static_cast<uint64_t>(token_idx) * kNumHiddenBytes + chunk * kNumChunkBytes;
-                    const bool has_extra_residual = combine_epilogue.extra_residual != nullptr;
-                    const bool write_residual_out = combine_epilogue.residual_out != nullptr;
                     const auto res_chunk_ptr =
                         reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(combine_epilogue.residual) + res_byte_offset);
-                    const auto extra_chunk_ptr = has_extra_residual ?
+                    const auto extra_chunk_ptr = kWithExtraResidual ?
                         reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(combine_epilogue.extra_residual) + res_byte_offset) : nullptr;
-                    const auto res_out_chunk_ptr = write_residual_out ?
+                    const auto res_out_chunk_ptr = kWriteResidualOut ?
                         math::advance_ptr<uint4>(combine_epilogue.residual_out, res_byte_offset) : nullptr;
                     #pragma unroll
                     for (uint32_t j = 0; j < kNumUint4PerLane; ++ j) {
                         const uint32_t vec_idx = j * 32 + lane_idx;
-                        const uint4 res_u4 = write_residual_out ? res_chunk_ptr[vec_idx] : __ldg(res_chunk_ptr + vec_idx);
+                        const uint4 res_u4 = __ldg(res_chunk_ptr + vec_idx);
                         const auto res_bf16 = reinterpret_cast<const nv_bfloat162*>(&res_u4);
                         uint4 extra_u4;
                         const nv_bfloat162* extra_bf16 = nullptr;
-                        if (has_extra_residual) {
+                        if constexpr (kWithExtraResidual) {
                             extra_u4 = __ldg(extra_chunk_ptr + vec_idx);
                             extra_bf16 = reinterpret_cast<const nv_bfloat162*>(&extra_u4);
                         }
@@ -3342,18 +3344,18 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l) {
                             auto& acc = reduced[j * kNumElemsPerUint4 + l];
                             acc = ptx::cvt_bf16x2_to_fp32x2(__float22bfloat162_rn(acc));
-                            if (has_extra_residual) {
+                            if constexpr (kWithExtraResidual) {
                                 const float2 extra_f2 = ptx::cvt_bf16x2_to_fp32x2(extra_bf16[l]);
                                 acc = ptx::cvt_bf16x2_to_fp32x2(__float22bfloat162_rn(__fadd2_rn(acc, extra_f2)));
                             }
                             const float2 res_f2 = ptx::cvt_bf16x2_to_fp32x2(res_bf16[l]);
                             acc = __fadd2_rn(acc, res_f2);
-                            if (write_residual_out)
+                            if constexpr (kWriteResidualOut)
                                 res_out_bf16[l] = __float22bfloat162_rn(acc);
                             if constexpr (kWithRMSNorm)
                                 sum_sq_acc[l] = __ffma2_rn(acc, acc, sum_sq_acc[l]);
                         }
-                        if (write_residual_out)
+                        if constexpr (kWriteResidualOut)
                             ptx::st_evict_first(res_out_chunk_ptr + vec_idx, res_out_u4);
                     }
                 }

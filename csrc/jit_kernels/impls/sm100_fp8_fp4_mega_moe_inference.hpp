@@ -388,7 +388,7 @@ static void __instantiate_kernel() {{
         {}, {},
         {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, {}, {}, {},
-        {}, {}
+        {}, {}, {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -428,6 +428,8 @@ static void __instantiate_kernel() {{
     y.scalar_type() == torch::kFloat ? "true" : "false",
     post_norm_per_expert_weight ? "true" : "false",
     combine_epilogue.residual != nullptr ? "true" : "false",
+    combine_epilogue.extra_residual != nullptr ? "true" : "false",
+    combine_epilogue.residual_out != nullptr ? "true" : "false",
     y.scalar_type() == torch::kFloat8_e4m3fn ? "true" : "false"));
     // Launch
     launch_with_shared_memory_mode(
