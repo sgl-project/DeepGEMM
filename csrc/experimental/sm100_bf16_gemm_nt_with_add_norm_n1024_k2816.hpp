@@ -4,7 +4,7 @@
 #include <format>
 #include <optional>
 
-#include <torch/python.h>
+#include <torch/torch.h>
 
 #include "../runtime/runtime.hpp"
 #include "../utils/exception.hpp"

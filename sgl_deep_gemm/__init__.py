@@ -521,6 +521,9 @@ from .locality_domain import (
     destroy_localizer,
 )
 
+# Experimental kernels
+from . import experimental
+
 # Some utils
 from . import testing
 from . import utils

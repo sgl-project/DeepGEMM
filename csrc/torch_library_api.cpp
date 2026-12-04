@@ -17,6 +17,7 @@
 
 #include "apis/attention.hpp"
 #include "apis/einsum.hpp"
+#include "apis/experimental.hpp"
 #include "apis/hyperconnection.hpp"
 #include "apis/gemm.hpp"
 #include "apis/layout.hpp"
@@ -749,6 +750,47 @@ std::tuple<Tensor, Tensor> dg_bf16_mega_gate(const Tensor& x, const Tensor& weig
         logical_count, unmapped_topk_idx, force_random, out);
 }
 
+// ---------------------------------------------------------------------------
+// Experimental
+// ---------------------------------------------------------------------------
+void dg_fp8_gemm_nt_segmented_k256(const Tensor& a, const Tensor& a_sf, const Tensor& b, const Tensor& b_sf,
+                                   const Tensor& d) {
+    experimental::fp8_gemm_nt_segmented_k256({a, a_sf}, {b, b_sf}, d);
+}
+
+void dg_bf16_gemm_nt_with_swiglu_n5632_k1024(const Tensor& a, const Tensor& b, const Tensor& d) {
+    experimental::bf16_gemm_nt_with_swiglu_n5632_k1024(a, b, d);
+}
+
+void dg_bf16_gemm_nt_with_add_norm_n1024_k2816(const Tensor& a, const Tensor& b, const Tensor& gamma,
+                                               const Tensor& residual, const Tensor& d) {
+    experimental::bf16_gemm_nt_with_add_norm_n1024_k2816(a, b, gamma, residual, d);
+}
+
+void dg_bf16_gemm_nt_with_bias_add_norm_n1024_k1024(const Tensor& a, const Tensor& b, const Tensor& bias,
+                                                    const Tensor& gamma, const Tensor& residual, const Tensor& d) {
+    experimental::bf16_gemm_nt_with_bias_add_norm_n1024_k1024(a, b, bias, gamma, residual, d);
+}
+
+void dg_batched_bf16_newton_schulz(const Tensor& x, const Tensor& out, double a, double b, double c) {
+    experimental::batched_bf16_newton_schulz(x, out, static_cast<float>(a), static_cast<float>(b),
+                                             static_cast<float>(c));
+}
+
+void dg_v41f_qkv_lora(const Tensor& x, const Tensor& x_sf, const Tensor& qkv_weight, const Tensor& qkv_weight_sf,
+                      const Tensor& q_b_weight, const Tensor& q_b_weight_sf, const Tensor& q_norm_weight,
+                      const Tensor& kv_norm_weight, const Tensor& positions, const Tensor& cos_sin,
+                      const Tensor& slots, const Tensor& q, const Tensor& cache, double eps) {
+    experimental::v41f_qkv_lora({x, x_sf}, {qkv_weight, qkv_weight_sf}, {q_b_weight, q_b_weight_sf},
+                                q_norm_weight, kv_norm_weight, positions, cos_sin, slots, q, cache,
+                                static_cast<float>(eps));
+}
+
+void dg_v41f_wv_o_proj(const Tensor& x, const Tensor& x_sf, const Tensor& wv_weight, const Tensor& wv_weight_sf,
+                       const Tensor& o_weight, const Tensor& o_weight_sf, const Tensor& y) {
+    experimental::v41f_wv_o_proj({x, x_sf}, {wv_weight, wv_weight_sf}, {o_weight, o_weight_sf}, y);
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -927,6 +969,20 @@ TORCH_LIBRARY(deep_gemm, m) {
           "float routed_scaling_factor, int ep_rank, str scoring_func, Tensor? mask, Tensor? bias, Tensor? image_bias, "
           "Tensor? image_token_mask, Tensor? fix_routing_mask, Tensor? to_physical_map, Tensor? logical_count, "
           "Tensor(a!)? unmapped_topk_idx, Tensor? force_random, Tensor(b!)? out_idx, Tensor(c!)? out_weights) -> (Tensor, Tensor)");
+
+    // Experimental
+    m.def("fp8_gemm_nt_segmented_k256(Tensor a, Tensor a_sf, Tensor b, Tensor b_sf, Tensor(a!) d) -> ()");
+    m.def("bf16_gemm_nt_with_swiglu_n5632_k1024(Tensor a, Tensor b, Tensor(a!) d) -> ()");
+    m.def("bf16_gemm_nt_with_add_norm_n1024_k2816(Tensor a, Tensor b, Tensor gamma, Tensor(a!) residual, "
+          "Tensor(b!) d) -> ()");
+    m.def("bf16_gemm_nt_with_bias_add_norm_n1024_k1024(Tensor a, Tensor b, Tensor bias, Tensor gamma, "
+          "Tensor(a!) residual, Tensor(b!) d) -> ()");
+    m.def("batched_bf16_newton_schulz(Tensor x, Tensor(a!) out, float a, float b, float c) -> ()");
+    m.def("v41f_qkv_lora(Tensor x, Tensor x_sf, Tensor qkv_weight, Tensor qkv_weight_sf, Tensor q_b_weight, "
+          "Tensor q_b_weight_sf, Tensor q_norm_weight, Tensor kv_norm_weight, Tensor positions, Tensor cos_sin, "
+          "Tensor slots, Tensor(a!) q, Tensor(b!) cache, float eps) -> ()");
+    m.def("v41f_wv_o_proj(Tensor x, Tensor x_sf, Tensor wv_weight, Tensor wv_weight_sf, Tensor o_weight, "
+          "Tensor o_weight_sf, Tensor(a!) y) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(deep_gemm, CUDA, m) {
@@ -993,4 +1049,12 @@ TORCH_LIBRARY_IMPL(deep_gemm, CUDA, m) {
 
     m.impl("mega_mhc", &dg_mega_mhc);
     m.impl("bf16_mega_gate", &dg_bf16_mega_gate);
+
+    m.impl("fp8_gemm_nt_segmented_k256", &dg_fp8_gemm_nt_segmented_k256);
+    m.impl("bf16_gemm_nt_with_swiglu_n5632_k1024", &dg_bf16_gemm_nt_with_swiglu_n5632_k1024);
+    m.impl("bf16_gemm_nt_with_add_norm_n1024_k2816", &dg_bf16_gemm_nt_with_add_norm_n1024_k2816);
+    m.impl("bf16_gemm_nt_with_bias_add_norm_n1024_k1024", &dg_bf16_gemm_nt_with_bias_add_norm_n1024_k1024);
+    m.impl("batched_bf16_newton_schulz", &dg_batched_bf16_newton_schulz);
+    m.impl("v41f_qkv_lora", &dg_v41f_qkv_lora);
+    m.impl("v41f_wv_o_proj", &dg_v41f_wv_o_proj);
 }
