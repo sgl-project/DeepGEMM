@@ -297,6 +297,12 @@ CUTLASS_DEVICE uint32_t ld_relaxed_sys(const uint32_t* ptr) {
     return ret;
 }
 
+CUTLASS_DEVICE uint32_t ld_relaxed_gpu(const uint32_t* ptr) {
+    uint32_t ret;
+    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(ret) : "l"(ptr) : "memory");
+    return ret;
+}
+
 CUTLASS_DEVICE void st_global_v2(void* ptr, const uint32_t& x, const uint32_t& y) {
     asm volatile("st.global.v2.u32 [%0], {%1, %2};" :: "l"(ptr), "r"(x), "r"(y) : "memory");
 }

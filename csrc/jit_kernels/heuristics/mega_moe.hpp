@@ -65,6 +65,9 @@ struct MegaMoEConfig {
     MegaMoEMainloop mainloop;
     bool use_simt_pull;
 
+    // L1 tasks claimed one L2 wave ahead of the L2 tasks, no warmup waves (`get_mega_moe_config`)
+    bool use_l1_lead;
+
     // Non-blocking L1 -> L2 readiness release
     bool use_async_l2_release;
 
@@ -85,6 +88,7 @@ struct MegaMoEConfig {
            << ", num_bytes_per_pull=" << config.num_bytes_per_pull << ", num_pull_tokens=" << config.num_pull_tokens
            << ", mainloop=" << to_mainloop_name(config.mainloop)
            << ", use_simt_pull=" << config.use_simt_pull
+           << ", use_l1_lead=" << config.use_l1_lead
            << ", use_async_l2_release=" << config.use_async_l2_release << ")";
         return os;
     }
@@ -494,6 +498,14 @@ static MegaMoEConfig get_mega_moe_config(
         num_pull_tokens = std::clamp(deep_jit::get_env<int>("DG_MEGA_MOE_PULL_TOKENS", 1), 1, 32);
     }
 
+    // L1 lead (>= 192 rows per expert on average): no L1 warmup, L1 claims stay one L2 wave ahead. Needs a full-pool ring;
+    // gated by measured perf (off for hidden > 6144 and on SM100), `DG_MEGA_MOE_L1_LEAD=0/1` overrides
+    const int64_t num_total_tokens = global_num_tokens.value_or(static_cast<int64_t>(num_tokens) * num_ranks);
+    const int l1_lead_env = deep_jit::get_env<int>("DG_MEGA_MOE_L1_LEAD", -1);
+    const bool use_l1_lead = mma_kind == MmaKind::NVFP4 and (l1_lead_env >= 0 ? l1_lead_env != 0 :
+        sm10x_arch != SM10xArch::SM100 and ring_covers_full_pool and hidden <= 6144 and
+        num_total_tokens * num_topk >= int64_t{192} * num_experts);
+
     // Pipeline
     const int min_stages = policy.mainloop == MegaMoEMainloop::SM103UltraK96 ? 3 : 2;
     auto [num_stages, smem_size] = get_pipeline_config_for_mega_moe(
@@ -529,7 +541,7 @@ static MegaMoEConfig get_mega_moe_config(
         num_stages, smem_size,
         num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads,
         num_bytes_per_pull, num_pull_tokens,
-        policy.mainloop, policy.use_simt_pull,
+        policy.mainloop, policy.use_simt_pull, use_l1_lead,
         use_async_l2_release
     };
 

@@ -211,6 +211,8 @@ template <
     MegaMoEMainloop kMainloop = MegaMoEMainloop::Default,
     // SIMT dispatch pull (no SMEM send buffer)
     bool kUseSimtPull = false,
+    // Claim L1 tasks one L2 wave ahead of the L2 tasks, in linear expert order (no LPT swizzle)
+    bool kUseL1Lead = false,
     uint32_t kGranK = get_sf_gran_k(kMmaKind),
     bool kBroadcastY = false,
     uint32_t kNumPullTokens = 1,
@@ -637,7 +639,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         kNumSMs, kNumRanks,
         kNumRingBlocks, kNumLocalityDomains,
         kNumSharedExperts,
-        /*kEnableLPTSwizzle=*/not kHasShared>(
+        /*kEnableLPTSwizzle=*/not kHasShared and not kUseL1Lead,
+        /*kL1Lead=*/kUseL1Lead>(
             workspace,
             shared_storage.task_info_full_barriers,
             shared_storage.task_info_empty_barriers,

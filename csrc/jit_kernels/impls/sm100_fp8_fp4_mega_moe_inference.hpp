@@ -387,7 +387,7 @@ static void __instantiate_kernel() {{
         {}, {}, {}, {}, {},
         {}, {},
         {}, {}, {}, {}, {},
-        {}, {}, {}, {}, {}, {}, {}, {},
+        {}, {}, {}, {}, {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}
     >);
 }};
@@ -421,6 +421,7 @@ static void __instantiate_kernel() {{
     to_weight_layout_name(weight_layout),
     to_mainloop_name(config.mainloop),
     config.use_simt_pull ? "true" : "false",
+    config.use_l1_lead ? "true" : "false",
     config.gran_k,
     broadcast_y ? "true" : "false",
     config.num_pull_tokens,

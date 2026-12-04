@@ -223,6 +223,7 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t kNumRingBlocks, uint32_t kNumLocalityDomains,
           uint32_t kNumSharedExperts = 0,
           bool kEnableLPTSwizzle = false,
+          bool kL1Lead = false,
           uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExpertsPerRank, 32u),
           uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N,
           uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N,
@@ -231,6 +232,8 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
 struct MegaMoEScheduler {
     static constexpr bool kHasShared = kNumSharedExperts > 0;
     static constexpr uint32_t kSwizzleGroupM = (kEnableLPTSwizzle and not kHasShared) ? 4u : 1u;
+    // The L1 lead coverage assumes one M block per L2 chunk
+    DG_STATIC_ASSERT(not (kL1Lead and kEnableLPTSwizzle), "The L1 lead needs the linear expert order");
     static constexpr uint32_t SHARED_L1_SHAPE_N = L1_SHAPE_N * kNumSharedExperts;
     static constexpr uint32_t SHARED_L1_SHAPE_K = L1_SHAPE_K;
     static constexpr uint32_t SHARED_L2_SHAPE_N = L2_SHAPE_N;
@@ -272,6 +275,9 @@ struct MegaMoEScheduler {
     // Per-scheduler warmup waves; all CTA-pair schedulers together form one global wave.
     static constexpr uint32_t kNumSchedL1WavesDone = 0xffffffffu;
     uint32_t num_sched_l1_waves = 0;
+
+    // `kL1Lead` unless L1-first or the ring wraps: no warmup waves, `get_next_task` keeps the L1 claims one L2 wave ahead
+    bool use_l1_lead = false;
 
     // Locality domain affinity. When a queue is drained, we try work stealing to ensure load balancing.
     // But when there are few tasks, we disable work stealing to avoid cross-die latency.
@@ -456,6 +462,11 @@ struct MegaMoEScheduler {
         if (not is_l1_first and num_total_m_blocks <= kNumRingBlocks and num_total_l1_waves > 1 and
                 num_total_l1_waves <= min_l1_warmup_waves + kNumScheduleStages)
             num_sched_l1_waves = cute::max(num_sched_l1_waves, cute::min(kNumScheduleStages + 1, num_total_l1_waves - 1));
+
+        // An L1 task waits for its ring slot's previous M block, so the lead only runs when the ring does not wrap
+        use_l1_lead = kL1Lead and not is_l1_first and num_total_m_blocks <= kNumRingBlocks;
+        if (use_l1_lead)
+            num_sched_l1_waves = 0;
     }
 
     template <uint32_t kNumClusters>
@@ -553,13 +564,48 @@ struct MegaMoEScheduler {
     CUTLASS_DEVICE task_info_t get_next_task() {
         uint32_t m_block_idx, local_n_cluster_idx, domain_idx;
         while (true) {
-            if (num_sched_l1_waves != kNumSchedL1WavesDone and num_sched_l1_waves) {
+            bool want_l1 = num_sched_l1_waves != kNumSchedL1WavesDone and num_sched_l1_waves;
+
+            // L1 lead: claim L2 only if all domains' L1 claims cover the next L2 wave (L2 never waits on an unclaimed L1);
+            // else claim L1, from this domain if short, else from the shortest one
+            uint32_t l1_domain_idx = sm_locality_domain_idx;
+            if (use_l1_lead) {
+                // Decide on one lane, then broadcast `want_l1` (bit 31) | L1 domain in one shuffle
+                constexpr uint32_t kNumLocalL1Clusters = kNumL1Clusters / kNumLocalityDomains;
+                constexpr uint32_t kNumLocalL2Clusters = kNumL2Clusters / kNumLocalityDomains;
+                uint32_t decision = 0;
+                if (ptx::get_lane_idx() == 0) {
+                    uint32_t num_l2_claims = 0, num_min_l1_claims = 0xffffffffu, min_l1_domain_idx = 0, num_own_l1_claims = 0;
+                    // Update the max L2 claims, the min L1 claims with its domain, and this domain's L1 claims
+                    #pragma unroll
+                    for (uint32_t i = 0; i < kNumLocalityDomains; ++ i) {
+                        const uint32_t num_l1_claims = ptx::ld_relaxed_gpu(workspace.get_l1_task_count_ptr() + i);
+                        num_l2_claims = cute::max(num_l2_claims, ptx::ld_relaxed_gpu(workspace.get_l2_task_count_ptr() + i));
+                        num_own_l1_claims = i == sm_locality_domain_idx ? num_l1_claims : num_own_l1_claims;
+                        min_l1_domain_idx = num_l1_claims < num_min_l1_claims ? i : min_l1_domain_idx;
+                        num_min_l1_claims = cute::min(num_min_l1_claims, num_l1_claims);
+                    }
+                    const uint32_t last_l2_m_block = cute::min((num_l2_claims + kNumSMs / 2) / kNumLocalL2Clusters, num_total_m_blocks - 1);
+                    const uint32_t num_required_l1_claims = (last_l2_m_block + 1) * kNumLocalL1Clusters;
+                    decision = (num_min_l1_claims < num_required_l1_claims ? 1u << 31 : 0u) |
+                               (num_own_l1_claims < num_required_l1_claims ? sm_locality_domain_idx : min_l1_domain_idx);
+                }
+                decision = ptx::exchange(decision, 0);
+                want_l1 = decision >> 31;
+                l1_domain_idx = decision & ~(1u << 31);
+            }
+            if (want_l1) {
                 // One local L1 task per scheduler; globally this is one CTA-pair wave.
-                -- num_sched_l1_waves;
+                if (not use_l1_lead)
+                    -- num_sched_l1_waves;
 
                 // No more L1 tasks
-                if (not get_next_task_idx<kNumL1Clusters>(workspace.get_l1_task_count_ptr(), num_total_m_blocks, m_block_idx, local_n_cluster_idx, domain_idx)) {
-                    num_sched_l1_waves = kNumSchedL1WavesDone;
+                if (not (use_l1_lead ?
+                         get_next_task_idx<kNumL1Clusters>(workspace.get_l1_task_count_ptr(), l1_domain_idx, num_total_m_blocks, m_block_idx, local_n_cluster_idx, domain_idx) :
+                         get_next_task_idx<kNumL1Clusters>(workspace.get_l1_task_count_ptr(), num_total_m_blocks, m_block_idx, local_n_cluster_idx, domain_idx))) {
+                    // The L1 lead re-reads the counters: a drained domain covers every L2 M block
+                    if (not use_l1_lead)
+                        num_sched_l1_waves = kNumSchedL1WavesDone;
                     continue;
                 }
 
@@ -569,8 +615,8 @@ struct MegaMoEScheduler {
                 if (not get_next_task_idx<kNumL2Clusters>(workspace.get_l2_task_count_ptr(), num_total_m_blocks, m_block_idx, local_n_cluster_idx, domain_idx))
                     break;
 
-                // The next task should be L1
-                if (num_sched_l1_waves != kNumSchedL1WavesDone)
+                // The next task should be L1 (L1 lead: the counters decide)
+                if (not use_l1_lead and num_sched_l1_waves != kNumSchedL1WavesDone)
                     num_sched_l1_waves = 1;
 
                 // Create task
