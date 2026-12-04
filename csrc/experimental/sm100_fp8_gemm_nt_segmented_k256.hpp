@@ -1,7 +1,7 @@
 #pragma once
 
 #include <format>
-#include <torch/python.h>
+#include <torch/torch.h>
 
 #include "../jit_kernels/heuristics/sm100.hpp"
 #include "../jit_kernels/impls/runtime_utils.hpp"

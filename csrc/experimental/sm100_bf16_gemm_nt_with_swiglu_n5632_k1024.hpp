@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <format>
-#include <torch/python.h>
+#include <torch/torch.h>
 
 #include "../runtime/runtime.hpp"
 #include "../utils/exception.hpp"

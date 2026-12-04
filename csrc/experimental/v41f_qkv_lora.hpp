@@ -7,7 +7,7 @@
 #include <vector>
 
 #include <c10/cuda/CUDAGraphsC10Utils.h>
-#include <torch/python.h>
+#include <torch/torch.h>
 
 #include "../runtime/runtime.hpp"
 #include "../utils/exception.hpp"

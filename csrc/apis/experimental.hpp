@@ -1,6 +1,8 @@
 #pragma once
 
+#ifndef DG_USE_TORCH_LIBRARY
 #include <pybind11/pybind11.h>
+#endif
 
 #include "../experimental/sm100_bf16_gemm_nt_with_add_norm_n1024_k2816.hpp"
 #include "../experimental/sm100_bf16_gemm_nt_with_bias_add_norm_n1024_k1024.hpp"
@@ -13,6 +15,7 @@
 
 namespace deep_gemm::experimental {
 
+#ifndef DG_USE_TORCH_LIBRARY
 static void register_apis(pybind11::module_& m) {
     auto submodule = m.def_submodule("experimental", "Experimental kernels without stability guarantees");
 
@@ -47,5 +50,6 @@ static void register_apis(pybind11::module_& m) {
                   pybind11::arg("x"), pybind11::arg("wv_weight"), pybind11::arg("o_weight"),
                   pybind11::arg("y"));
 }
+#endif
 
 } // namespace deep_gemm::experimental
