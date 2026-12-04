@@ -366,7 +366,7 @@ def _untile_mxfp4_weights_from_sm90(weight: torch.Tensor) -> torch.Tensor:
     return _permute_mxfp4_units_for_sm90(rows, inverse)
 
 
-def transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90(
+def transform_weights_for_fp8_mxfp4_mega_moe_sm90(
     l1_weights: MXFP4CheckpointWeights,
     l2_weights: MXFP4CheckpointWeights,
     l1_weight_scale_2: Optional[torch.Tensor] = None,
@@ -456,7 +456,7 @@ def _validate_processed_mxfp4_kernel_weights(
     if len(l1_weights) != 3 or len(l2_weights) != 3:
         raise ValueError(
             'L1/L2 SM90 MXFP4 weights must be Humming processed triples; '
-            'call transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90 first')
+            'call transform_weights_for_fp8_mxfp4_mega_moe_sm90 first')
 
     def validate_payload(
         weights: MXFP4ProcessedWeights,

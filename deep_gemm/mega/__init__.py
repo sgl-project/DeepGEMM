@@ -21,7 +21,7 @@ from .sm90_fp8_fp4 import (
     expand_mxfp4_mega_moe_weights,
     build_mxfp4_mega_moe_expert_mask,
 )
-from .mxfp4 import transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90
+from .mxfp4 import transform_weights_for_fp8_mxfp4_mega_moe_sm90
 
 
 _MEGA_MOE_ACTIVATIONS = frozenset(('swiglu', 'swigluoai', 'situ', 'powlu_3p5', 'relu2'))

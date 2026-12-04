@@ -343,9 +343,9 @@ else
   done
   run_test test_mega_moe_hopper.py --num-processes "${NPROC}" \
     --accuracy --layers 1 2 3 4 5 --num-correctness-tests 32
-  run_test test_sm90_fp8_fp4.py --np "${NPROC}" --fused --m 1 64
+  run_test test_sm90_fp8_fp4.py --np "${NPROC}" --use-fp8-fp4 --m 1 64
   # Keep the ring small enough to exercise deferred-fill slot waits.
-  run_test test_sm90_fp8_fp4.py --np "$((NPROC < 4 ? NPROC : 4))" --fused --m 64 \
+  run_test test_sm90_fp8_fp4.py --np "$((NPROC < 4 ? NPROC : 4))" --use-fp8-fp4 --m 64 \
     --capacity 1024 --bound --experts-per-rank 72 --experts-per-wave 1
   run_test test_sm90_fp8_mxfp4.py --np "${NPROC}" --m 64 1024 --fm 0 1 --graph --bound
   run_test test_sm90_fp8_mxfp4.py --np 1 --shape-boundaries

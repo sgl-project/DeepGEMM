@@ -18,7 +18,7 @@ class MXFP4WeightContracts(unittest.TestCase):
             else:
                 for layout in ('row', 'tiled'):
                     with self.subTest(layout=layout), self.assertRaisesRegex(ValueError, 'at most 8192'):
-                        mxfp4.transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90(l1, l2, layout=layout)
+                        mxfp4.transform_weights_for_fp8_mxfp4_mega_moe_sm90(l1, l2, layout=layout)
 
     def test_ue8m0_endpoints(self):
         powers = torch.exp2(torch.tensor([-127., -126., -1., 0., 127.]))
@@ -60,8 +60,8 @@ class MXFP4WeightContracts(unittest.TestCase):
     def test_secondary_and_layout_agree(self):
         l1 = (torch.full((1, 512, 256), 0x21, dtype=torch.int8), torch.full((1, 512, 16), 127, dtype=torch.uint8))
         l2 = (torch.full((1, 512, 128), 0x43, dtype=torch.int8), torch.full((1, 512, 8), 127, dtype=torch.uint8))
-        row = mxfp4.transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90(l1, l2)
-        tiled = mxfp4.transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90(l1, l2, torch.tensor([2.]), torch.tensor([4.]), layout='tiled')
+        row = mxfp4.transform_weights_for_fp8_mxfp4_mega_moe_sm90(l1, l2)
+        tiled = mxfp4.transform_weights_for_fp8_mxfp4_mega_moe_sm90(l1, l2, torch.tensor([2.]), torch.tensor([4.]), layout='tiled')
         for i, factor in enumerate((2, 4)):
             self.assertTrue(torch.equal(mxfp4._untile_mxfp4_weights_from_sm90(tiled[i][0]), row[i][0]))
             self.assertTrue(torch.equal(tiled[i][1], row[i][1]))

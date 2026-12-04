@@ -19,7 +19,7 @@ from .. import _C
 from ._buffer import _allocate_symm_buffer
 from .mxfp4 import (
     MXFP4ProcessedWeights as _MXFP4ProcessedWeights,
-    transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90,
+    transform_weights_for_fp8_mxfp4_mega_moe_sm90,
     _validate_processed_mxfp4_kernel_weights,
 )
 
@@ -102,8 +102,8 @@ def fp8_mxfp4_mega_moe(y: torch.Tensor,
 
     ``l1_weights`` / ``l2_weights`` are the processed triples
     ``(packed_e2m1, relative_ue8m0, weight_scale_2)`` returned by
-    :func:`transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90`. The buffer must come from
-    ``get_symm_buffer_for_sm90_mega_moe(..., fused=True)``; the FP8 entry point
+    :func:`transform_weights_for_fp8_mxfp4_mega_moe_sm90`. The buffer must come from
+    ``get_symm_buffer_for_sm90_mega_moe(..., use_fp8_fp4=True)``; the FP8 entry point
     :func:`fp8_mega_moe` is unchanged.
 
     ``preexpanded_weights`` optionally supplies caller-owned FP8 tiles produced
@@ -113,7 +113,7 @@ def fp8_mxfp4_mega_moe(y: torch.Tensor,
     including for small or idle ranks.
     """
     if not isinstance(sym_buffer, SM90FP8FP4SymmBuffer):
-        raise TypeError('fp8_mxfp4_mega_moe requires an SM90FP8FP4SymmBuffer (fused=True)')
+        raise TypeError('fp8_mxfp4_mega_moe requires an SM90FP8FP4SymmBuffer (use_fp8_fp4=True)')
     _validate_processed_mxfp4_kernel_weights(l1_weights, l2_weights)
     expected_local_experts = sym_buffer.num_experts // sym_buffer.group.size()
     expected_l1_shape = (expected_local_experts, 2 * sym_buffer.intermediate_hidden, sym_buffer.hidden // 2)

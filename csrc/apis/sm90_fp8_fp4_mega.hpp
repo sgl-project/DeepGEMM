@@ -292,7 +292,7 @@ static void sm90_fp8_fp4_mega_moe(
 
 // SM90 FP8/FP4 MegaMoE with packed MXFP4 routed weights (opt-in; PR #411 weight format): each weight is the processed triple
 // `(packed E2M1 int8 [E, N, K/2], relative UE8M0 uint8 [E, N, K/32] with physical [E, K/128, N, 4] payload, FP32 secondary [E])`
-// returned by `transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90`. Activations, the symm buffer and the schedule are those of
+// returned by `transform_weights_for_fp8_mxfp4_mega_moe_sm90`. Activations, the symm buffer and the schedule are those of
 // `sm90_fp8_fp4_mega_moe`. Row weights use split-N; tiled weights also support split-M, which preexpanded weights require.
 static void sm90_fp8_mxfp4_mega_moe(
     const torch::Tensor& y,

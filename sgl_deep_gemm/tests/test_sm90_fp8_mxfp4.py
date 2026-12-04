@@ -1,6 +1,6 @@
 """SM90 FP8/FP4 MegaMoE with MXFP4 routed weights: correctness against an independent PyTorch reference.
 
-Weights follow PR #411's contract: per_token_cast_to_fp4(gran_k=32, ue8m0) -> transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90.
+Weights follow PR #411's contract: per_token_cast_to_fp4(gran_k=32, ue8m0) -> transform_weights_for_fp8_mxfp4_mega_moe_sm90.
 The reference dequantizes the *transformed* triple back to logical [gate | up] rows (sign restore, deinterleave, scale layout
 restore, secondary * 2^offset), so it checks the kernel's TMA / decode / scale chain without reusing kernel code.
 """
@@ -126,18 +126,18 @@ def run_case(name, m, fm, args, rank, nr, group, seed):
                             l1q=[v.cpu() for v in l1q], l2q=[v.cpu() for v in l2q],
                             idx=topk_idx.cpu(), weights=topk_w.cpu(),
                             scale2=None if s2 is None else [v.cpu() for v in s2]), fixture)
-    tl1, tl2 = deep_gemm.transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90(
+    tl1, tl2 = deep_gemm.transform_weights_for_fp8_mxfp4_mega_moe_sm90(
         l1q, l2q, *(s2 if s2 is not None else (None, None)), layout=args.layout)
     if args.layout == 'tiled':   # the reference reads the row layout back from the tiled bytes (independent inverse)
         from deep_gemm.mega.mxfp4 import _untile_mxfp4_weights_from_sm90 as untile
         row1, row2 = (untile(tl1[0]),) + tl1[1:], (untile(tl2[0]),) + tl2[1:]
-        tr1, tr2 = deep_gemm.transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90(l1q, l2q, *(s2 if s2 is not None else (None, None)))
+        tr1, tr2 = deep_gemm.transform_weights_for_fp8_mxfp4_mega_moe_sm90(l1q, l2q, *(s2 if s2 is not None else (None, None)))
         assert torch.equal(row1[0], tr1[0]) and torch.equal(row2[0], tr2[0]), 'tiled layout does not round-trip'
     else:
         row1, row2 = tl1, tl2
     ref_l1, ref_l2 = logical_weights(row1, True), logical_weights(row2, False)
 
-    buf_kwargs = dict(fused=True)
+    buf_kwargs = dict(use_fp8_fp4=True)
     if args.gran:
         buf_kwargs['l2_act_sf_gran_k'] = args.gran
     buf = deep_gemm.get_symm_buffer_for_sm90_mega_moe(group, num_experts, max(num_tokens_bound, args.capacity), topk, hidden, ih, **buf_kwargs)

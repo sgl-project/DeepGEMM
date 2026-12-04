@@ -344,7 +344,7 @@ from .mega import (
     SM90FP8FP4SymmBuffer,
     transform_weights_for_mega_moe,
     transform_scales_for_mega_moe,
-    transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90,
+    transform_weights_for_fp8_mxfp4_mega_moe_sm90,
     fp8_fp4_mega_moe,
     fp8_mxfp4_mega_moe,
     nvfp4_mega_moe,
@@ -405,11 +405,11 @@ def get_symm_buffer_for_sm90_mega_moe(group,
                                       hidden: int, intermediate_hidden: int,
                                       use_fp8_dispatch: bool = True,
                                       activation: str = 'swiglu',
-                                      fused: bool = False,
+                                      use_fp8_fp4: bool = False,
                                       num_experts_per_wave: Optional[int] = None,
                                       l2_act_sf_gran_k: Optional[int] = None) -> Union[SM90SymmBuffer, SM90FP8FP4SymmBuffer]:
     from .utils.math import align
-    if fused:
+    if use_fp8_fp4:
         num_max_tokens_per_rank = align(
             num_max_tokens_per_rank, _C.get_token_alignment_for_sm90_fp8_fp4_mega_moe())
         return SM90FP8FP4SymmBuffer(
@@ -417,7 +417,7 @@ def get_symm_buffer_for_sm90_mega_moe(group,
             hidden, intermediate_hidden, use_fp8_dispatch, activation,
             num_experts_per_wave, l2_act_sf_gran_k)
     if num_experts_per_wave is not None or l2_act_sf_gran_k is not None:
-        raise ValueError('Wave and L2 SF options require fused=True')
+        raise ValueError('Wave and L2 SF options require use_fp8_fp4=True')
     num_max_tokens_per_rank = align(
         num_max_tokens_per_rank, _C.get_token_alignment_for_sm90_mega_moe())
     return SM90SymmBuffer(

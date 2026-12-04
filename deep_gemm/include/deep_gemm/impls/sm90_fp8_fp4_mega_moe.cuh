@@ -119,7 +119,7 @@ template <
     // MXFP4 decode lane mapping: 0 = one packed word per lane (LDS.32 / STS.64, PR #411's generic path); 1 = two adjacent words of
     // one K32 group per lane (LDS.64 / x16 decode / STS.128); 2 = one whole row per lane with its own scale word (PR #411's
     // small-M full-row pair decode: per K32 one lookup, 2 x (LDS.64 + STS.128), word pairs visited in a bank-permuted order);
-    // 3 = the preprocessed "tiled" weight layout (`transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90(..., layout='tiled')`):
+    // 3 = the preprocessed "tiled" weight layout (`transform_weights_for_fp8_mxfp4_mega_moe_sm90(..., layout='tiled')`):
     // every (256-row n-block, k-block) stage is one contiguous 16 KiB [4 K32 groups][256 rows][16 B] chunk moved by one bulk copy,
     // decoded one row per lane (LDS.128 per K32 group) into a no-swizzle K-major expanded tile (8 x 16 B core matrices, LBO 128,
     // SBO 1024): both the loads and the stores of a quarter warp cover 128 contiguous bytes, no swizzle address terms;

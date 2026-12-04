@@ -52,7 +52,7 @@ class MXFP4ExpansionContracts(unittest.TestCase):
                 torch.full((3, n, k // 32), 127, device='cuda', dtype=torch.uint8),
             )
 
-        return self.dg.transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90(
+        return self.dg.transform_weights_for_fp8_mxfp4_mega_moe_sm90(
             weights(512, 512), weights(512, 256), layout='tiled'
         )
 
