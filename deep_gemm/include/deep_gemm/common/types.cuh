@@ -20,7 +20,13 @@ enum class MegaMoEActivation {
     // Tanh-bounded gate and soft-clipped up
     SiTU        = 2,
     PowLU3p5    = 3,
+    // Non-gated `relu(x @ W1)^2`: L1 N is intermediate_hidden (no gate/up split)
+    ReLU2       = 4,
 };
+
+constexpr CUTLASS_HOST_DEVICE bool is_gated_activation(const MegaMoEActivation& activation) {
+    return activation != MegaMoEActivation::ReLU2;
+}
 
 // How MegaMoE expert weights and their SFs are stored, per expert. `g{j}` / `u{j}` are the gate / up rows
 // of L1 output pair j. SF rows follow their weight rows; CUTLASS 128x4 atoms are
@@ -112,7 +118,7 @@ CUTLASS_HOST_DEVICE constexpr bool is_mega_moe_mainloop_valid(
                    block_k == 256 and gran_k == 16 and block_m <= 192 and num_stages >= 3;
         case MegaMoEMainloop::SM107K128:
             return arch == SM10xArch::SM107 and (mma_kind == MmaKind::NVFP4 or mma_kind == MmaKind::MXFP4) and
-                   block_k == 256 and gran_k == get_sf_gran_k(mma_kind) and block_m <= 240;
+                   block_k == 256 and gran_k == get_sf_gran_k(mma_kind) and block_m <= 256;
     }
     return false;
 }

@@ -415,21 +415,26 @@ def test_k_grouped_gemm_contiguous() -> None:
     print()
 
 
+def _run_capturing_stdout(fn):
+    sys.stdout.flush()
+    with tempfile.TemporaryFile(mode="w+") as trace:
+        stdout_fd = os.dup(1)
+        try:
+            os.dup2(trace.fileno(), 1)
+            fn()
+            torch.cuda.synchronize()
+        finally:
+            os.dup2(stdout_fd, 1)
+            os.close(stdout_fd)
+        trace.seek(0)
+        return trace.read()
+
+
 def _sm90_run(a, sa, b, sb, *, capture_config=False, **recipe):
     out = torch.empty((a.shape[0], b.shape[0]), device="cuda", dtype=torch.bfloat16)
     config_log = ""
     if capture_config:
-        sys.stdout.flush()
-        with tempfile.TemporaryFile(mode="w+") as trace:
-            stdout_fd = os.dup(1)
-            try:
-                os.dup2(trace.fileno(), 1)
-                deep_gemm.fp8_gemm_nt((a, sa), (b, sb), out, **recipe)
-            finally:
-                os.dup2(stdout_fd, 1)
-                os.close(stdout_fd)
-            trace.seek(0)
-            config_log = trace.read()
+        config_log = _run_capturing_stdout(lambda: deep_gemm.fp8_gemm_nt((a, sa), (b, sb), out, **recipe))
     else:
         deep_gemm.fp8_gemm_nt((a, sa), (b, sb), out, **recipe)
     torch.cuda.synchronize()
@@ -542,6 +547,80 @@ def test_sm90_block32() -> None:
             os.environ["DG_PRINT_CONFIGS"] = previous_print_configs
 
 
+def _sm90_selected_tile(config_log):
+    match = re.search(r"block_m=(\d+), block_n=(\d+)", config_log)
+    assert match is not None, f"SM90 did not report a selected tile: {config_log}"
+    return tuple(map(int, match.groups()))
+
+
+def _check_sm90_dense_k_block_tails():
+    # 33 K blocks wrap the 16-stage ring twice
+    covered = set()
+    for block_n in (16, 48, 96, 128, 144, 192):
+        deep_gemm.set_block_size_multiple_of((1, block_n))
+        for m in (1, 33, 64):
+            for num_k_blocks in (1, 2, 3, 9, 33):
+                n, k = 2 * block_n + 16, num_k_blocks * 128
+                a = torch.randint(0, 4, (m, k), device="cuda").float().to(torch.float8_e4m3fn)
+                b = torch.randint(0, 4, (n, k), device="cuda").float().to(torch.float8_e4m3fn)
+                sa = torch.pow(2.0, torch.randint(-3, 1, (m, num_k_blocks), device="cuda").float())
+                sb = torch.pow(2.0, torch.randint(-3, 1, (ceil_div(n, 128), num_k_blocks), device="cuda").float())
+                actual, config_log = _sm90_run(a, sa, b, sb, capture_config=True, recipe=(1, 128, 128))
+                expected = _sm90_reference(a, sa.repeat_interleave(4, dim=1), b,
+                                           sb.repeat_interleave(4, dim=0).repeat_interleave(4, dim=1))
+                assert torch.equal(actual, expected), (
+                    f"1D2D mismatch at {m=}, {n=}, {k=}, {block_n=}; "
+                    f"max error={(actual.float() - expected.float()).abs().max().item()}")
+                selected_m, selected_n = _sm90_selected_tile(config_log)
+                if selected_m <= 64 and selected_n <= 128:
+                    covered.add(num_k_blocks % 2)
+    deep_gemm.set_block_size_multiple_of(1)
+    assert covered == {0, 1}, covered
+
+
+def _check_sm90_masked_k_block_tails():
+    # Masked grouped GEMMs with small expected M select 64-row tiles, which take the two-bank loop too
+    num_groups, max_m, n = 4, 128, 272
+    masked_m = torch.tensor([1, 37, 128, 64], device="cuda", dtype=torch.int)
+    for num_k_blocks in (3, 4):
+        k = num_k_blocks * 128
+        a = torch.randint(0, 4, (num_groups, max_m, k), device="cuda").float().to(torch.float8_e4m3fn)
+        b = torch.randint(0, 4, (num_groups, n, k), device="cuda").float().to(torch.float8_e4m3fn)
+        sa = torch.pow(2.0, torch.randint(-3, 1, (num_groups, max_m, num_k_blocks), device="cuda").float())
+        sb = torch.pow(2.0, torch.randint(-3, 1, (num_groups, ceil_div(n, 128), num_k_blocks), device="cuda").float())
+        for j in range(num_groups):
+            sa[j, masked_m[j].item():] = 0
+        d = torch.empty((num_groups, max_m, n), device="cuda", dtype=torch.bfloat16)
+        config_log = _run_capturing_stdout(lambda: deep_gemm.m_grouped_fp8_fp4_gemm_nt_masked(
+            (a, sa), (b, sb), d, masked_m, 48, recipe=(1, 128, 128), disable_ue8m0_cast=True))
+        assert _sm90_selected_tile(config_log)[0] == 64, config_log
+        for j in range(num_groups):
+            rows = masked_m[j].item()
+            expected = _sm90_reference(a[j, :rows], sa[j, :rows].repeat_interleave(4, dim=1), b[j],
+                                       sb[j].repeat_interleave(4, dim=0).repeat_interleave(4, dim=1))
+            assert torch.equal(d[j, :rows], expected), f"masked 1D2D mismatch at group {j}, {rows=}, {k=}"
+
+
+def test_sm90_k_block_tails() -> None:
+    # Single warp-group 1D2D tiles alternate two accumulator banks across K blocks and leave the loop on
+    # either bank, so cover odd and even K block counts, N tails and two B-scale rows against an exact reference
+    if get_arch_major() != 9:
+        return
+    torch.manual_seed(128)
+    previous_print_configs = os.environ.get("DG_PRINT_CONFIGS")
+    os.environ["DG_PRINT_CONFIGS"] = "1"
+    try:
+        _check_sm90_dense_k_block_tails()
+        _check_sm90_masked_k_block_tails()
+    finally:
+        deep_gemm.set_block_size_multiple_of(1)
+        if previous_print_configs is None:
+            os.environ.pop("DG_PRINT_CONFIGS", None)
+        else:
+            os.environ["DG_PRINT_CONFIGS"] = previous_print_configs
+    print('PASS SM90 1D2D K block tails')
+
+
 if __name__ == '__main__':
     torch.manual_seed(0)
     random.seed(0)
@@ -550,5 +629,5 @@ if __name__ == '__main__':
     print(f' > {deep_gemm.__path__}\n')
 
     for name in sys.argv[1:] or ['test_gemm', 'test_m_grouped_gemm_contiguous', 'test_m_grouped_gemm_masked',
-                                 'test_k_grouped_gemm_contiguous', 'test_sm90_block32']:
+                                 'test_k_grouped_gemm_contiguous', 'test_sm90_block32', 'test_sm90_k_block_tails']:
         globals()[name]()

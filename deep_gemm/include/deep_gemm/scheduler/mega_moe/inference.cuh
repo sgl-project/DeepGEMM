@@ -48,15 +48,17 @@ CUTLASS_HOST_DEVICE constexpr int get_num_max_live_pool_blocks(
     const int& num_total_m_blocks,
     const int& num_sms,
     const int& hidden,
-    const int& intermediate_hidden) {
+    const int& intermediate_hidden,
+    const bool& is_gated_l1 = true) {
     constexpr int kMegaMoEBlockN = 128;
     constexpr int kNumCTAsPerCluster = 2;
     constexpr int kMaxSwizzleGroupM = 4;
 
-    DG_UNIFIED_ASSERT((intermediate_hidden * 2) % (kNumCTAsPerCluster * kMegaMoEBlockN) == 0);
+    const int l1_shape_n = is_gated_l1 ? intermediate_hidden * 2 : intermediate_hidden;
+    DG_UNIFIED_ASSERT(l1_shape_n % (kNumCTAsPerCluster * kMegaMoEBlockN) == 0);
     DG_UNIFIED_ASSERT(hidden % (kNumCTAsPerCluster * kMegaMoEBlockN) == 0);
     const int num_clusters = num_sms / kNumCTAsPerCluster;
-    const int num_l1_n_clusters = intermediate_hidden * 2 / (kNumCTAsPerCluster * kMegaMoEBlockN);
+    const int num_l1_n_clusters = l1_shape_n / (kNumCTAsPerCluster * kMegaMoEBlockN);
     const int num_l2_n_clusters = hidden / (kNumCTAsPerCluster * kMegaMoEBlockN);
     const int num_l1_clusters = num_total_m_blocks * num_l1_n_clusters;
     const int num_l1_waves = math::constexpr_ceil_div(num_l1_clusters, num_clusters);
@@ -140,17 +142,17 @@ DG_STATIC_ASSERT(sizeof(sched::TaskInfo<true>) == sizeof(sched::TaskInfo<false>)
 
 // Each finished L1 N block toggles its bit in `l2_full_mask`, so L2 K blocks can start as soon as they are fed
 // NOTES: the mask parity per ring generation relies on the ring capacity, see `get_num_max_live_pool_blocks`
-template <uint32_t L1_SHAPE_N, uint32_t BLOCK_N, uint32_t BLOCK_K,
+template <uint32_t L1_SHAPE_N, uint32_t BLOCK_N, uint32_t BLOCK_K, uint32_t L1_OUT_BLOCK_N = BLOCK_N / 2,
           bool kUseMask = (L1_SHAPE_N / BLOCK_N <= 64)>
 struct L2KBlockDependency;
 
-template <uint32_t L1_SHAPE_N, uint32_t BLOCK_N, uint32_t BLOCK_K>
-struct L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K, true> {
+template <uint32_t L1_SHAPE_N, uint32_t BLOCK_N, uint32_t BLOCK_K, uint32_t L1_OUT_BLOCK_N>
+struct L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K, L1_OUT_BLOCK_N, true> {
     static constexpr uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N;
-    static constexpr uint32_t kNumL1BlockNsPerL2KBlock = BLOCK_K / (BLOCK_N / 2);
+    static constexpr uint32_t kNumL1BlockNsPerL2KBlock = BLOCK_K / L1_OUT_BLOCK_N;
     static constexpr uint64_t kFullMask = kNumL1BlockNs == 64 ? ~0ull : (1ull << kNumL1BlockNs) - 1;
     DG_STATIC_ASSERT(kNumL1BlockNs <= 64, "Too many L1 N blocks for the L2 readiness mask");
-    DG_STATIC_ASSERT(BLOCK_K % (BLOCK_N / 2) == 0, "Invalid L1/L2 shape relationship");
+    DG_STATIC_ASSERT(BLOCK_K % L1_OUT_BLOCK_N == 0, "Invalid L1/L2 shape relationship");
 
     const uint64_t* mask_ptr;
     uint64_t expected_mask, pending_mask = kFullMask;
@@ -178,10 +180,10 @@ struct L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K, true> {
 // Reuse that word as a cumulative completion counter and wait for the entire L1
 // result, as in the original ring protocol. L2 empty counts prevent producers
 // from overwriting this generation before all L2 consumers have finished.
-template <uint32_t L1_SHAPE_N, uint32_t BLOCK_N, uint32_t BLOCK_K>
-struct L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K, false> {
+template <uint32_t L1_SHAPE_N, uint32_t BLOCK_N, uint32_t BLOCK_K, uint32_t L1_OUT_BLOCK_N>
+struct L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K, L1_OUT_BLOCK_N, false> {
     static constexpr uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N;
-    DG_STATIC_ASSERT(BLOCK_K % (BLOCK_N / 2) == 0, "Invalid L1/L2 shape relationship");
+    DG_STATIC_ASSERT(BLOCK_K % L1_OUT_BLOCK_N == 0, "Invalid L1/L2 shape relationship");
 
     const uint64_t* count_ptr;
     uint64_t expected_count;
@@ -220,6 +222,8 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
 struct MegaMoEScheduler {
     static constexpr bool kHasShared = kNumSharedExperts > 0;
     static constexpr uint32_t kSwizzleGroupM = (kEnableLPTSwizzle and not kHasShared) ? 4u : 1u;
+    // The L1 lead coverage assumes one M block per L2 chunk
+    DG_STATIC_ASSERT(not (kL1Lead and kEnableLPTSwizzle), "The L1 lead needs the linear expert order");
     static constexpr uint32_t SHARED_L1_SHAPE_N = L1_SHAPE_N * kNumSharedExperts;
     static constexpr uint32_t SHARED_L1_SHAPE_K = L1_SHAPE_K;
     static constexpr uint32_t SHARED_L2_SHAPE_N = L2_SHAPE_N;
@@ -556,22 +560,29 @@ struct MegaMoEScheduler {
             // else claim L1, from this domain if short, else from the shortest one
             uint32_t l1_domain_idx = sm_locality_domain_idx;
             if (use_l1_lead) {
+                // Decide on one lane, then broadcast `want_l1` (bit 31) | L1 domain in one shuffle
                 constexpr uint32_t kNumLocalL1Clusters = kNumL1Clusters / kNumLocalityDomains;
                 constexpr uint32_t kNumLocalL2Clusters = kNumL2Clusters / kNumLocalityDomains;
-                uint32_t num_l2_claims = 0, num_min_l1_claims = 0xffffffffu, min_l1_domain_idx = 0, num_own_l1_claims = 0;
-                // Update the max L2 claims, the min L1 claims with its domain, and this domain's L1 claims
-                #pragma unroll
-                for (uint32_t i = 0; i < kNumLocalityDomains; ++ i) {
-                    const uint32_t num_l1_claims = ptx::ld_relaxed_gpu(workspace.get_l1_task_count_ptr() + i);
-                    num_l2_claims = cute::max(num_l2_claims, ptx::ld_relaxed_gpu(workspace.get_l2_task_count_ptr() + i));
-                    num_own_l1_claims = i == sm_locality_domain_idx ? num_l1_claims : num_own_l1_claims;
-                    min_l1_domain_idx = num_l1_claims < num_min_l1_claims ? i : min_l1_domain_idx;
-                    num_min_l1_claims = cute::min(num_min_l1_claims, num_l1_claims);
+                uint32_t decision = 0;
+                if (ptx::get_lane_idx() == 0) {
+                    uint32_t num_l2_claims = 0, num_min_l1_claims = 0xffffffffu, min_l1_domain_idx = 0, num_own_l1_claims = 0;
+                    // Update the max L2 claims, the min L1 claims with its domain, and this domain's L1 claims
+                    #pragma unroll
+                    for (uint32_t i = 0; i < kNumLocalityDomains; ++ i) {
+                        const uint32_t num_l1_claims = ptx::ld_relaxed_gpu(workspace.get_l1_task_count_ptr() + i);
+                        num_l2_claims = cute::max(num_l2_claims, ptx::ld_relaxed_gpu(workspace.get_l2_task_count_ptr() + i));
+                        num_own_l1_claims = i == sm_locality_domain_idx ? num_l1_claims : num_own_l1_claims;
+                        min_l1_domain_idx = num_l1_claims < num_min_l1_claims ? i : min_l1_domain_idx;
+                        num_min_l1_claims = cute::min(num_min_l1_claims, num_l1_claims);
+                    }
+                    const uint32_t last_l2_m_block = cute::min((num_l2_claims + kNumSMs / 2) / kNumLocalL2Clusters, num_total_m_blocks - 1);
+                    const uint32_t num_required_l1_claims = (last_l2_m_block + 1) * kNumLocalL1Clusters;
+                    decision = (num_min_l1_claims < num_required_l1_claims ? 1u << 31 : 0u) |
+                               (num_own_l1_claims < num_required_l1_claims ? sm_locality_domain_idx : min_l1_domain_idx);
                 }
-                const uint32_t last_l2_m_block = cute::min((num_l2_claims + kNumSMs / 2) / kNumLocalL2Clusters, num_total_m_blocks - 1);
-                const uint32_t num_required_l1_claims = (last_l2_m_block + 1) * kNumLocalL1Clusters;
-                want_l1 = num_min_l1_claims < num_required_l1_claims;
-                l1_domain_idx = num_own_l1_claims < num_required_l1_claims ? sm_locality_domain_idx : min_l1_domain_idx;
+                decision = ptx::exchange(decision, 0);
+                want_l1 = decision >> 31;
+                l1_domain_idx = decision & ~(1u << 31);
             }
             if (want_l1) {
                 // One local L1 task per scheduler; globally this is one CTA-pair wave.

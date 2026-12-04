@@ -127,7 +127,10 @@ static MegaMoEArchPolicy get_mega_moe_arch_policy(
             if (not use_simt_pull and block_m != 240)
                 smem_capacity = SM107ArchSpec::oversized_smem_capacity;
 #endif
-            return {mainloop, store_block_m_l1, store_block_m_l2, use_simt_pull, smem_capacity};
+            // 32/16-row store tiles at BM 256 keep 5 stages (not with a `DG_MEGA_MOE_TILES` override)
+            const bool bm256_stores = block_m == 256 and not has_tile_override;
+            return {mainloop, bm256_stores ? 32 : store_block_m_l1, bm256_stores ? 16 : store_block_m_l2,
+                    use_simt_pull, smem_capacity};
         }
         case SM10xArch::SM103: {
             const bool use_k96 = use(MegaMoEMainloop::SM103UltraK96, "DG_MEGA_MOE_SM103_K96");
@@ -141,6 +144,11 @@ static MegaMoEArchPolicy get_mega_moe_arch_policy(
             return {MegaMoEMainloop::Default, store_block_m_l1, store_block_m_l2, simt_pull(false), SM100ArchSpec::smem_capacity};
     }
     DG_HOST_UNREACHABLE("Unknown SM10x arch");
+}
+
+// 256-row tiles need more than 512 tensor memory columns, i.e. SM107's exclusive allocation; NVFP4 only
+static bool can_use_block_m_256(const MmaKind& mma_kind) {
+    return mma_kind == MmaKind::NVFP4 and get_sm10x_arch() == SM10xArch::SM107;
 }
 
 static std::optional<int> get_smem_mode_for_mega_moe(const int& smem_size) {
@@ -194,10 +202,13 @@ static MegaMoEActivation parse_activation(const std::string& activation_str) {
         return MegaMoEActivation::SwiGLU;
     if (activation_str == "swigluoai")
         return MegaMoEActivation::SwiGLUOAI;
+    if (activation_str == "situ")
+        return MegaMoEActivation::SiTU;
     if (activation_str == "powlu_3p5")
         return MegaMoEActivation::PowLU3p5;
-    DG_HOST_ASSERT(activation_str == "situ");
-    return MegaMoEActivation::SiTU;
+    if (activation_str == "relu2")
+        return MegaMoEActivation::ReLU2;
+    DG_HOST_UNREACHABLE("Unsupported MegaMoE activation: `" + activation_str + "`");
 }
 
 static std::string to_activation_name(const MegaMoEActivation& activation) {
@@ -206,6 +217,7 @@ static std::string to_activation_name(const MegaMoEActivation& activation) {
         case MegaMoEActivation::SwiGLUOAI:  return "MegaMoEActivation::SwiGLUOAI";
         case MegaMoEActivation::SiTU:       return "MegaMoEActivation::SiTU";
         case MegaMoEActivation::PowLU3p5:   return "MegaMoEActivation::PowLU3p5";
+        case MegaMoEActivation::ReLU2:      return "MegaMoEActivation::ReLU2";
     }
     DG_HOST_UNREACHABLE("Unknown activation");
 }
@@ -248,7 +260,8 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
     const int& num_max_tokens_per_rank, const int& num_topk,
     const int& num_tokens,
     const MmaKind& mma_kind,
-    const std::optional<int64_t>& global_num_tokens) {
+    const std::optional<int64_t>& global_num_tokens,
+    const bool& allow_block_m_256 = false) {
     // Experts receive tokens from every rank, so an idle or lightly loaded rank still computes remote load.
     // Without a caller hint, assume all ranks match the local count.
     DG_HOST_ASSERT(not global_num_tokens.has_value() or
@@ -284,6 +297,9 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
         // including loads where they need more M blocks
         if (mma_kind == MmaKind::NVFP4)
             block_m = std::min(block_m, 192);
+        // SM107 NVFP4: 256-row tiles (more MMA work per stage handshake) win once experts average 256 rows
+        if (allow_block_m_256 and can_use_block_m_256(mma_kind) and num_expected_tokens >= 256)
+            block_m = 256;
     }
 
     // Must divide `WG_BLOCK_M` (= block_m / 2), which pins each arm: 240 -> 120 and
@@ -331,7 +347,7 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const MmaKind& mma_kind,
     const bool& use_packed_fp4_k64 = false, const bool& use_simt_pull = false,
     const int& num_pull_tokens = 1, int* capped_pull_tokens = nullptr,
-    const int& min_stages = 2) {
+    const int& min_stages = 2, const bool& is_gated = true) {
     constexpr int kSmemAlignment = 1024;
     constexpr int kNumEpilogueStages = 2;
     constexpr int kNumTMAStoreStages = 2;
@@ -342,7 +358,8 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
 
     // C/D output region: max of L1 output staging and L2 BF16 staging.
     const auto num_epilogue_warpgroups = num_epilogue_warps / 4;
-    const int smem_cd_l1 = num_epilogue_warpgroups * store_block_m_l1 * (block_n / 2) * kNumTMAStoreStages * elem_bits / 8;
+    const int l1_out_block_n = is_gated ? (block_n / 2) : block_n;
+    const int smem_cd_l1 = num_epilogue_warpgroups * store_block_m_l1 * l1_out_block_n * kNumTMAStoreStages * elem_bits / 8;
     const int smem_cd_l2 = num_epilogue_warpgroups * store_block_m_l2 * block_n * static_cast<int>(sizeof(nv_bfloat16));
     const int smem_cd = align(std::max(smem_cd_l1, smem_cd_l2), kSmemAlignment);
 
@@ -429,12 +446,14 @@ static MegaMoEConfig get_mega_moe_config(
     const std::optional<int64_t>& global_num_tokens,
     const bool& fp4_weights = false,
     const int& gran_k = 32,
-    const bool& has_shared = false) {
+    const bool& has_shared = false, const bool& is_gated = true) {
 
-    // Block config
+    // Block config: 256-row tiles only with intermediates of 4096 or more (narrower ones measured flat or slower), and
+    // without shared experts
+    const bool allow_block_m_256 = intermediate_hidden >= 4096 and not has_shared;
     auto [cluster_size, block_m, store_block_m_l1, store_block_m_l2, block_k, num_epilogue_threads] =
         get_block_config_for_mega_moe(num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_tokens,
-                                      mma_kind, global_num_tokens);
+                                      mma_kind, global_num_tokens, allow_block_m_256);
     DG_HOST_ASSERT(num_ring_tokens % block_m == 0);
     const int block_n = 128;
     const int load_block_m = block_m / 2;
@@ -466,10 +485,6 @@ static MegaMoEConfig get_mega_moe_config(
         store_block_m_l1, store_block_m_l2, has_tile_override,
         is_mma_with_sf(mma_kind) and num_token_bytes % 512 == 0);
 
-    // L1 lead (>= 192 rows per expert on average): no L1 warmup, L1 claims stay one L2 wave ahead
-    const int64_t num_total_tokens = global_num_tokens.value_or(static_cast<int64_t>(num_tokens) * num_ranks);
-    const bool use_l1_lead = mma_kind == MmaKind::NVFP4 and num_total_tokens * num_topk >= int64_t{192} * num_experts;
-
     // Opt-in: whole tokens of one pull chunk batch into one TMA transaction (not the SIMT pull, nor the one-shot full-pool pull).
     // A batch must not wait on its own unpublished tokens, so require the ring to cover the full pool.
     const bool ring_covers_full_pool =
@@ -482,6 +497,14 @@ static MegaMoEConfig get_mega_moe_config(
         num_pull_tokens = std::clamp(deep_jit::get_env<int>("DG_MEGA_MOE_PULL_TOKENS", 1), 1, 32);
     }
 
+    // L1 lead (>= 192 rows per expert on average): no L1 warmup, L1 claims stay one L2 wave ahead. Needs a full-pool ring;
+    // gated by measured perf (off for hidden > 6144 and on SM100), `DG_MEGA_MOE_L1_LEAD=0/1` overrides
+    const int64_t num_total_tokens = global_num_tokens.value_or(static_cast<int64_t>(num_tokens) * num_ranks);
+    const int l1_lead_env = deep_jit::get_env<int>("DG_MEGA_MOE_L1_LEAD", -1);
+    const bool use_l1_lead = mma_kind == MmaKind::NVFP4 and (l1_lead_env >= 0 ? l1_lead_env != 0 :
+        sm10x_arch != SM10xArch::SM100 and ring_covers_full_pool and hidden <= 6144 and
+        num_total_tokens * num_topk >= int64_t{192} * num_experts);
+
     // Pipeline
     const int min_stages = policy.mainloop == MegaMoEMainloop::SM103UltraK96 ? 3 : 2;
     auto [num_stages, smem_size] = get_pipeline_config_for_mega_moe(
@@ -492,7 +515,7 @@ static MegaMoEConfig get_mega_moe_config(
         sf_block_m, sf_block_n, gran_k,
         num_dispatch_threads / 32, num_epilogue_threads / 32,
         mma_kind, uses_packed_fp4_weights(policy.mainloop), policy.use_simt_pull,
-        num_pull_tokens, &num_pull_tokens, min_stages);
+        num_pull_tokens, &num_pull_tokens, min_stages, is_gated);
 
     // Fall back to `Default` if the pipeline has too few stages for the selected mainloop (e.g. `DG_MEGA_MOE_TILES`
     // with large store tiles on SM103 K=96, which groups 3 stages at a time)

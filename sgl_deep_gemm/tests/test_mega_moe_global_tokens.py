@@ -6,8 +6,8 @@
 #
 # Checks, for balanced / single-active-rank / uneven / all-idle loads:
 #   - the hint only changes tiling: `y` and expert receive counts are bitwise equal
-#   - the kernel's BLOCK_M matches `get_block_m_for_mega_moe` with the same hint,
-#     and on idle ranks it differs from the unhinted choice (the hint has teeth)
+#   - the kernel's BLOCK_M matches `get_block_m_for_mega_moe` with the same hint (the intermediate is below the
+#     SM107 256-row gate), and on idle ranks it differs from the unhinted choice (the hint has teeth)
 #   - out-of-range hints are rejected
 #   - forcing the SIMT or TMA dispatch pull (`DG_MEGA_MOE_SIMT_PULL=0/1`) resolves to that pull and leaves
 #     `y` and the receive counts bitwise equal, since the pull only moves bytes
