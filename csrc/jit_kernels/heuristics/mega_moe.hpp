@@ -65,6 +65,9 @@ struct MegaMoEConfig {
     MegaMoEMainloop mainloop;
     bool use_simt_pull;
 
+    // Non-blocking L1 -> L2 readiness release
+    bool use_async_l2_release;
+
     friend std::ostream& operator << (std::ostream& os, const MegaMoEConfig& config) {
         os << "MegaMoEConfig("
            << "block_m=" << config.block_m << ", block_n=" << config.block_n << ", block_k=" << config.block_k
@@ -81,7 +84,8 @@ struct MegaMoEConfig {
            << ", num_epilogue_threads=" << config.num_epilogue_threads
            << ", num_bytes_per_pull=" << config.num_bytes_per_pull << ", num_pull_tokens=" << config.num_pull_tokens
            << ", mainloop=" << to_mainloop_name(config.mainloop)
-           << ", use_simt_pull=" << config.use_simt_pull << ")";
+           << ", use_simt_pull=" << config.use_simt_pull
+           << ", use_async_l2_release=" << config.use_async_l2_release << ")";
         return os;
     }
 };
@@ -123,7 +127,10 @@ static MegaMoEArchPolicy get_mega_moe_arch_policy(
             if (not use_simt_pull and block_m != 240)
                 smem_capacity = SM107ArchSpec::oversized_smem_capacity;
 #endif
-            return {mainloop, store_block_m_l1, store_block_m_l2, use_simt_pull, smem_capacity};
+            // 32/16-row store tiles at BM 256 keep 5 stages (not with a `DG_MEGA_MOE_TILES` override)
+            const bool bm256_stores = block_m == 256 and not has_tile_override;
+            return {mainloop, bm256_stores ? 32 : store_block_m_l1, bm256_stores ? 16 : store_block_m_l2,
+                    use_simt_pull, smem_capacity};
         }
         case SM10xArch::SM103: {
             const bool use_k96 = use(MegaMoEMainloop::SM103UltraK96, "DG_MEGA_MOE_SM103_K96");
@@ -137,6 +144,11 @@ static MegaMoEArchPolicy get_mega_moe_arch_policy(
             return {MegaMoEMainloop::Default, store_block_m_l1, store_block_m_l2, simt_pull(false), SM100ArchSpec::smem_capacity};
     }
     DG_HOST_UNREACHABLE("Unknown SM10x arch");
+}
+
+// 256-row tiles need more than 512 tensor memory columns, i.e. SM107's exclusive allocation; NVFP4 only
+static bool can_use_block_m_256(const MmaKind& mma_kind) {
+    return mma_kind == MmaKind::NVFP4 and get_sm10x_arch() == SM10xArch::SM107;
 }
 
 static std::optional<int> get_smem_mode_for_mega_moe(const int& smem_size) {
@@ -248,7 +260,8 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
     const int& num_max_tokens_per_rank, const int& num_topk,
     const int& num_tokens,
     const MmaKind& mma_kind,
-    const std::optional<int64_t>& global_num_tokens) {
+    const std::optional<int64_t>& global_num_tokens,
+    const bool& allow_block_m_256 = false) {
     // Experts receive tokens from every rank, so an idle or lightly loaded rank still computes remote load.
     // Without a caller hint, assume all ranks match the local count.
     DG_HOST_ASSERT(not global_num_tokens.has_value() or
@@ -284,6 +297,9 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
         // including loads where they need more M blocks
         if (mma_kind == MmaKind::NVFP4)
             block_m = std::min(block_m, 192);
+        // SM107 NVFP4: 256-row tiles (more MMA work per stage handshake) win once experts average 256 rows
+        if (allow_block_m_256 and can_use_block_m_256(mma_kind) and num_expected_tokens >= 256)
+            block_m = 256;
     }
 
     // Must divide `WG_BLOCK_M` (= block_m / 2), which pins each arm: 240 -> 120 and
@@ -429,10 +445,12 @@ static MegaMoEConfig get_mega_moe_config(
     const int& gran_k = 32,
     const bool& has_shared = false, const bool& is_gated = true) {
 
-    // Block config
+    // Block config: 256-row tiles only with intermediates of 4096 or more (narrower ones measured flat or slower), and
+    // without shared experts
+    const bool allow_block_m_256 = intermediate_hidden >= 4096 and not has_shared;
     auto [cluster_size, block_m, store_block_m_l1, store_block_m_l2, block_k, num_epilogue_threads] =
         get_block_config_for_mega_moe(num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_tokens,
-                                      mma_kind, global_num_tokens);
+                                      mma_kind, global_num_tokens, allow_block_m_256);
     DG_HOST_ASSERT(num_ring_tokens % block_m == 0);
     const int block_n = 128;
     const int load_block_m = block_m / 2;
@@ -497,6 +515,11 @@ static MegaMoEConfig get_mega_moe_config(
     DG_HOST_ASSERT(is_mega_moe_mainloop_valid(
         policy.mainloop, sm10x_arch, mma_kind, fp4_weights, block_m, block_k, gran_k, num_stages));
 
+    // Async L1 -> L2 release: gated by measured perf, `DG_MEGA_MOE_L2_ASYNC_RELEASE=0/1` overrides
+    const int async_l2_release_env = deep_jit::get_env<int>("DG_MEGA_MOE_L2_ASYNC_RELEASE", -1);
+    const bool use_async_l2_release = async_l2_release_env >= 0 ? async_l2_release_env != 0 :
+        hidden < 2 * intermediate_hidden or (hidden == 2 * intermediate_hidden and sm10x_arch != SM10xArch::SM107);
+
     const auto config = MegaMoEConfig {
         block_m, block_n, block_k,
         load_block_m, load_block_n, store_block_m_l1, store_block_m_l2,
@@ -506,7 +529,8 @@ static MegaMoEConfig get_mega_moe_config(
         num_stages, smem_size,
         num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads,
         num_bytes_per_pull, num_pull_tokens,
-        policy.mainloop, policy.use_simt_pull
+        policy.mainloop, policy.use_simt_pull,
+        use_async_l2_release
     };
 
     // Print configs for the first time

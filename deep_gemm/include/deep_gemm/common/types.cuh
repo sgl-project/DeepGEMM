@@ -118,7 +118,7 @@ CUTLASS_HOST_DEVICE constexpr bool is_mega_moe_mainloop_valid(
                    block_k == 256 and gran_k == 16 and block_m <= 192 and num_stages >= 3;
         case MegaMoEMainloop::SM107K128:
             return arch == SM10xArch::SM107 and (mma_kind == MmaKind::NVFP4 or mma_kind == MmaKind::MXFP4) and
-                   block_k == 256 and gran_k == get_sf_gran_k(mma_kind) and block_m <= 240;
+                   block_k == 256 and gran_k == get_sf_gran_k(mma_kind) and block_m <= 256;
     }
     return false;
 }

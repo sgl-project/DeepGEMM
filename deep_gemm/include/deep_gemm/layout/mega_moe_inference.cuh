@@ -11,17 +11,32 @@
 
 namespace deep_gemm::layout {
 
-static constexpr int kNumCandidateBlockMs = 8;
-static constexpr int kCandidateBlockM[kNumCandidateBlockMs] = {8, 16, 32, 64, 96, 128, 192, 240};
-static constexpr int kMaxCandidateBlockM = 240;
+// NOTES: 256 is only reachable for NVFP4 on SM107 (more than 512 TMEM columns); a `DG_MEGA_MOE_TILES` override can still take 240
+static constexpr int kNumCandidateBlockMs = 9;
+static constexpr int kCandidateBlockM[kNumCandidateBlockMs] = {8, 16, 32, 64, 96, 128, 192, 240, 256};
+static constexpr int kMaxCandidateBlockM = 256;
 static constexpr int kMinCandidateBlockM = 8;
 static constexpr int kLCMCandidateBlockM = 1920;
+static constexpr int kLCMCandidateBlockMWith256 = 3840;
 
 // Routed L1/L2 activation maps with fewer rows than `LOAD_BLOCK_M`, indexed `[phase - 1][rows / kRowStep - 1]`
 struct MegaMoEPartialActMaps {
     static constexpr uint32_t kRowStep = 8;
     static constexpr uint32_t kNumMaps = (kMaxCandidateBlockM / 2 - 1) / kRowStep;
     CUtensorMap maps[2][kNumMaps];
+};
+
+// Optional post-combine epilogue inputs/outputs (residual add, RMSNorm, MXFP8 output scales)
+struct MegaMoECombineEpilogueArgs {
+    const void* rms_weights = nullptr;
+    float rms_eps = 0.0f;
+    float rms_weight_offset = 0.0f;
+    const void* residual = nullptr;
+    const void* extra_residual = nullptr;
+    void* residual_out = nullptr;
+    int32_t* y_sf = nullptr;
+    uint32_t y_sf_stride_i32 = 0;
+    bool y_sf_swizzled = false;
 };
 
 // Pool capacity for shared expert token pool: worst-case total tokens + per-expert BLOCK_M alignment padding, among all possible BLOCK_M

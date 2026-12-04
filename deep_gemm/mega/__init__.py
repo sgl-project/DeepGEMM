@@ -2,6 +2,7 @@ import os
 import torch
 import types
 import warnings
+from dataclasses import dataclass
 from typing import Tuple, Optional, Union
 from ..utils.math import align
 
@@ -322,6 +323,33 @@ def _validate_global_num_tokens(global_num_tokens: Optional[int], num_ranks: int
         )
 
 
+@dataclass
+class MegaMoECombineEpilogue:
+    """Optional post-combine epilogue inputs/outputs for `fp8_fp4_mega_moe` / `nvfp4_mega_moe`.
+
+    Fields:
+        rms_weights: 1D contiguous weight tensor of length `H`, 16-byte aligned. Dtype matches `y`
+            for BF16/FP32 `y`, and is BF16 when `y` is FP8 (`float8_e4m3fn`).
+        rms_eps: positive finite epsilon required when `rms_weights` is provided.
+        rms_weight_offset: additive offset applied to `rms_weights` (`w + offset`, default `0.0`).
+        residual: optional BF16 `[M, H]` residual added to the combined output (requires BF16 or FP8 `y`,
+            non-broadcast, and BF16 combine).
+        extra_residual: optional second BF16 `[M, H]` residual added before `residual` (requires `residual`).
+        residual_out: optional BF16 `[M, H]` output buffer storing `combined + extra_residual + residual`
+            (may alias `residual`; requires `residual`).
+        y_sf: required when `y` is `float8_e4m3fn` (MXFP8 1x32 UE8M0 scales packed 4 per `int32`):
+            either 4D contiguous `(ceil(M / 128), H // 128, 32, 4)` (128x4 swizzled layout) or
+            2D MN-major `(M, H // 128)` with `stride(0) == 1` and `stride(1) >= M`.
+    """
+    rms_weights: Optional[torch.Tensor] = None
+    rms_eps: Optional[float] = None
+    rms_weight_offset: float = 0.0
+    residual: Optional[torch.Tensor] = None
+    extra_residual: Optional[torch.Tensor] = None
+    residual_out: Optional[torch.Tensor] = None
+    y_sf: Optional[torch.Tensor] = None
+
+
 def fp8_fp4_mega_moe(y: torch.Tensor,
                      l1_weights: Tuple[torch.Tensor, torch.Tensor],
                      l2_weights: Tuple[torch.Tensor, torch.Tensor],
@@ -347,7 +375,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      post_expert_norm_weight_first: bool = False,
                      broadcast_y: bool = False,
                      rms_weights: Optional[torch.Tensor] = None,
-                     rms_eps: Optional[float] = None):
+                     rms_eps: Optional[float] = None,
+                     combine_epilogue: Optional[MegaMoECombineEpilogue] = None):
     """Launch MegaMoE with the buffer's activation and activation-specific math by default.
 
     2D FP32 post-norm gains fuse before transport, with RMS computed from pre-gain values.
@@ -369,8 +398,9 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         raise ValueError('`powlu_3p5` requires fast_math=False')
 
     # `broadcast_y`: `y` is `sym_buffer.gathered_y[:num_ranks * num_tokens]`; every rank gets all ranks' rows, rank-major
-    # `y` is BF16 or FP32 (not with `broadcast_y`); `rms_weights` (`y.dtype`, with an explicit `rms_eps`) applies an
-    # RMSNorm to the combined output, computed in FP32 over the BF16-rounded output when `y` is BF16
+    # `y` is BF16, FP32, or FP8 E4M3 (MXFP8 with `combine_epilogue.y_sf`); non-BF16 `y` and `residual` cannot be used with
+    # `broadcast_y`. `rms_weights` (`y.dtype`, or BF16 for FP8 `y`, with an explicit `rms_eps`) applies an RMSNorm in FP32
+    # (over the BF16-rounded combined output without residual, or over the unrounded FP32 residual sum with `residual`).
     weight_layout = _validate_weight_layout(weight_layout, shared_l1_weights, shared_l2_weights)
     if broadcast_y:
         # NOTES: an empty `y` has a null `data_ptr()`, so compare storage and offset
@@ -411,6 +441,22 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         assert recipe_b is None or recipe_b[1] == buffer_gran_k, \
             f'recipe_b K granularity {recipe_b[1]} does not match the buffer layout gran_k {buffer_gran_k}'
 
+    if combine_epilogue is not None:
+        if rms_weights is not None or rms_eps is not None:
+            raise ValueError('Pass `rms_weights`/`rms_eps` either directly or via `combine_epilogue`, not both')
+        rms_weights = combine_epilogue.rms_weights
+        rms_eps = combine_epilogue.rms_eps
+        rms_weight_offset = combine_epilogue.rms_weight_offset
+        if rms_weights is None and rms_weight_offset != 0.0:
+            raise ValueError('`rms_weight_offset` requires `rms_weights`')
+        residual = combine_epilogue.residual
+        extra_residual = combine_epilogue.extra_residual
+        residual_out = combine_epilogue.residual_out
+        y_sf = combine_epilogue.y_sf
+    else:
+        rms_weight_offset = 0.0
+        residual = extra_residual = residual_out = y_sf = None
+
     (l1_weights_data, l1_weights_sf) = l1_weights
     (l2_weights_data, l2_weights_sf) = l2_weights
     (shared_l1_data, shared_l1_sf) = shared_l1_weights if shared_l1_weights is not None else (None, None)
@@ -432,7 +478,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         post_expert_norm, post_expert_norm_weight,
         post_expert_norm_eps, post_expert_norm_weight_first,
         weight_layout, global_num_tokens, broadcast_y,
-        rms_weights, rms_eps
+        rms_weights, rms_eps, rms_weight_offset,
+        residual, extra_residual, residual_out, y_sf
     )
 
 def nvfp4_mega_moe(y: torch.Tensor,
@@ -456,7 +503,8 @@ def nvfp4_mega_moe(y: torch.Tensor,
                    post_expert_norm_eps: float = 1e-6,
                    post_expert_norm_weight_first: bool = False,
                    rms_weights: Optional[torch.Tensor] = None,
-                   rms_eps: Optional[float] = None):
+                   rms_eps: Optional[float] = None,
+                   combine_epilogue: Optional[MegaMoECombineEpilogue] = None):
     fp8_fp4_mega_moe(
         y, l1_weights, l2_weights, sym_buffer,
         shared_l1_weights, shared_l2_weights,
@@ -470,7 +518,8 @@ def nvfp4_mega_moe(y: torch.Tensor,
         post_expert_norm_eps=post_expert_norm_eps,
         post_expert_norm_weight_first=post_expert_norm_weight_first,
         weight_layout=weight_layout, global_num_tokens=global_num_tokens,
-        rms_weights=rms_weights, rms_eps=rms_eps
+        rms_weights=rms_weights, rms_eps=rms_eps,
+        combine_epilogue=combine_epilogue
     )
 
 
@@ -518,9 +567,10 @@ def get_block_m_for_mega_moe(num_ranks: int, num_experts: int,
                              num_max_tokens_per_rank: int, num_tokens: int,
                              num_topk: int, mma_type: str = 'fp8xfp4',
                              global_num_tokens: Optional[int] = None) -> int:
-    """`BLOCK_M` the kernel will pick — callers need it to lay out shared-expert SFs.
+    """`BLOCK_M` the kernel will pick with shared experts — callers need it to lay out shared-expert SFs.
 
-    Pass the same `global_num_tokens` as the kernel call, or the two selections can differ.
+    Pass the same `global_num_tokens` as the kernel call, or the two selections can differ. Without shared experts the
+    kernel may pick a larger tile (NVFP4 on SM107 with `intermediate_hidden >= 4096`), which no layout depends on.
     """
     _validate_global_num_tokens(global_num_tokens, num_ranks, num_max_tokens_per_rank)
     return int(_C.get_block_m_for_mega_moe(

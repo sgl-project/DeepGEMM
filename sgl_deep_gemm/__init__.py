@@ -340,6 +340,7 @@ mega_mhc.supported_architectures = (9, 10)
 from . import mega
 from .mega import (
     SymmBuffer,
+    MegaMoECombineEpilogue,
     transform_weights_for_mega_moe,
     transform_scales_for_mega_moe,
     fp8_fp4_mega_moe,

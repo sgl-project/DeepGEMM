@@ -113,7 +113,12 @@ template <
 CUTLASS_HOST_DEVICE constexpr MegaMoEMainloopPlan make_mega_moe_mainloop_plan() {
     constexpr uint32_t kSFColsPerSlot = kNumSFATmemCols + kNumSFBTmemCols;
     constexpr bool kIsNVFP4 = (kMmaKind == MmaKind::NVFP4);
-    constexpr uint32_t kMaxTmemCols = kMainloop == MegaMoEMainloop::SM107K128 ? 576u : 512u;
+    // SM107 can allocate up to 576 columns with any mainloop
+#if defined(__CUDA_ARCH__) and (__CUDA_ARCH__ == 1070)
+    constexpr uint32_t kMaxTmemCols = 576u;
+#else
+    constexpr uint32_t kMaxTmemCols = 512u;
+#endif
     constexpr uint32_t kFreeTmemCols = kMaxTmemCols - kNumAccumTmemCols;
 
     MegaMoEMainloopPlan plan {
@@ -155,7 +160,7 @@ CUTLASS_HOST_DEVICE constexpr MegaMoEMainloopPlan make_mega_moe_mainloop_plan() 
 
     const uint32_t raw_tmem_cols = kNumAccumTmemCols + plan.total_sf_cols;
     // Above 512 columns only SM107's exclusive allocation exists (any multiple of 32 up to 576).
-    // Safe here: MegaMoE at BM=240 runs 1 CTA/SM with a single TMEM allocation; BM <= 192 stays <= 512.
+    // Safe here: MegaMoE at BM >= 240 runs 1 CTA/SM with a single TMEM allocation; BM <= 192 stays <= 512.
     plan.use_exclusive_tmem = (raw_tmem_cols > 512u);
     plan.alloc_tmem_cols = plan.use_exclusive_tmem
         ? math::constexpr_align<uint32_t>(raw_tmem_cols, 32u)
@@ -209,10 +214,17 @@ template <
     uint32_t kGranK = get_sf_gran_k(kMmaKind),
     bool kBroadcastY = false,
     uint32_t kNumPullTokens = 1,
-    // RMSNorm of the combined output (over the BF16-rounded output when `y` is BF16), and FP32 `y`
+    // RMSNorm of the combined output (over the BF16-rounded output when `y` is BF16 or MXFP8 without residual),
+    // optional residual / extra-residual add + residual_out write, and FP32 or MXFP8 `y` (rounded to BF16 before FP8 quant)
     bool kWithRMSNorm = false,
     bool kIsOutputFP32 = false,
     bool kPostNormPerExpertWeight = false,
+    bool kWithResidual = false,
+    bool kWithExtraResidual = false,
+    bool kWriteResidualOut = false,
+    bool kIsOutputMXFP8 = false,
+    // Non-blocking L1 -> L2 readiness release (`get_mega_moe_config`)
+    bool kUseAsyncL2Release = false,
     bool kHasShared = (kNumSharedExperts > 0),
     bool kIsGated = is_gated_activation(kActivation),
     uint32_t L1_SHAPE_N = kIsGated ? kIntermediateHidden * 2 : kIntermediateHidden,
@@ -260,8 +272,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_shared_l2_weights_sf,
                             const uint8_t* sm_locality_domains,
                             const __grid_constant__ layout::MegaMoEPartialActMaps partial_act_maps,
-                            const void* rms_weights,
-                            const float rms_eps) {
+                            const __grid_constant__ layout::MegaMoECombineEpilogueArgs combine_epilogue) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
     constexpr bool kUseShuffledWeights = kWeightLayout == MegaMoEWeightLayout::RowShuffled;
     constexpr bool kUseUpGateBlock16 = kWeightLayout == MegaMoEWeightLayout::UpGateBlock16;
@@ -542,7 +553,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     // Tensor memory plan of the host-selected mainloop:
     // - SM103UltraK96: 3-chunk SF slots (36 cols/slot for BM=192 -> 3 slots = 108 cols)
     // - SM107K128: 2 MMAs per BLOCK_K=256 stage (no cross-stage grouping, no `Default` tail),
-    //   up to 4 SF ring slots (using up to 576-col exclusive TMEM at BM=240)
+    //   up to 4 SF ring slots (using up to 576-col exclusive TMEM at BM >= 240)
     constexpr uint32_t kNumAccumTmemCols = UMMA_N * kNumEpilogueStages;
     constexpr uint32_t kNumSFATmemCols = SF_BLOCK_M / 32;
     constexpr uint32_t kNumSFBTmemCols = SF_BLOCK_N / 32;
@@ -651,6 +662,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t kRMSNormBarrierStartIdx = kEpilogueWGBarrierStartIdx + kNumEpilogueWarpgroups;
     DG_STATIC_ASSERT(kRMSNormBarrierStartIdx + kNumEpilogueWarps / 2 <= 16, "Too many named barriers");
     DG_STATIC_ASSERT(not kIsOutputFP32 or not kBroadcastY, "A broadcast `y` is BF16");
+    DG_STATIC_ASSERT(not kIsOutputMXFP8 or not kIsOutputFP32, "Output cannot be both FP32 and MXFP8");
+    DG_STATIC_ASSERT(not kIsOutputMXFP8 or not kBroadcastY, "A broadcast `y` is BF16");
+    DG_STATIC_ASSERT(not kIsOutputMXFP8 or not kUseFp8Combine, "MXFP8 output requires BF16 combine");
+    DG_STATIC_ASSERT(not kWithResidual or not kBroadcastY, "Residual add does not support broadcast `y`");
+    DG_STATIC_ASSERT(not kWithResidual or not kIsOutputFP32, "Residual add does not support FP32 `y`");
+    DG_STATIC_ASSERT(not kWithResidual or not kUseFp8Combine, "Residual add requires BF16 combine");
+    DG_STATIC_ASSERT(not kWithExtraResidual or kWithResidual, "`extra_residual` requires `residual`");
+    DG_STATIC_ASSERT(not kWriteResidualOut or kWithResidual, "`residual_out` requires `residual`");
 
     // NVLink barrier tags
     constexpr uint32_t kAfterWorkspaceCleanBarrierTag = 1;
@@ -683,7 +702,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr bool kStageFp8Broadcast = kUseReLU2 and kUseFp8Combine and kBroadcastY;
     constexpr uint32_t kNumChunkSlots = kStageFp8Broadcast ? 3 : 2;
     constexpr uint32_t kNumMaxRegistersForBuffer = kHidden >= 8192u ? 64u : 128u;
-    constexpr uint32_t kNumRMSWeightsSmemBytes = kWithRMSNorm ? kHidden * sizeof(float) : 0;
+    constexpr uint32_t kNumRMSWeightsSmemBytes = (kWithRMSNorm and (kIsOutputFP32 or kUseFp8Combine)) ? kHidden * sizeof(float) : 0;
     constexpr uint32_t kCombineChunkAlignElems = kUseFp8Combine ? 512u : 256u;
     constexpr bool kCombineChunk1Valid =
         (kHidden % kCombineChunkAlignElems == 0) and
@@ -2228,7 +2247,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 #pragma unroll
                 for (uint32_t w = 0; w < kNumRowSlices; ++ w) {
                     prefetched_weights[w] = 1.0f, prefetched_x_scales[w] = 1.0f;
-                    if (WG_BLOCK_M % 32 == 0 or w * 32 + lane_idx < WG_BLOCK_M) {
+                    if (w * 32 + lane_idx < num_valid_wg_rows) {
                         const uint32_t row = epilogue_wg_idx * WG_BLOCK_M + w * 32 + lane_idx;
                         if (not kWithPostExpertNorm and not task_info.is_shared())
                             prefetched_weights[w] = *buffer.l1_topk_weights_buffer.get_data_buffer(ring_m_idx + row)
@@ -2595,8 +2614,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         ptx::red_add_rel(
                             workspace.get_shared_l2_full_count_ptr(pool_block_idx), 1u);
                     } else {
-                        // Non-blocking release when the L2 phase rarely waits on L1 readiness (hidden <= 2x intermediate)
-                        if constexpr (kHidden <= 2 * kIntermediateHidden)
+                        if constexpr (kUseAsyncL2Release)
                             L2KBlockDependency::arrive_async(workspace.get_l2_full_mask_ptr(ring_block_idx), n_block_idx, pool_block_idx / kNumRingBlocks);
                         else
                             L2KBlockDependency::arrive(workspace.get_l2_full_mask_ptr(ring_block_idx), n_block_idx);
@@ -2884,6 +2902,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         constexpr uint32_t kNumPostNormWeightsSmemBytes = (kPostNormInCombine and kPostNormHasWeight) ? kHidden * sizeof(float) : 0;
         constexpr uint32_t kNumRMSSumSqBytes = (kWithRMSNorm and kNumChunks > 1) ? 2 * kNumEpilogueWarps * sizeof(float) : 0;
         DG_STATIC_ASSERT(kHidden % kNumChunks == 0, "Hidden must be divisible by number of chunks");
+        DG_STATIC_ASSERT(not kIsOutputMXFP8 or (kHidden % 128 == 0 and (kHidden / kNumChunks) % 128 == 0),
+                         "MXFP8 output requires chunk hidden divisible by 128");
         DG_STATIC_ASSERT(kNumChunkSlots * kNumEpilogueWarps * kNumChunkBytes + kNumPostNormWeightsSmemBytes + kNumRMSWeightsSmemBytes + kNumRMSSumSqBytes <= kNumReusableSmemBytes,
                          "Combine buffers exceed reusable shared memory");
         DG_STATIC_ASSERT(kNumChunkBytes % 16 == 0, "Combine chunk must be TMA-aligned (16 bytes)");
@@ -2946,12 +2966,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         // Barrier with dispatch warps, so that they can do clean workspace
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
-        // Cache RMSNorm weights once as FP32 in shared memory for all epilogue warps
-        if constexpr (kWithRMSNorm) {
+        // Cache RMSNorm weights once as FP32 in shared memory only when not using direct L1-cached uint4 loads
+        constexpr bool kDirectRMSWeightLoad = kWithRMSNorm and not kIsOutputFP32 and not kUseFp8Combine;
+        if constexpr (kWithRMSNorm and not kDirectRMSWeightLoad) {
             for (uint32_t i = epilogue_thread_idx; i < kHidden; i += kNumEpilogueThreads) {
-                smem_rms_weights[i] = kIsOutputFP32 ?
-                    reinterpret_cast<const float*>(rms_weights)[i] :
-                    __bfloat162float(reinterpret_cast<const nv_bfloat16*>(rms_weights)[i]);
+                const float w = kIsOutputFP32 ?
+                    reinterpret_cast<const float*>(combine_epilogue.rms_weights)[i] :
+                    __bfloat162float(reinterpret_cast<const nv_bfloat16*>(combine_epilogue.rms_weights)[i]);
+                smem_rms_weights[i] = w + combine_epilogue.rms_weight_offset;
             }
             ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
         }
@@ -3161,6 +3183,20 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 // Load the first selection
                 int active_slot = move_mask_and_load(load_stage_idx);
 
+                // Prefetch residual chunk(s) into L2 behind the first combine TMA load
+                if constexpr (kWithResidual) {
+                    if (cute::elect_one_sync()) {
+                        const uint64_t res_byte_offset =
+                            static_cast<uint64_t>(token_idx) * kNumHiddenBytes + chunk * kNumChunkBytes;
+                        ptx::prefetch_bulk_l2(
+                            reinterpret_cast<const uint8_t*>(combine_epilogue.residual) + res_byte_offset, kNumChunkBytes);
+                        if constexpr (kWithExtraResidual) {
+                            ptx::prefetch_bulk_l2(
+                                reinterpret_cast<const uint8_t*>(combine_epilogue.extra_residual) + res_byte_offset, kNumChunkBytes);
+                        }
+                    }
+                }
+
                 // Accumulate all top-k contributions for this chunk in float registers
                 float2 reduced[kNumUint4PerLane * kNumElemsPerUint4] = {};
                 while (active_slot >= 0) {
@@ -3290,13 +3326,59 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     }
                 }
 
-                if constexpr (kWithRMSNorm) {
-                    float2 sum_sq_acc[4] = {};
+                // Optional fused residual add (+ optional extra_residual), residual_out store, and sum_sq accumulation
+                float2 sum_sq_acc[4] = {};
+                if constexpr (kWithResidual) {
+                    const uint64_t res_byte_offset =
+                        static_cast<uint64_t>(token_idx) * kNumHiddenBytes + chunk * kNumChunkBytes;
+                    const auto res_chunk_ptr =
+                        reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(combine_epilogue.residual) + res_byte_offset);
+                    const auto extra_chunk_ptr = kWithExtraResidual ?
+                        reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(combine_epilogue.extra_residual) + res_byte_offset) : nullptr;
+                    const auto res_out_chunk_ptr = kWriteResidualOut ?
+                        math::advance_ptr<uint4>(combine_epilogue.residual_out, res_byte_offset) : nullptr;
                     #pragma unroll
-                    for (uint32_t i = 0; i < kNumLoadUint4PerLane * kNumF32PairsPerLoadUint4; ++ i) {
-                        if constexpr (not kIsOutputFP32)
-                            reduced[i] = ptx::cvt_bf16x2_to_fp32x2(__float22bfloat162_rn(reduced[i]));
-                        sum_sq_acc[i & 3] = __ffma2_rn(reduced[i], reduced[i], sum_sq_acc[i & 3]);
+                    for (uint32_t j = 0; j < kNumUint4PerLane; ++ j) {
+                        const uint32_t vec_idx = j * 32 + lane_idx;
+                        const uint4 res_u4 = __ldg(res_chunk_ptr + vec_idx);
+                        const auto res_bf16 = reinterpret_cast<const nv_bfloat162*>(&res_u4);
+                        uint4 extra_u4;
+                        const nv_bfloat162* extra_bf16 = nullptr;
+                        if constexpr (kWithExtraResidual) {
+                            extra_u4 = __ldg(extra_chunk_ptr + vec_idx);
+                            extra_bf16 = reinterpret_cast<const nv_bfloat162*>(&extra_u4);
+                        }
+                        uint4 res_out_u4;
+                        auto res_out_bf16 = reinterpret_cast<nv_bfloat162*>(&res_out_u4);
+                        #pragma unroll
+                        for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l) {
+                            auto& acc = reduced[j * kNumElemsPerUint4 + l];
+                            acc = ptx::cvt_bf16x2_to_fp32x2(__float22bfloat162_rn(acc));
+                            if constexpr (kWithExtraResidual) {
+                                const float2 extra_f2 = ptx::cvt_bf16x2_to_fp32x2(extra_bf16[l]);
+                                acc = ptx::cvt_bf16x2_to_fp32x2(__float22bfloat162_rn(__fadd2_rn(acc, extra_f2)));
+                            }
+                            const float2 res_f2 = ptx::cvt_bf16x2_to_fp32x2(res_bf16[l]);
+                            acc = __fadd2_rn(acc, res_f2);
+                            if constexpr (kWriteResidualOut)
+                                res_out_bf16[l] = __float22bfloat162_rn(acc);
+                            if constexpr (kWithRMSNorm)
+                                sum_sq_acc[l] = __ffma2_rn(acc, acc, sum_sq_acc[l]);
+                        }
+                        if constexpr (kWriteResidualOut)
+                            ptx::st_evict_first(res_out_chunk_ptr + vec_idx, res_out_u4);
+                    }
+                }
+
+                float inv_rms = 1.0f;
+                if constexpr (kWithRMSNorm) {
+                    if constexpr (not kWithResidual) {
+                        #pragma unroll
+                        for (uint32_t i = 0; i < kNumLoadUint4PerLane * kNumF32PairsPerLoadUint4; ++ i) {
+                            if constexpr (not kIsOutputFP32)
+                                reduced[i] = ptx::cvt_bf16x2_to_fp32x2(__float22bfloat162_rn(reduced[i]));
+                            sum_sq_acc[i & 3] = __ffma2_rn(reduced[i], reduced[i], sum_sq_acc[i & 3]);
+                        }
                     }
                     const auto sum_01 = __fadd2_rn(sum_sq_acc[0], sum_sq_acc[1]);
                     const auto sum_23 = __fadd2_rn(sum_sq_acc[2], sum_sq_acc[3]);
@@ -3320,18 +3402,114 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             sum_sq += ptx::ld_shared(stage + (epilogue_warp_idx ^ peer));
                         rms_stage_idx ^= 1;
                     }
-                    const float inv_rms = rsqrtf(sum_sq * (1.0f / static_cast<float>(kHidden)) + rms_eps);
+                    inv_rms = rsqrtf(sum_sq * (1.0f / static_cast<float>(kHidden)) + combine_epilogue.rms_eps);
                     const auto inv_rms2 = make_float2(inv_rms, inv_rms);
-                    #pragma unroll
-                    for (uint32_t j = 0; j < kNumLoadUint4PerLane; ++ j) {
-                        const uint32_t base_elem_idx = chunk * kNumLoadElemsPerChunk + (j * 32 + lane_idx) * kNumElemsPerLoadUint4;
+                    const auto w_offset2 = make_float2(combine_epilogue.rms_weight_offset, combine_epilogue.rms_weight_offset);
+                    if constexpr (kDirectRMSWeightLoad) {
+                        const auto rms_w_chunk_ptr =
+                            reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(combine_epilogue.rms_weights) + chunk * kNumChunkBytes);
                         #pragma unroll
-                        for (uint32_t l = 0; l < kNumF32PairsPerLoadUint4; ++ l) {
-                            const auto w = ptx::ld_shared(reinterpret_cast<const float2*>(smem_rms_weights + base_elem_idx + l * 2));
-                            auto& acc = reduced[j * kNumF32PairsPerLoadUint4 + l];
-                            acc = __fmul2_rn(__fmul2_rn(acc, inv_rms2), w);
+                        for (uint32_t j = 0; j < kNumUint4PerLane; ++ j) {
+                            const uint4 w_u4 = __ldg(rms_w_chunk_ptr + j * 32 + lane_idx);
+                            const auto w_bf16 = reinterpret_cast<const nv_bfloat162*>(&w_u4);
+                            if constexpr (kIsOutputMXFP8) {
+                                uint4 staged_u4;
+                                auto staged_bf16 = reinterpret_cast<nv_bfloat162*>(&staged_u4);
+                                #pragma unroll
+                                for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l) {
+                                    const float2 w = __fadd2_rn(ptx::cvt_bf16x2_to_fp32x2(w_bf16[l]), w_offset2);
+                                    auto& acc = reduced[j * kNumElemsPerUint4 + l];
+                                    acc = __fmul2_rn(__fmul2_rn(acc, inv_rms2), w);
+                                    staged_bf16[l] = __float22bfloat162_rn(acc);
+                                }
+                                combine_load_buffer[0][j * 32 + lane_idx] = staged_u4;
+                            } else {
+                                #pragma unroll
+                                for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l) {
+                                    const float2 w = __fadd2_rn(ptx::cvt_bf16x2_to_fp32x2(w_bf16[l]), w_offset2);
+                                    auto& acc = reduced[j * kNumElemsPerUint4 + l];
+                                    acc = __fmul2_rn(__fmul2_rn(acc, inv_rms2), w);
+                                }
+                            }
+                        }
+                    } else {
+                        #pragma unroll
+                        for (uint32_t j = 0; j < kNumLoadUint4PerLane; ++ j) {
+                            const uint32_t base_elem_idx = chunk * kNumLoadElemsPerChunk + (j * 32 + lane_idx) * kNumElemsPerLoadUint4;
+                            #pragma unroll
+                            for (uint32_t l = 0; l < kNumF32PairsPerLoadUint4; ++ l) {
+                                const auto w = ptx::ld_shared(reinterpret_cast<const float2*>(smem_rms_weights + base_elem_idx + l * 2));
+                                auto& acc = reduced[j * kNumF32PairsPerLoadUint4 + l];
+                                acc = __fmul2_rn(__fmul2_rn(acc, inv_rms2), w);
+                            }
                         }
                     }
+                }
+
+                // MXFP8 `y` (1x32 UE8M0 scales): quantize BF16 staged in `combine_load_buffer[0]`
+                if constexpr (kIsOutputMXFP8) {
+                    if constexpr (not kWithRMSNorm) {
+                        #pragma unroll
+                        for (uint32_t j = 0; j < kNumUint4PerLane; ++ j) {
+                            uint4 staged_u4;
+                            auto staged_bf16 = reinterpret_cast<nv_bfloat162*>(&staged_u4);
+                            #pragma unroll
+                            for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l)
+                                staged_bf16[l] = __float22bfloat162_rn(reduced[j * kNumElemsPerUint4 + l]);
+                            combine_load_buffer[0][j * 32 + lane_idx] = staged_u4;
+                        }
+                    }
+                    const auto y_u64_chunk_ptr =
+                        reinterpret_cast<uint64_t*>(y) +
+                        static_cast<uint64_t>(token_idx) * (kHidden / 8) +
+                        chunk * (kNumLoadElemsPerChunk / 8);
+                    const uint32_t sf_stride = combine_epilogue.y_sf_stride_i32;
+                    const bool is_swizzled = combine_epilogue.y_sf_swizzled;
+                    const uint32_t sf_base = is_swizzled ?
+                        ((token_idx >> 7) * sf_stride + chunk * (kNumLoadElemsPerChunk / 128)) * 128u +
+                        (token_idx & 31u) * 4u + ((token_idx >> 5) & 3u) :
+                        chunk * (kNumLoadElemsPerChunk / 128) * sf_stride + token_idx;
+                    const uint32_t sf_step = is_swizzled ? 128u : sf_stride;
+                    const uint32_t lane_sf_off = (lane_idx >> 4) * sf_step;
+                    #pragma unroll 1
+                    for (uint32_t j = 0; j < kNumUint4PerLane; ++ j) {
+                        const uint4 v_u4 = combine_load_buffer[0][j * 32 + lane_idx];
+                        const auto v_bf16 = reinterpret_cast<const nv_bfloat162*>(&v_u4);
+                        const float2 r0 = ptx::cvt_bf16x2_to_fp32x2(v_bf16[0]);
+                        const float2 r1 = ptx::cvt_bf16x2_to_fp32x2(v_bf16[1]);
+                        const float2 r2 = ptx::cvt_bf16x2_to_fp32x2(v_bf16[2]);
+                        const float2 r3 = ptx::cvt_bf16x2_to_fp32x2(v_bf16[3]);
+                        float local_max = fmaxf(
+                            fmaxf(fmaxf(fabsf(r0.x), fabsf(r0.y)), fmaxf(fabsf(r1.x), fabsf(r1.y))),
+                            fmaxf(fmaxf(fabsf(r2.x), fabsf(r2.y)), fmaxf(fabsf(r3.x), fabsf(r3.y))));
+                        float amax = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 1));
+                        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                        amax = fmaxf(amax, 1e-10f);
+                        const uint32_t u = __float_as_uint(amax * (1.0f / 448.0f));
+                        const int32_t sf_exp = static_cast<int32_t>((u >> 23) & 0xFFu) + ((u & 0x7FFFFFu) != 0);
+                        const uint32_t sf_byte = static_cast<uint8_t>(sf_exp);
+                        const float qs = __uint_as_float((254 - sf_exp) << 23);
+                        uint16_t h0, h1, h2, h3;
+                        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(h0) : "f"(r0.x * qs), "f"(r0.y * qs));
+                        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(h1) : "f"(r1.x * qs), "f"(r1.y * qs));
+                        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(h2) : "f"(r2.x * qs), "f"(r2.y * qs));
+                        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(h3) : "f"(r3.x * qs), "f"(r3.y * qs));
+                        const uint32_t lo = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+                        const uint32_t hi = static_cast<uint32_t>(h2) | (static_cast<uint32_t>(h3) << 16);
+                        y_u64_chunk_ptr[j * 32 + lane_idx] =
+                            static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+                        const uint32_t s1 = __shfl_down_sync(0xffffffffu, sf_byte, 4);
+                        const uint32_t s2 = __shfl_down_sync(0xffffffffu, sf_byte, 8);
+                        const uint32_t s3 = __shfl_down_sync(0xffffffffu, sf_byte, 12);
+                        if ((lane_idx & 15u) == 0u) {
+                            combine_epilogue.y_sf[sf_base + lane_sf_off + j * 2u * sf_step] = static_cast<int32_t>(
+                                sf_byte | (s1 << 8) | (s2 << 16) | (s3 << 24));
+                        }
+                    }
+                    // Order generic smem staging stores/loads to combine_load_buffer[0] before next token's TMA load
+                    cutlass::arch::fence_view_async_shared();
+                    __syncwarp();
+                    continue;
                 }
 
                 // FP32 `y`: every lane stores its own contiguous elements

@@ -251,6 +251,7 @@ MEGA_MOE_BLACKWELL=(
   test_mega_moe_global_tokens.py
   test_mega_moe_pre_dispatch.py
   test_mega_moe_relu2.py
+  test_mega_moe_combine_epilogue.py
   test_powlu_mega_moe.py
 )
 MEGA_MOE_HOPPER=(
@@ -311,6 +312,7 @@ elif [ "${ARCH_MAJOR}" -ge 10 ]; then
       --num-tokens 4096 --num-max-tokens-per-rank 4096
     run_test test_mega_moe_global_tokens.py --num-processes "${L1_NPROC}" --x-scales
     run_test test_mega_moe_relu2.py --num-processes "${NPROC}"
+    run_test test_mega_moe_combine_epilogue.py --num-processes "${L1_NPROC}"
     run_test test_powlu_mega_moe.py --num-processes "${NPROC}"
   else
     skip_test test_mega_moe_nvfp4_alphas.py "requires at least 2 ranks"
