@@ -65,6 +65,9 @@ struct MegaMoEConfig {
     MegaMoEMainloop mainloop;
     bool use_simt_pull;
 
+    // Non-blocking L1 -> L2 readiness release
+    bool use_async_l2_release;
+
     friend std::ostream& operator << (std::ostream& os, const MegaMoEConfig& config) {
         os << "MegaMoEConfig("
            << "block_m=" << config.block_m << ", block_n=" << config.block_n << ", block_k=" << config.block_k
@@ -81,7 +84,8 @@ struct MegaMoEConfig {
            << ", num_epilogue_threads=" << config.num_epilogue_threads
            << ", num_bytes_per_pull=" << config.num_bytes_per_pull << ", num_pull_tokens=" << config.num_pull_tokens
            << ", mainloop=" << to_mainloop_name(config.mainloop)
-           << ", use_simt_pull=" << config.use_simt_pull << ")";
+           << ", use_simt_pull=" << config.use_simt_pull
+           << ", use_async_l2_release=" << config.use_async_l2_release << ")";
         return os;
     }
 };
@@ -378,9 +382,6 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     // Tensor memory pointer
     const int smem_tmem_ptr = 4;
 
-    const int smem_sf_inv_lut = math::use_nvfp4_sf_inv_lut(mma_kind == MmaKind::NVFP4, block_m) ?
-        static_cast<int>(math::kNumNVFP4SFInvLutEntries * sizeof(float)) : 0;
-
     // One SF word packs 4 UE8M0 bytes, so a stage holds `ceil(block_k / (gran_k * 4))` words per row
     const int smem_sfa_per_stage = is_mma_with_sf(mma_kind) ?
         sf_block_m * ceil_div(block_k, gran_k * 4) * 4 : 0;
@@ -399,7 +400,7 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
 
     // Non-dispatch fixed region
     const int smem_non_dispatch_fixed = smem_cd + smem_amax_reduction + smem_amax_exchange + smem_barriers +
-        smem_task_info + smem_tmem_ptr + smem_sf_inv_lut;
+        smem_task_info + smem_tmem_ptr;
 
     // Cap `num_pull_tokens` to the largest batch that still leaves at least `min_stages` pipeline stages
     int eff_pull_tokens = num_pull_tokens;
@@ -514,6 +515,11 @@ static MegaMoEConfig get_mega_moe_config(
     DG_HOST_ASSERT(is_mega_moe_mainloop_valid(
         policy.mainloop, sm10x_arch, mma_kind, fp4_weights, block_m, block_k, gran_k, num_stages));
 
+    // Async L1 -> L2 release: gated by measured perf, `DG_MEGA_MOE_L2_ASYNC_RELEASE=0/1` overrides
+    const int async_l2_release_env = deep_jit::get_env<int>("DG_MEGA_MOE_L2_ASYNC_RELEASE", -1);
+    const bool use_async_l2_release = async_l2_release_env >= 0 ? async_l2_release_env != 0 :
+        hidden < 2 * intermediate_hidden or (hidden == 2 * intermediate_hidden and sm10x_arch != SM10xArch::SM107);
+
     const auto config = MegaMoEConfig {
         block_m, block_n, block_k,
         load_block_m, load_block_n, store_block_m_l1, store_block_m_l2,
@@ -523,7 +529,8 @@ static MegaMoEConfig get_mega_moe_config(
         num_stages, smem_size,
         num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads,
         num_bytes_per_pull, num_pull_tokens,
-        policy.mainloop, policy.use_simt_pull
+        policy.mainloop, policy.use_simt_pull,
+        use_async_l2_release
     };
 
     // Print configs for the first time
