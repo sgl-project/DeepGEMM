@@ -24,11 +24,11 @@ namespace deep_gemm {
 //
 // Differences from SM100 path:
 //   * FP8 activations; routed weights are FP8 or software-decoded MXFP4.
-//   * Activation/weight scale factors (SF) are float, not UE8M0 int + per-32
-//     UTCCP layout. L1 activation SF and weight SF are per-128 K; the fused L1
-//     epilogue writes the L2 activation SF at per-128 or per-64 K granularity (kL2ActSFK).
+//   * Activation SFs are float: per-128 K in L1 and per-128 or per-64 K in L2.
+//     FP8 weights use block-(128, 128) float SFs; MXFP4 uses per-K32 UE8M0
+//     offsets and per-expert float secondary scales.
 //   * No tensor memory: WGMMA accumulators are register-resident.
-//   * Cluster size is at most 2 (TMA multicast on A); no 2-CTA UMMA.
+//   * Cluster size is at most 2 (TMA multicast on B); no 2-CTA UMMA.
 // ============================================================================
 
 class SM90FP8FusedMegaMoERuntime final {
@@ -77,7 +77,7 @@ public:
         const float* l1_mxfp4_secondary;
         const uint8_t* l2_mxfp4_sfb;
         const float* l2_mxfp4_secondary;
-        // MXFP4 tiled weight layout only (decode modes 3..5): raw pointers to the [E, N / 256, K / 128, 16 KiB] payloads
+        // MXFP4 tiled weight layout only (decode modes 3..7): raw pointers to the [E, N / 256, K / 128, 16 KiB] payloads
         const uint8_t* l1_mxfp4_tiled_w;
         const uint8_t* l2_mxfp4_tiled_w;
 
@@ -249,7 +249,7 @@ static void sm90_fp8_fused_mega_moe(
     const bool& mxfp4_preexpanded = false
 ) {
     const bool mxfp4_weights = mxfp4_scales.has_value();
-    // tiled MXFP4 weights (4D [E, N / 256, K / 128, 16384]) select decode modes 3..5; row-major [E, N, K / 2] keeps modes 0..2
+    // Tiled MXFP4 weights select decode modes 3..7; row-major weights keep modes 0..2.
     const bool mxfp4_tiled = mxfp4_weights and l1_weights.dim() == 4;
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;

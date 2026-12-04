@@ -24,7 +24,7 @@ static constexpr uint64_t kSM90FusedSplitKBytes =
     kSM90FusedSplitKFlagBytes + static_cast<uint64_t>(kSM90FusedSplitKTileSlots) * kSM90FusedSplitKTileFloats * sizeof(float);
 
 // Combine staging ladder of `impls/sm90_fp8_fused_mega_moe.cuh`, shared with the host so a hidden size the
-// vectorization cannot serve is reported before NVRTC sees the specialization. Three whole-row slots per combine
+// vectorization cannot serve is reported before JIT compilation. Three whole-row slots per combine
 // warp; the row is combined in chunks when they do not fit the shared memory in front of the barriers.
 static constexpr uint32_t kSM90FusedCombineChunkSlots = 3;
 static constexpr uint32_t kSM90FusedCombineMaxRegistersPerLane = 128;

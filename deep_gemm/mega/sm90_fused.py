@@ -105,7 +105,8 @@ def fp8_mxfp4_mega_moe(y: torch.Tensor,
     ``preexpanded_weights`` optionally supplies caller-owned FP8 tiles produced
     by :func:`expand_mxfp4_mega_moe_weights`. Refresh them on the same stream
     before each layer call. MXFP4 activation and secondary-scale rules still apply.
-    Reuse always selects the split-M tile, including for small or idle ranks.
+    Reuse requires ``l2_act_sf_gran_k=128`` and always selects the split-M tile,
+    including for small or idle ranks.
     """
     if not isinstance(sym_buffer, SM90FusedSymmBuffer):
         raise TypeError('fp8_mxfp4_mega_moe requires an SM90FusedSymmBuffer (fused=True)')

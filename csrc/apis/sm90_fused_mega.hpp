@@ -243,6 +243,8 @@ static void sm90_fused_fp8_mega_moe(
 
     // Check stats counter
     if (cumulative_local_expert_recv_stats.has_value()) {
+        DG_HOST_ASSERT(cumulative_local_expert_recv_stats->is_cuda() and
+                       cumulative_local_expert_recv_stats->device() == y.device());
         DG_HOST_ASSERT(cumulative_local_expert_recv_stats->scalar_type() == torch::kInt);
         DG_HOST_ASSERT(cumulative_local_expert_recv_stats->numel() ==
                        num_experts_per_rank);
@@ -291,7 +293,7 @@ static void sm90_fused_fp8_mega_moe(
 // SM90 fused MegaMoE with packed MXFP4 routed weights (opt-in; PR #411 weight format): each weight is the processed triple
 // `(packed E2M1 int8 [E, N, K/2], relative UE8M0 uint8 [E, N, K/32] with physical [E, K/128, N, 4] payload, FP32 secondary [E])`
 // returned by `transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90`. Activations, the symm buffer and the schedule are those of
-// `sm90_fused_fp8_mega_moe`; phase 1 always runs the routed split-N BLOCK_M 64 x BLOCK_N 256 tile.
+// `sm90_fused_fp8_mega_moe`. Row weights use split-N; tiled weights also support split-M, which preexpanded weights require.
 static void sm90_fused_fp8_mxfp4_mega_moe(
     const torch::Tensor& y,
     const std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>& l1_weights_tuple,
@@ -375,6 +377,8 @@ static void sm90_fused_fp8_mxfp4_mega_moe(
     }
 
     if (cumulative_local_expert_recv_stats.has_value()) {
+        DG_HOST_ASSERT(cumulative_local_expert_recv_stats->is_cuda() and
+                       cumulative_local_expert_recv_stats->device() == y.device());
         DG_HOST_ASSERT(cumulative_local_expert_recv_stats->scalar_type() == torch::kInt);
         DG_HOST_ASSERT(cumulative_local_expert_recv_stats->numel() == num_experts_per_rank);
         DG_HOST_ASSERT(cumulative_local_expert_recv_stats->is_contiguous());

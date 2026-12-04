@@ -185,6 +185,15 @@ def run_case(name, m, fm, args, rank, nr, group, seed):
         dist.barrier()
         return ok
 
+    if getattr(args, 'check_stats_device', False):
+        cpu_stats = torch.zeros(epr, dtype=torch.int32, device='cpu')
+        try:
+            launch(torch.empty(m, hidden, dtype=torch.bfloat16, device='cuda'), cpu_stats)
+        except RuntimeError as error:
+            assert 'cumulative_local_expert_recv_stats' in str(error), str(error)
+        else:
+            raise AssertionError('CPU recv stats must be rejected before launching the kernel')
+
     outs = []
     vary_routes = args.graph and args.reuse == 'mask' and args.repeat > 1
     routes = [topk_idx]
@@ -252,7 +261,7 @@ def worker(local_rank, nlr, args):
         cases = (
             dict(hidden=1024, ih=512, topk=4, expect_error='SM90 MXFP4 register-A requires'),
             dict(hidden=1024, ih=2048, topk=6, expect_error='SM90 MXFP4 decode combine requires'),
-            dict(hidden=1024, ih=2048, topk=4),
+            dict(hidden=1024, ih=2048, topk=4, check_stats_device=True),
             dict(hidden=1536, ih=1024, topk=6),
             dict(hidden=4096, ih=1024, topk=6, split_k=True, m=[1]),
             dict(hidden=4096, ih=2048, topk=6, capacity=20480, sms=78),

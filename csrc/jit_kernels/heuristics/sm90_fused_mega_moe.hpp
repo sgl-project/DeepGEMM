@@ -521,7 +521,7 @@ static std::pair<int, int> get_pipeline_config_sm90_fused(
 }
 
 // Mirror the kernel's pre-barrier region (send buffers, CD staging and the GEMM stages) so a hidden size the
-// combine vectorization cannot serve is rejected before NVRTC sees the specialization.
+// combine vectorization cannot serve is rejected before JIT compilation.
 static uint32_t get_sm90_fused_pre_barrier_smem_size_for_combine(
     const int& hidden, const MegaMoESM90FusedConfig& config) {
     constexpr int kSmemAlignment = 1024;
