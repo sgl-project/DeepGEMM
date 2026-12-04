@@ -1,4 +1,8 @@
-"""Fused SM90 MegaMoE APIs, derived from PR #440 and extended with MXFP4."""
+"""SM90 FP8/FP4 MegaMoE APIs, derived from PR #440 and extended with MXFP4.
+
+Activations are FP8. MXFP4 weights are decoded to FP8 operands for WGMMA;
+SM90 does not support native FP4 matrix multiplication.
+"""
 import torch
 from typing import Optional, Tuple, Union
 
@@ -19,10 +23,10 @@ from .mxfp4 import (
     _validate_processed_mxfp4_kernel_weights,
 )
 
-def _default_l2_act_sf_gran_k_sm90_fused(hidden: int, intermediate_hidden: int) -> int:
+def _default_l2_act_sf_gran_k_sm90_fp8_fp4(hidden: int, intermediate_hidden: int) -> int:
     return 128 if hidden % 512 == 0 and (2 * intermediate_hidden) % 512 == 0 else 64
 
-class SM90FusedSymmBuffer:
+class SM90FP8FP4SymmBuffer:
     def __init__(self, group: dist.ProcessGroup,
                  num_experts: int,
                  num_max_tokens_per_rank: int, num_topk: int,
@@ -37,16 +41,16 @@ class SM90FusedSymmBuffer:
         self.num_topk = num_topk
         self.hidden = hidden
         self.intermediate_hidden = intermediate_hidden
-        # Wave-size knob; it selects the schedule the buffer is sized for (get_buffer_schedule_sm90_fused in
-        # csrc/jit_kernels/heuristics/sm90_fused_mega_moe.hpp): None (0) = the default, a lag-sized ring running the L2-lag schedule
+        # Wave-size knob; it selects the schedule the buffer is sized for (get_buffer_schedule_sm90_fp8_fp4 in
+        # csrc/jit_kernels/heuristics/sm90_fp8_fp4_mega_moe.hpp): None (0) = the default, a lag-sized ring running the L2-lag schedule
         # from 1024 tokens per rank and full-pool buffers below that; -1 = wave schedule, ring sized by the occupancy heuristic;
         # N > 0 = wave schedule, ring sized for a fixed wave of N experts
         self.num_experts_per_wave = 0 if num_experts_per_wave is None else num_experts_per_wave
         self.l2_act_sf_gran_k = l2_act_sf_gran_k if l2_act_sf_gran_k is not None else \
-            _default_l2_act_sf_gran_k_sm90_fused(hidden, intermediate_hidden)
+            _default_l2_act_sf_gran_k_sm90_fp8_fp4(hidden, intermediate_hidden)
 
         num_bytes, num_ring_tokens, l2_lag_encoded = \
-            _C.get_symm_buffer_size_for_sm90_fused_mega_moe(
+            _C.get_symm_buffer_size_for_sm90_fp8_fp4_mega_moe(
                 group.size(), num_experts,
                 num_max_tokens_per_rank, num_topk,
                 hidden, intermediate_hidden,
@@ -62,7 +66,7 @@ class SM90FusedSymmBuffer:
         (self.x, self.x_sf,
          self.topk_idx, self.topk_weights,
          self.l1_acts, self.l1_acts_sf,
-         self.l2_acts, self.l2_acts_sf) = _C.slice_symm_buffer_for_sm90_fused_mega_moe(
+         self.l2_acts, self.l2_acts_sf) = _C.slice_symm_buffer_for_sm90_fp8_fp4_mega_moe(
             self.buffer, group.size(), num_experts, num_max_tokens_per_rank,
             num_topk, hidden, intermediate_hidden, use_fp8_dispatch, activation,
             self.num_ring_tokens, self.l2_act_sf_gran_k)
@@ -80,7 +84,7 @@ class SM90FusedSymmBuffer:
 def fp8_mxfp4_mega_moe(y: torch.Tensor,
                        l1_weights: _MXFP4ProcessedWeights,
                        l2_weights: _MXFP4ProcessedWeights,
-                       sym_buffer: SM90FusedSymmBuffer,
+                       sym_buffer: SM90FP8FP4SymmBuffer,
                        cumulative_local_expert_recv_stats: Optional[torch.Tensor] = None,
                        recipe: Tuple[int, int, int] = (1, 1, 32),
                        activation: str = 'swiglu',
@@ -90,7 +94,7 @@ def fp8_mxfp4_mega_moe(y: torch.Tensor,
                        num_tokens_bound: Optional[int] = None,
                        split_k: bool = False,
                        preexpanded_weights: Optional[Tuple[torch.Tensor, torch.Tensor]] = None):
-    """SM90 fused MegaMoE with packed MXFP4 routed weights (opt-in).
+    """SM90 FP8/FP4 MegaMoE with packed MXFP4 routed weights (opt-in).
 
     ``split_k`` is a hint that the call is a decode step of ONE global token (the same value on every rank); it selects the instance
     that splits every tile's K over two CTAs when this rank's routing allows (results stay correct for any routing). Leave it off
@@ -108,8 +112,8 @@ def fp8_mxfp4_mega_moe(y: torch.Tensor,
     Reuse requires ``l2_act_sf_gran_k=128`` and always selects the split-M tile,
     including for small or idle ranks.
     """
-    if not isinstance(sym_buffer, SM90FusedSymmBuffer):
-        raise TypeError('fp8_mxfp4_mega_moe requires an SM90FusedSymmBuffer (fused=True)')
+    if not isinstance(sym_buffer, SM90FP8FP4SymmBuffer):
+        raise TypeError('fp8_mxfp4_mega_moe requires an SM90FP8FP4SymmBuffer (fused=True)')
     _validate_processed_mxfp4_kernel_weights(l1_weights, l2_weights)
     expected_local_experts = sym_buffer.num_experts // sym_buffer.group.size()
     expected_l1_shape = (expected_local_experts, 2 * sym_buffer.intermediate_hidden, sym_buffer.hidden // 2)
@@ -126,7 +130,7 @@ def fp8_mxfp4_mega_moe(y: torch.Tensor,
         _validate_preexpanded_weights(l1_weights, l2_weights, preexpanded_weights)
         l1_weights = (preexpanded_weights[0], *l1_weights[1:])
         l2_weights = (preexpanded_weights[1], *l2_weights[1:])
-    _C.sm90_fused_fp8_mxfp4_mega_moe(
+    _C.sm90_fp8_mxfp4_mega_moe(
         y,
         *l1_weights, *l2_weights,
         cumulative_local_expert_recv_stats,

@@ -1,4 +1,4 @@
-"""Exercise fused and existing non-fused FP8 against the upstream reference."""
+"""Exercise FP8 on the SM90 FP8/FP4 and legacy paths against the upstream reference."""
 import argparse
 import torch
 import torch.distributed as dist
@@ -11,11 +11,11 @@ def worker(local_rank, nr, args):
     rank, nr, group = init_dist(local_rank, nr)
     factory = deep_gemm.get_symm_buffer_for_sm90_mega_moe
     if args.fused:
-        def fused_factory(*a, **kw):
+        def fp8_fp4_factory(*a, **kw):
             return factory(*a, **kw, fused=True,
                            num_experts_per_wave=args.experts_per_wave,
                            l2_act_sf_gran_k=args.gran or None)
-        deep_gemm.get_symm_buffer_for_mega_moe = fused_factory
+        deep_gemm.get_symm_buffer_for_mega_moe = fp8_fp4_factory
     if args.bound:
         launch = deep_gemm.fp8_mega_moe
 
@@ -30,6 +30,7 @@ def worker(local_rank, nr, args):
                        num_experts=args.experts_per_rank * nr, num_topk=6,
                        fast_math=fm, num_repeated_launches=1,
                        num_graph_replays=2)
+            # Keep scenario IDs stable: the reference derives RNG seeds from them.
             reference._run_accuracy_scenario(f'fp8.fused{args.fused}.m{m}.fm{int(fm)}', cfg,
                                     rank, nr, group, 0.01)
     dist_print('FP8 SUMMARY fails=[]', once_in_node=True)
@@ -44,7 +45,7 @@ if __name__ == '__main__':
     p.add_argument('--hidden', type=int, default=4096)
     p.add_argument('--ih', type=int, default=2048)
     p.add_argument('--experts-per-rank', type=int, default=32)
-    p.add_argument('--fused', action='store_true')
+    p.add_argument('--fused', action='store_true', help='Use the SM90 FP8/FP4 path instead of legacy FP8')
     p.add_argument('--capacity', type=int, default=128)
     p.add_argument('--bound', action='store_true')
     p.add_argument('--experts-per-wave', type=int, default=None)

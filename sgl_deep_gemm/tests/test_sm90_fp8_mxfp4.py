@@ -1,4 +1,4 @@
-"""PR440 fused MegaMoE + opt-in MXFP4 routed weights: correctness against an independent PyTorch reference.
+"""SM90 FP8/FP4 MegaMoE with MXFP4 routed weights: correctness against an independent PyTorch reference.
 
 Weights follow PR #411's contract: per_token_cast_to_fp4(gran_k=32, ue8m0) -> transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90.
 The reference dequantizes the *transformed* triple back to logical [gate | up] rows (sign restore, deinterleave, scale layout

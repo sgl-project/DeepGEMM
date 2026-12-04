@@ -8,10 +8,10 @@
 #include "runtime_utils.hpp"
 
 #include <deep_gemm/layout/mega_moe_inference.cuh>
-#include <deep_gemm/layout/sm90_fused_mega_moe.cuh>
+#include <deep_gemm/layout/sm90_fp8_fp4_mega_moe.cuh>
 #include <deep_gemm/layout/sym_buffer.cuh>
 
-#include "../heuristics/sm90_fused_mega_moe.hpp"
+#include "../heuristics/sm90_fp8_fp4_mega_moe.hpp"
 
 namespace deep_gemm {
 
@@ -19,8 +19,8 @@ namespace deep_gemm {
 // ============================================================================
 // SM90 (Hopper) FP8 MegaMoE host runtime
 // ----------------------------------------------------------------------------
-// This is the SM90 counterpart of `SM100FP8FP4MegaMoERuntime`. The kernel
-// itself lives in `deep_gemm/impls/sm90_fp8_fused_mega_moe.cuh`.
+// SM90 counterpart of `sm100_fp8_fp4_mega_moe` in `sm100_fp8_fp4_mega_moe_inference.hpp`.
+// The device kernel lives in `deep_gemm/impls/sm90_fp8_fp4_mega_moe.cuh`.
 //
 // Differences from SM100 path:
 //   * FP8 activations; routed weights are FP8 or software-decoded MXFP4.
@@ -31,7 +31,7 @@ namespace deep_gemm {
 //   * Cluster size is at most 2 (TMA multicast on B); no 2-CTA UMMA.
 // ============================================================================
 
-class SM90FP8FusedMegaMoERuntime final {
+class SM90FP8FP4MegaMoERuntime final {
 public:
     struct Args {
         // Templated arguments
@@ -47,7 +47,7 @@ public:
         bool l2_epilogue_requires_full_sync;
         bool half_l2_cd;
         int num_ring_tokens;
-        MegaMoESM90FusedConfig config;
+        MegaMoESM90FP8FP4Config config;
 
         // Runtime arguments
         void* y;
@@ -87,12 +87,12 @@ public:
 
     static void compile_and_launch(const std::string& tag, const Args& args) {
         auto code = std::format(R"(
-#include <deep_gemm/impls/sm90_fp8_fused_mega_moe.cuh>
+#include <deep_gemm/impls/sm90_fp8_fp4_mega_moe.cuh>
 
 using namespace deep_gemm;
 
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&sm90_fp8_fused_mega_moe_impl<
+    auto ptr = reinterpret_cast<void*>(&sm90_fp8_fp4_mega_moe_impl<
         {},
         {},
         {},
@@ -224,7 +224,7 @@ static void __instantiate_kernel() {{
     }
 };
 
-static void sm90_fp8_fused_mega_moe(
+static void sm90_fp8_fp4_mega_moe(
     const torch::Tensor& y,
     const torch::Tensor& l1_acts, const torch::Tensor& l1_acts_sf,
     const torch::Tensor& l2_acts, const torch::Tensor& l2_acts_sf,
@@ -244,7 +244,7 @@ static void sm90_fp8_fused_mega_moe(
     const int& l2_lag_encoded = -1,
     // MXFP4 routed weights: l1/l2_weights are packed int8 [E, N, K/2] and the *_weights_sf arguments are ignored
     const std::optional<std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>>& mxfp4_scales = std::nullopt,
-    // MXFP4: the caller's split-K hint (one global token; heuristics get_mega_moe_config_sm90_fused)
+    // MXFP4: the caller's split-K hint (one global token; heuristics get_mega_moe_config_sm90_fp8_fp4)
     const bool& split_k_hint = false,
     const bool& mxfp4_preexpanded = false
 ) {
@@ -253,18 +253,18 @@ static void sm90_fp8_fused_mega_moe(
     const bool mxfp4_tiled = mxfp4_weights and l1_weights.dim() == 4;
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
-    const auto num_max_pool_tokens_h = get_num_max_pool_tokens_sm90_fused(
+    const auto num_max_pool_tokens_h = get_num_max_pool_tokens_sm90_fp8_fp4(
         num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
     // SF pools are sized by the data pool (ring capacity when ringing), so the
     // padded token count must be derived from the same base as the allocation
-    // side in `get_symm_buffer_size_for_sm90_fused_mega_moe`.
+    // side in `get_symm_buffer_size_for_sm90_fp8_fp4_mega_moe`.
     const int num_data_pool_tokens =
         num_ring_tokens == 0 ? num_max_pool_tokens_h : num_ring_tokens;
-    const int num_padded_sf_pool_tokens = get_num_padded_sf_pool_tokens_sm90_fused(num_data_pool_tokens);
+    const int num_padded_sf_pool_tokens = get_num_padded_sf_pool_tokens_sm90_fp8_fp4(num_data_pool_tokens);
     DG_HOST_ASSERT(static_cast<int>(l1_acts_sf.size(0)) == num_padded_sf_pool_tokens);
 
     // Heuristics
-    const auto config = get_mega_moe_config_sm90_fused(
+    const auto config = get_mega_moe_config_sm90_fp8_fp4(
         num_ranks, num_experts, num_experts_per_rank,
         num_max_tokens_per_rank, num_tokens, num_topk,
         hidden, intermediate_hidden, num_padded_sf_pool_tokens, l2_act_sf_gran_k,
@@ -283,7 +283,7 @@ static void sm90_fp8_fused_mega_moe(
         config.mxfp4_decode_mode == 3 and config.mxfp4_expanded_buffers == 2 and
         not config.mxfp4_swap_ab and l2_act_sf_gran_k == 128));
     // a BLOCK_M outside the SM90 candidate set would index SF rows past the pool sized above
-    DG_HOST_ASSERT(is_candidate_block_m_sm90_fused(config.block_m) and
+    DG_HOST_ASSERT(is_candidate_block_m_sm90_fp8_fp4(config.block_m) and
                    config.num_padded_sf_pool_tokens >= (num_data_pool_tokens / config.block_m) * align(config.block_m, 128));
     const int default_epilogue_registers =
         config.num_epilogue_threads == 512 ? 112 : 0;
@@ -365,21 +365,21 @@ static void sm90_fp8_fused_mega_moe(
     const int wg_split_n = split_n_warpgroups ? num_epilogue_warpgroups_h :
         (split_mn_warpgroups ? 2 : 1);
     DG_HOST_ASSERT(wg_split_m * wg_split_n == num_epilogue_warpgroups_h);
-    const auto combine_smem_bytes = get_sm90_fused_pre_barrier_smem_size_for_combine(hidden, config);
-    if (not layout::is_sm90_fused_moe_combine_vectorization_legal(
+    const auto combine_smem_bytes = get_sm90_fp8_fp4_pre_barrier_smem_size_for_combine(hidden, config);
+    if (not layout::is_sm90_fp8_fp4_moe_combine_vectorization_legal(
             static_cast<uint32_t>(hidden),
             static_cast<uint32_t>(config.num_epilogue_threads / 32),
             combine_smem_bytes,
             split_mn_warpgroups))
         DG_HOST_UNREACHABLE(
-            "SM90 fused FP8 MegaMoE hidden size is incompatible with the selected combine vectorization");
+            "SM90 FP8/FP4 MegaMoE hidden size is incompatible with the selected combine vectorization");
     if (mxfp4_weights and decode_split_n_path) {
         const auto num_combine_warps = config.num_epilogue_threads / 32;
-        const auto num_chunks = layout::get_sm90_fused_moe_combine_num_chunks(
+        const auto num_chunks = layout::get_sm90_fp8_fp4_moe_combine_num_chunks(
             hidden, num_combine_warps, combine_smem_bytes, split_mn_warpgroups);
-        const auto hidden_bytes = hidden * layout::kSM90FusedCombineElemBytes;
+        const auto hidden_bytes = hidden * layout::kSM90FP8FP4CombineElemBytes;
         const auto chunk_bytes = hidden_bytes / num_chunks;
-        const auto slice_bytes = layout::get_sm90_fused_mxfp4_combine_slice_bytes(
+        const auto slice_bytes = layout::get_sm90_mxfp4_combine_slice_bytes(
             hidden, num_topk, num_combine_warps, chunk_bytes);
         if (hidden_bytes % slice_bytes != 0 or num_topk * slice_bytes > chunk_bytes)
             DG_HOST_UNREACHABLE(std::format(
@@ -420,16 +420,16 @@ static void sm90_fp8_fused_mega_moe(
 
     // Programmatic dependent launch: a launch that carries the attribute must run the instantiation with the matching griddepcontrol
     // wait + trigger (the wait-less cubin could read the pre-dispatch outputs before they are flushed); calls of at most
-    // kSm90FusedPdlMaxTokens tokens per rank take the attribute on their own.
-    const int rule_tokens_per_rank = sm90_fused_rule_tokens_per_rank(num_tokens, num_tokens_bound);
+    // kSm90FP8FP4PdlMaxTokens tokens per rank take the attribute on their own.
+    const int rule_tokens_per_rank = sm90_fp8_fp4_rule_tokens_per_rank(num_tokens, num_tokens_bound);
     // Honour the global PDL setting from DeepJIT.
-    const bool pdl = jit->default_launch_options.enable_pdl.value_or(false) or rule_tokens_per_rank <= kSm90FusedPdlMaxTokens;
+    const bool pdl = jit->default_launch_options.enable_pdl.value_or(false) or rule_tokens_per_rank <= kSm90FP8FP4PdlMaxTokens;
 
-    const bool pull_eager_publish = config.pull_publish_batch == 1 and rule_tokens_per_rank <= kSm90FusedPullEagerMaxTokens;
+    const bool pull_eager_publish = config.pull_publish_batch == 1 and rule_tokens_per_rank <= kSm90FP8FP4PullEagerMaxTokens;
 
     // Launch
     const auto num_sms = runtime->get_num_sms();
-    const SM90FP8FusedMegaMoERuntime::Args args = {
+    const SM90FP8FP4MegaMoERuntime::Args args = {
         .num_max_tokens_per_rank = num_max_tokens_per_rank,
         .hidden = hidden, .intermediate_hidden = intermediate_hidden,
         .num_experts = num_experts, .num_topk = num_topk,
@@ -475,7 +475,7 @@ static void sm90_fp8_fused_mega_moe(
             .enable_pdl = pdl,
         }
     };
-    SM90FP8FusedMegaMoERuntime::compile_and_launch("sm90_fp8_fused_mega_moe", args);
+    SM90FP8FP4MegaMoERuntime::compile_and_launch("sm90_fp8_fp4_mega_moe", args);
 }
 
 } // namespace deep_gemm

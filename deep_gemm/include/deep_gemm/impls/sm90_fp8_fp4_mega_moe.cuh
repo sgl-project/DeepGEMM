@@ -19,9 +19,9 @@
 #include <deep_gemm/comm/barrier.cuh>
 #include <deep_gemm/layout/sym_buffer.cuh>
 #include <deep_gemm/layout/mega_moe_inference.cuh>
-#include <deep_gemm/layout/sm90_fused_mega_moe.cuh>
+#include <deep_gemm/layout/sm90_fp8_fp4_mega_moe.cuh>
 #include <deep_gemm/mma/sm90.cuh>
-#include <deep_gemm/scheduler/sm90_fused_mega_moe.cuh>
+#include <deep_gemm/scheduler/sm90_fp8_fp4_mega_moe.cuh>
 #include <deep_gemm/ptx/ld_st.cuh>
 #include <deep_gemm/ptx/tma.cuh>
 #include <deep_gemm/ptx/utils.cuh>
@@ -31,7 +31,7 @@ namespace deep_gemm {
 
 // kFastMath SiLU with `ex2.approx.ftz.f32` instead of `__expf`'s non-ftz form: the two only differ when exp(-x) < 2^-126,
 // where `1.0f + e` is 1.0f either way, so the result is bit-identical. Same operation order: e = ex2(x * -log2e), rcp.approx.ftz(1 + e), x * sig.
-__forceinline__ __device__ float sm90_fp8_fused_mega_moe_silu_ftz_exp(float x) {
+__forceinline__ __device__ float sm90_fp8_fp4_mega_moe_silu_ftz_exp(float x) {
     float e;
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(__fmul_rn(-x, 1.4426950408889634f)));
     return x * math::fast_rcp(1.0f + e);
@@ -42,7 +42,7 @@ __forceinline__ __device__ float sm90_fp8_fused_mega_moe_silu_ftz_exp(float x) {
 // on SM90 and only cost precision; the SF pool is already fp32, so this is byte/layout neutral.
 // clamp amax before the reciprocal: padded rows have amax==0, and 448/0=inf -> 0*inf=NaN.
 template <bool MXFP4 = false>
-__forceinline__ __device__ void sm90_fp8_fused_mega_moe_get_e4m3_sf_and_sf_inv(
+__forceinline__ __device__ void sm90_fp8_fp4_mega_moe_get_e4m3_sf_and_sf_inv(
     const float2& amax, float2& sf, float2& sf_inv) {
     constexpr float kScale = 1.0f / 448.0f;
     constexpr float floor = 1e-10f;
@@ -83,7 +83,7 @@ template <
     // 2-CTA cluster with TMA multicast (selected by kMulticastOnB)
     uint32_t kClusterSize = 1,
     bool kMulticastOnB = false,
-    // L2-lag interleaved schedule (scheduler/sm90_fused_mega_moe.cuh); 0 = wave schedule
+    // L2-lag interleaved schedule (scheduler/sm90_fp8_fp4_mega_moe.cuh); 0 = wave schedule
     uint32_t kL2LagUnits = 0,
     // L2 BF16 staging passes per tile (0 = 2 with kHalfL2CD, else 1); 4 = quarter-width buffer
     uint32_t kL2CDPasses = 0,
@@ -94,7 +94,7 @@ template <
     // same via stmatrix.m8n8.x4 (junk rows parked in the weight-SF slot). Needs
     // kL2CDPasses == 4 and the 64x256 tile
     uint32_t kL2StageMode = 0,
-    // programmatic dependent launch (host: forced for calls of at most kSm90FusedPdlMaxTokens tokens per rank, else `deep_gemm.set_pdl`):
+    // programmatic dependent launch (host: forced for calls of at most kSm90FP8FP4PdlMaxTokens tokens per rank, else `deep_gemm.set_pdl`):
     // every thread executes griddepcontrol.wait after the CTA-local prologue and before its first global memory access; the
     // trigger is issued per CTA at TILES_DONE
     bool kPDL = false,
@@ -155,7 +155,7 @@ template <
     uint32_t kNumExpertsPerRank = kNumExperts / kNumRanks
 >
 CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void
-sm90_fp8_fused_mega_moe_impl(void* y,
+sm90_fp8_fp4_mega_moe_impl(void* y,
                        int* cumulative_local_expert_recv_stats,
                        const uint32_t num_tokens,
                        const __grid_constant__ layout::SymBuffer<kNumRanks> sym_buffer,
@@ -231,7 +231,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
     constexpr uint32_t SF_BLOCK_M = math::constexpr_align(BLOCK_M, 128u);
     DG_STATIC_ASSERT(kNumMaxPoolTokens % BLOCK_M == 0, "Invalid SM90 MegaMoE pool size");
     // the host sizes the pool with the same helper the workspace uses, so the template value and the workspace agree
-    DG_STATIC_ASSERT(kNumMaxPoolTokens == layout::get_sm90_fused_max_pool_tokens(kNumRanks, kNumMaxTokensPerRank, kNumTopk, kNumExpertsPerRank),
+    DG_STATIC_ASSERT(kNumMaxPoolTokens == layout::get_sm90_fp8_fp4_max_pool_tokens(kNumRanks, kNumMaxTokensPerRank, kNumTopk, kNumExpertsPerRank),
                      "SM90 MegaMoE pool size does not match the workspace layout");
 
     // Fixed-capacity ring pool: data pools are sized by
@@ -254,10 +254,10 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                      "Invalid SM90 MegaMoE SF pool capacity");
 
     // The words remote ranks write into this workspace (recv counts, done flags, count flags) are double-buffered by launch
-    // parity (SM90FusedWorkspace::t2_bank, non-const: selected after the PDL wait; every role's scheduler holds a reference to
+    // parity (SM90FP8FP4Workspace::t2_bank, non-const: selected after the PDL wait; every role's scheduler holds a reference to
     // this thread's copy), so the kernel needs no exit all-rank barrier before its cleanup, and the head's count exchange
     // completes on per-source release flags instead of an all-rank barrier.
-    auto workspace = layout::SM90FusedWorkspace(
+    auto workspace = layout::SM90FP8FP4Workspace(
         sym_buffer.get_base_ptr(), kNumRanks, kNumExperts, kNumMaxTokensPerRank, kNumTopk,
         kRingCoversFullPool ? 0 : kNumRingTokens);
 
@@ -313,16 +313,16 @@ sm90_fp8_fused_mega_moe_impl(void* y,
     // Combine input area
     const auto combine_token_buffer = layout::Buffer(bf16_token_layout, kNumTopk, kNumMaxTokensPerRank, l2_sf_buffer.get_end_ptr());
 
-    // Split-K region (layout::kSM90FusedSplitK*): ready flags, then the fp32 partials of the K half 1 CTAs
+    // Split-K region (layout::kSM90FP8FP4SplitK*): ready flags, then the fp32 partials of the K half 1 CTAs
     constexpr bool kSplitK = kSplitKMaxTokens > 0;
     // pool blocks of a split-K call: one m-block per expert (kSplitKMaxTokens <= BLOCK_M), and the tile slots of both GEMMs fit
     // (both halves of every L1 tile and every L2 tile in one pass of the grid: m-blocks <= kNumSMs / (2 x L1 n-blocks), Flash 2, Pro 1)
     constexpr uint32_t kSplitKMaxPoolBlocks = kSplitK ?
         math::constexpr_min(math::constexpr_min(kNumExpertsPerRank, kNumSMs / (2 * (L1_SHAPE_N / BLOCK_N))),
                             math::constexpr_min(kNumSMs / (L2_SHAPE_N / BLOCK_N),
-                                                layout::kSM90FusedSplitKTileSlots / ((L1_SHAPE_N + L2_SHAPE_N) / BLOCK_N))) : 0u;
+                                                layout::kSM90FP8FP4SplitKTileSlots / ((L1_SHAPE_N + L2_SHAPE_N) / BLOCK_N))) : 0u;
     const auto split_k_flags = static_cast<uint32_t*>(combine_token_buffer.get_end_ptr());
-    const auto split_k_partials = reinterpret_cast<float*>(math::advance_ptr(combine_token_buffer.get_end_ptr(), layout::kSM90FusedSplitKFlagBytes));
+    const auto split_k_partials = reinterpret_cast<float*>(math::advance_ptr(combine_token_buffer.get_end_ptr(), layout::kSM90FP8FP4SplitKFlagBytes));
 
     // =====================================================================
     // GEMM data types and shape constants
@@ -586,7 +586,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
     constexpr uint32_t kNumTaskPoolTokens = kNumMaxPoolTokens;
     DG_STATIC_ASSERT(kNumTaskPoolTokens <= kNumMaxPoolTokens and kNumTaskPoolTokens % BLOCK_M == 0,
                      "invalid bounded task pool");
-    constexpr uint32_t kNumTileTableEntries = layout::get_sm90_fused_tile_table_entries_compact<uint32_t>(
+    constexpr uint32_t kNumTileTableEntries = layout::get_sm90_fp8_fp4_tile_table_entries_compact<uint32_t>(
         kNumTaskPoolTokens, BLOCK_M, L1_SHAPE_N / BLOCK_N, L2_SHAPE_N / BLOCK_N, kNumSMs);
     constexpr uint32_t SMEM_TILE_TABLE_OFFSET = math::constexpr_align<uint32_t>(
         SMEM_SEND_BUFFER_SIZE + SMEM_CD_SIZE + SMEM_EXPANDED_B_SIZE +
@@ -687,7 +687,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
     if constexpr (kPDL) {
         cudaGridDependencySynchronize();
     }
-    // launch parity -> bank of the remotely written words (see SM90FusedWorkspace::t2_bank). Every thread reads the word here,
+    // launch parity -> bank of the remotely written words (see SM90FP8FP4Workspace::t2_bank). Every thread reads the word here,
     // before any role touches the workspace; SM0's flip in the tail is ordered behind every read of this launch (loaders and
     // math warps sync with their dispatch warps before those pass the routing / tag-1 grid syncs that precede SM0's tail)
     workspace.t2_bank = ptx::ld_relaxed_sys(workspace.get_t2_parity_ptr()) & 1u;
@@ -700,7 +700,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
     constexpr uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N;
     constexpr uint32_t kNumL1BlockKs = L1_SHAPE_K / BLOCK_K;
     constexpr uint32_t kNumL2BlockKs = L2_SHAPE_K / BLOCK_K;
-    auto scheduler = sched::SM90FusedMegaMoEScheduler<
+    auto scheduler = sched::SM90FP8FP4MegaMoEScheduler<
         BLOCK_M, BLOCK_N, BLOCK_K,
         L1_SHAPE_N, L1_SHAPE_K,
         L2_SHAPE_N, L2_SHAPE_K,
@@ -709,7 +709,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
         kMulticastOnB,
         kNumExpertsPerLane, kNumL1BlockNs, kNumL2BlockNs,
         kNumL1BlockKs, kNumL2BlockKs,
-        layout::SM90FusedWorkspace, kL2LagUnits,
+        layout::SM90FP8FP4Workspace, kL2LagUnits,
         kNumMaxPoolTokens / BLOCK_M, kNumRanks * kNumMaxTokensPerRank, kClusterSize,
         kSplitKMaxPoolBlocks, kSplitKMaxTokens, kSplitKHalf1Sixteenths>(workspace);
 
@@ -835,7 +835,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
         #pragma unroll
         for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads) {
 #if defined(DG_SM90_ROUTED_HEADONLY)
-            static_assert(kMXFP4Weights and layout::SM90FusedWorkspace::kHeadLL);
+            static_assert(kMXFP4Weights and layout::SM90FP8FP4Workspace::kHeadLL);
             // Every local source row belongs to CTA0. Offsets start at zero;
             // system release of counts still follows source-index stores.
             if (num_tokens <= kNumDispatchWarps * kNumTokensPerWarp) {
@@ -926,7 +926,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
         }
 
         {
-            // Zero the previous generation's bank (SM90FusedWorkspace::t2_bank): every remote generation-(g - 1) write into it precedes that
+            // Zero the previous generation's bank (SM90FP8FP4Workspace::t2_bank): every remote generation-(g - 1) write into it precedes that
             // rank's launch-g count flag, acquired above; the remote generation-(g + 1) writes follow our tag-2 signal, ordered behind
             // these stores by the DISPATCH_SYNC_DONE barrier (math warps) -> tag-2 grid sync 1 (release). Bank layout (u32 words):
             // [recv_count u64 x kNumExperts | recv_count_sum u64 x kNumExpertsPerRank] then [flags | tile counts | count flags]
@@ -3799,7 +3799,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                         pool_block_idx * kNumL1BlockNs + n_block_idx :
                         kSplitKMaxPoolBlocks * kNumL1BlockNs + pool_block_idx * kNumL2BlockNs + n_block_idx;
                     // this thread's 32 swap accumulators (2 weight halves x 16), float4-strided so a warp's lanes are contiguous
-                    float4* part = reinterpret_cast<float4*>(split_k_partials + static_cast<uint64_t>(slot) * layout::kSM90FusedSplitKTileFloats) +
+                    float4* part = reinterpret_cast<float4*>(split_k_partials + static_cast<uint64_t>(slot) * layout::kSM90FP8FP4SplitKTileFloats) +
                                    epilogue_thread_idx;
                     if (scheduler.current_k_half == 1) {
                         #pragma unroll
@@ -3899,7 +3899,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                     };
                     auto silu = [](float x) -> float {
                         if constexpr (kFastMath)
-                            return sm90_fp8_fused_mega_moe_silu_ftz_exp(x);
+                            return sm90_fp8_fp4_mega_moe_silu_ftz_exp(x);
                         return x * (1.0f / (1.0f + expf(-x)));
                     };
                     // across the warps (and, sharing one act-SF group, both warpgroups): one scratch float per token in the upper half of
@@ -3966,7 +3966,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                         if (i < num_chunks) {
                             const uint32_t t0 = i * 8 + col_idx * 2;
                             float2 sf_pair, sf_inv_pair;
-                            sm90_fp8_fused_mega_moe_get_e4m3_sf_and_sf_inv<kMXFP4Weights>(make_float2(amax_scratch[t0], amax_scratch[t0 + 1]), sf_pair, sf_inv_pair);
+                            sm90_fp8_fp4_mega_moe_get_e4m3_sf_and_sf_inv<kMXFP4Weights>(make_float2(amax_scratch[t0], amax_scratch[t0 + 1]), sf_pair, sf_inv_pair);
                             #pragma unroll
                             for (uint32_t j = 0; j < 2; ++ j) {
                                 const uint32_t t = t0 + j;
@@ -4017,7 +4017,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                 };
                 auto silu = [](float x) -> float {
                     if constexpr (kFastMath)
-                        return sm90_fp8_fused_mega_moe_silu_ftz_exp(x);
+                        return sm90_fp8_fp4_mega_moe_silu_ftz_exp(x);
                     return x * (1.0f / (1.0f + expf(-x)));
                 };
 
@@ -4104,7 +4104,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                 // Compute SF and inverse SF for each row
                 float2 amax_pair = {amax_r0[g], amax_r1[g]};
                 float2 sf_pair, sf_inv_pair;
-                sm90_fp8_fused_mega_moe_get_e4m3_sf_and_sf_inv<kMXFP4Weights>(amax_pair, sf_pair, sf_inv_pair);
+                sm90_fp8_fp4_mega_moe_get_e4m3_sf_and_sf_inv<kMXFP4Weights>(amax_pair, sf_pair, sf_inv_pair);
                 sf_r0[g] = sf_pair.x; sf_inv_r0[g] = sf_inv_pair.x;
                 sf_r1[g] = sf_pair.y; sf_inv_r1[g] = sf_inv_pair.y;
                 }
@@ -4637,9 +4637,9 @@ sm90_fp8_fused_mega_moe_impl(void* y,
         constexpr uint32_t kNumHiddenBytes = kHidden * sizeof(nv_bfloat16);
         constexpr uint32_t kNumElemsPerUint4 = sizeof(uint4) / sizeof(nv_bfloat162);
 
-        // the ladder itself lives in `layout/sm90_fused_mega_moe.cuh`, where the host reads it too
-        constexpr uint32_t kNumChunkSlots = layout::kSM90FusedCombineChunkSlots;
-        constexpr uint32_t kNumChunks = layout::get_sm90_fused_moe_combine_num_chunks(
+        // the ladder itself lives in `layout/sm90_fp8_fp4_mega_moe.cuh`, where the host reads it too
+        constexpr uint32_t kNumChunkSlots = layout::kSM90FP8FP4CombineChunkSlots;
+        constexpr uint32_t kNumChunks = layout::get_sm90_fp8_fp4_moe_combine_num_chunks(
             kHidden, kNumCombineWarps, SMEM_BEFORE_BARRIER_SIZE, kSplitMNWarpgroups);
         constexpr uint32_t kNumChunkBytes = kNumHiddenBytes / kNumChunks;
         constexpr uint32_t kNumChunkUint4 = kNumChunkBytes / sizeof(uint4);
@@ -4657,7 +4657,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
         // one warp per token, Pro M8 9 us on SM 0 after the barrier while the other SMs idled) with 1 KiB slices (512 B when the
         // warp's stage-0 buffer cannot stage kNumTopk of those), and SM-major token ownership (see combine_token_of)
         constexpr bool kCombineMXFP4 = kMXFP4Weights and kDecodeTopology;
-        constexpr uint32_t kMXFP4CombineSliceBytes = layout::get_sm90_fused_mxfp4_combine_slice_bytes(
+        constexpr uint32_t kMXFP4CombineSliceBytes = layout::get_sm90_mxfp4_combine_slice_bytes(
             kHidden, kNumTopk, kNumCombineWarps, kNumChunkBytes);
         constexpr uint32_t kCombineSliced = kCombineMXFP4 ?
             ((kNumHiddenBytes % kMXFP4CombineSliceBytes == 0 and kNumTopk * kMXFP4CombineSliceBytes <= kNumChunkBytes) ? 2u : 0u) :

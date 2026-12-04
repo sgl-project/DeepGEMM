@@ -6,95 +6,95 @@
 
 namespace deep_gemm::layout {
 
-// SM90 (`impls/sm90_fp8_fused_mega_moe.cuh`) only instantiates BLOCK_M in {64, 128}, so its pool/SF sizing uses this set
-static constexpr int kNumSM90FusedCandidateBlockMs = 2;
-static constexpr int kSM90FusedCandidateBlockM[kNumSM90FusedCandidateBlockMs] = {64, 128};
-static constexpr int kSM90FusedMaxCandidateBlockM = 128;
-static constexpr int kSM90FusedLCMBlockM = 128;
-static constexpr uint32_t kSM90FusedLagUnitM = 8;
+// SM90 (`impls/sm90_fp8_fp4_mega_moe.cuh`) only instantiates BLOCK_M in {64, 128}, so its pool/SF sizing uses this set
+static constexpr int kNumSM90FP8FP4CandidateBlockMs = 2;
+static constexpr int kSM90FP8FP4CandidateBlockM[kNumSM90FP8FP4CandidateBlockMs] = {64, 128};
+static constexpr int kSM90FP8FP4MaxCandidateBlockM = 128;
+static constexpr int kSM90FP8FP4LCMBlockM = 128;
+static constexpr uint32_t kSM90FP8FP4LagUnitM = 8;
 
 // Split-K region (MXFP4 small-B, kernel kSplitKMaxTokens; notes §52), behind the combine buffer of every fused symm buffer: one u32
 // ready flag per tile slot (zeroed by SM0 in the tail of every launch), then per tile slot the fp32 partial of the K half 1 CTA
 // (256 math threads x 2 weight halves x 16 swap accumulators). L1 tiles take slots [0, P x L1 n-blocks), L2 tiles follow (P = the
 // split-K pool blocks: at most kNumSMs / (2 x L1 n-blocks), so 128 slots hold Flash / Pro; ~4 MiB)
-static constexpr uint32_t kSM90FusedSplitKTileSlots = 128;
-static constexpr uint32_t kSM90FusedSplitKTileFloats = 256 * 32;
-static constexpr uint64_t kSM90FusedSplitKFlagBytes = kSM90FusedSplitKTileSlots * sizeof(uint32_t);
-static constexpr uint64_t kSM90FusedSplitKBytes =
-    kSM90FusedSplitKFlagBytes + static_cast<uint64_t>(kSM90FusedSplitKTileSlots) * kSM90FusedSplitKTileFloats * sizeof(float);
+static constexpr uint32_t kSM90FP8FP4SplitKTileSlots = 128;
+static constexpr uint32_t kSM90FP8FP4SplitKTileFloats = 256 * 32;
+static constexpr uint64_t kSM90FP8FP4SplitKFlagBytes = kSM90FP8FP4SplitKTileSlots * sizeof(uint32_t);
+static constexpr uint64_t kSM90FP8FP4SplitKBytes =
+    kSM90FP8FP4SplitKFlagBytes + static_cast<uint64_t>(kSM90FP8FP4SplitKTileSlots) * kSM90FP8FP4SplitKTileFloats * sizeof(float);
 
-// Combine staging ladder of `impls/sm90_fp8_fused_mega_moe.cuh`, shared with the host so a hidden size the
+// Combine staging ladder of `impls/sm90_fp8_fp4_mega_moe.cuh`, shared with the host so a hidden size the
 // vectorization cannot serve is reported before JIT compilation. Three whole-row slots per combine
 // warp; the row is combined in chunks when they do not fit the shared memory in front of the barriers.
-static constexpr uint32_t kSM90FusedCombineChunkSlots = 3;
-static constexpr uint32_t kSM90FusedCombineMaxRegistersPerLane = 128;
-static constexpr uint32_t kSM90FusedCombineElemBytes = 2;   // bf16
+static constexpr uint32_t kSM90FP8FP4CombineChunkSlots = 3;
+static constexpr uint32_t kSM90FP8FP4CombineMaxRegistersPerLane = 128;
+static constexpr uint32_t kSM90FP8FP4CombineElemBytes = 2;   // bf16
 
-CUTLASS_HOST_DEVICE constexpr uint32_t get_sm90_fused_moe_combine_num_chunks(
+CUTLASS_HOST_DEVICE constexpr uint32_t get_sm90_fp8_fp4_moe_combine_num_chunks(
     const uint32_t hidden, const uint32_t num_combine_warps,
     const uint32_t smem_before_barriers, const bool split_mn_warpgroups) {
     // hidden = 7 * 1024 is combined in 7 chunks, which keeps the 32-lane uint4 mapping
     if (split_mn_warpgroups)
         return hidden % 7 == 0 ? 7u : (hidden >= 1024 ? 4u : 1u);
-    const uint64_t one_chunk_bytes = static_cast<uint64_t>(kSM90FusedCombineChunkSlots) *
-                                     num_combine_warps * hidden * kSM90FusedCombineElemBytes;
+    const uint64_t one_chunk_bytes = static_cast<uint64_t>(kSM90FP8FP4CombineChunkSlots) *
+                                     num_combine_warps * hidden * kSM90FP8FP4CombineElemBytes;
     // 2 chunks do not always fit either: hidden 7168 at 3 stages needs 3 * 8 * 14336 / 2 = 172032 B of staging and
     // the region in front of the barriers is short of that, so the ladder goes on to 4
     const uint32_t num_chunks_if_chunked = one_chunk_bytes / 2 <= smem_before_barriers ? 2u : 4u;
     return (one_chunk_bytes <= smem_before_barriers and
-            hidden <= 32u * kSM90FusedCombineMaxRegistersPerLane) ? 1u : num_chunks_if_chunked;
+            hidden <= 32u * kSM90FP8FP4CombineMaxRegistersPerLane) ? 1u : num_chunks_if_chunked;
 }
 
-CUTLASS_HOST_DEVICE constexpr bool is_sm90_fused_moe_combine_vectorization_legal(
+CUTLASS_HOST_DEVICE constexpr bool is_sm90_fp8_fp4_moe_combine_vectorization_legal(
     const uint32_t hidden, const uint32_t num_combine_warps,
     const uint32_t smem_before_barriers, const bool split_mn_warpgroups) {
-    const auto num_chunks = get_sm90_fused_moe_combine_num_chunks(
+    const auto num_chunks = get_sm90_fp8_fp4_moe_combine_num_chunks(
         hidden, num_combine_warps, smem_before_barriers, split_mn_warpgroups);
-    const uint64_t selected_chunk_bytes = static_cast<uint64_t>(kSM90FusedCombineChunkSlots) *
-        num_combine_warps * hidden * kSM90FusedCombineElemBytes / num_chunks;
+    const uint64_t selected_chunk_bytes = static_cast<uint64_t>(kSM90FP8FP4CombineChunkSlots) *
+        num_combine_warps * hidden * kSM90FP8FP4CombineElemBytes / num_chunks;
     // every lane moves whole 16-byte elements, so a chunk must be a whole number of 32-lane rounds
     return hidden > 0u and hidden % num_chunks == 0u and
            selected_chunk_bytes <= smem_before_barriers and
-           (hidden * kSM90FusedCombineElemBytes / num_chunks) % (32u * sizeof(uint4)) == 0u;
+           (hidden * kSM90FP8FP4CombineElemBytes / num_chunks) % (32u * sizeof(uint4)) == 0u;
 }
 
-CUTLASS_HOST_DEVICE constexpr uint32_t get_sm90_fused_mxfp4_combine_slice_bytes(
+CUTLASS_HOST_DEVICE constexpr uint32_t get_sm90_mxfp4_combine_slice_bytes(
     const uint32_t hidden, const uint32_t num_topk,
     const uint32_t num_combine_warps, const uint32_t num_chunk_bytes) {
-    const auto hidden_bytes = hidden * kSM90FusedCombineElemBytes;
+    const auto hidden_bytes = hidden * kSM90FP8FP4CombineElemBytes;
     return hidden_bytes % 1024u == 0 and num_topk * 1024u <= num_chunk_bytes and
            hidden_bytes / 1024u >= num_combine_warps ? 1024u : 512u;
 }
 
 template <typename T>
-CUTLASS_HOST_DEVICE constexpr T get_sm90_fused_max_pool_tokens(T num_ranks, T num_max_tokens_per_rank, T num_topk,
+CUTLASS_HOST_DEVICE constexpr T get_sm90_fp8_fp4_max_pool_tokens(T num_ranks, T num_max_tokens_per_rank, T num_topk,
                                                              T num_experts_per_rank) {
     const auto num_max_recv_tokens = num_ranks * num_max_tokens_per_rank;
     const auto num_max_experts_per_token = math::constexpr_min(num_topk, num_experts_per_rank);
     return math::constexpr_align(
-        num_max_recv_tokens * num_max_experts_per_token + num_experts_per_rank * (static_cast<T>(kSM90FusedMaxCandidateBlockM) - 1),
-        static_cast<T>(kSM90FusedLCMBlockM));
+        num_max_recv_tokens * num_max_experts_per_token + num_experts_per_rank * (static_cast<T>(kSM90FP8FP4MaxCandidateBlockM) - 1),
+        static_cast<T>(kSM90FP8FP4LCMBlockM));
 }
 
 // SM90 tile table: at most ceil(total tiles / num_sms) entries per CTA plus the end marker, 16 bytes each (host smem sizing and the kernel layout both use this)
 template <typename T>
-CUTLASS_HOST_DEVICE constexpr T get_sm90_fused_tile_table_entries(T num_max_pool_tokens, T block_m, T num_l1_block_ns,
+CUTLASS_HOST_DEVICE constexpr T get_sm90_fp8_fp4_tile_table_entries(T num_max_pool_tokens, T block_m, T num_l1_block_ns,
                                                             T num_l2_block_ns, T num_sms) {
     return math::constexpr_ceil_div((num_max_pool_tokens / block_m) * (num_l1_block_ns + num_l2_block_ns), num_sms) + 1;
 }
 
 // Compact table (8-byte entries): one spare entry more than the round-robin share, so the CTAs together absorb the whole bounded dynamic tail
 template <typename T>
-CUTLASS_HOST_DEVICE constexpr T get_sm90_fused_tile_table_entries_compact(T num_max_pool_tokens, T block_m, T num_l1_block_ns,
+CUTLASS_HOST_DEVICE constexpr T get_sm90_fp8_fp4_tile_table_entries_compact(T num_max_pool_tokens, T block_m, T num_l1_block_ns,
                                                                     T num_l2_block_ns, T num_sms) {
-    return get_sm90_fused_tile_table_entries(num_max_pool_tokens, block_m, num_l1_block_ns, num_l2_block_ns, num_sms) + 1;
+    return get_sm90_fp8_fp4_tile_table_entries(num_max_pool_tokens, block_m, num_l1_block_ns, num_l2_block_ns, num_sms) + 1;
 }
 
 // SM90 MegaMoE predates the reusable ring workspace used by the SM100 kernels.
 // Keep its compact layout explicit so Hopper codegen and buffer slicing stay
 // identical to the tuned SM90 implementation while SM100 can use Workspace.
 // The words remote ranks write into this workspace are double-buffered by launch parity (`t2_bank`); the per-expert recv counts are plain stores + one release flag per source rank, summed by the receivers.
-struct SM90FusedWorkspace {
+struct SM90FP8FP4Workspace {
     static constexpr bool kHeadLL = true;
     void* base;
     uint32_t num_ranks, num_experts;
@@ -118,7 +118,7 @@ struct SM90FusedWorkspace {
     static constexpr uint64_t kNumBarrierSignalBytes = 32;
 
     CUTLASS_HOST_DEVICE
-    SM90FusedWorkspace(void* base,
+    SM90FP8FP4Workspace(void* base,
                   const uint32_t& num_ranks,
                   const uint32_t& num_experts,
                   const uint32_t& num_max_tokens_per_rank,
@@ -130,7 +130,7 @@ struct SM90FusedWorkspace {
         num_ring_tokens(num_ring_tokens) {
         num_experts_per_rank = num_experts / num_ranks;
         num_max_recv_tokens_per_expert = num_ranks * num_max_tokens_per_rank;
-        num_max_pool_tokens = get_sm90_fused_max_pool_tokens(
+        num_max_pool_tokens = get_sm90_fp8_fp4_max_pool_tokens(
             num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
         num_max_pool_blocks = num_max_pool_tokens / kMinCandidateBlockM;
         num_ring_blocks = (num_ring_tokens == 0 ? num_max_pool_tokens : num_ring_tokens) / kMinCandidateBlockM;

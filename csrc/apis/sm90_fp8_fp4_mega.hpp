@@ -10,19 +10,19 @@
 #include <deep_jit/utils/env.hpp>
 
 #include "../runtime/runtime.hpp"
-#include "../jit_kernels/impls/sm90_fp8_fused_mega_moe.hpp"
+#include "../jit_kernels/impls/sm90_fp8_fp4_mega_moe.hpp"
 #include "../utils/layout.hpp"
 #include "../utils/math.hpp"
 
-namespace deep_gemm::sm90_fused_mega {
+namespace deep_gemm::sm90_fp8_fp4_mega {
 
-static int get_token_alignment_for_sm90_fused_mega_moe() {
-    return layout::kSM90FusedLCMBlockM;
+static int get_token_alignment_for_sm90_fp8_fp4_mega_moe() {
+    return layout::kSM90FP8FP4LCMBlockM;
 }
 
 // Byte layout of a fused symm buffer whose data pools hold `num_ring_tokens` tokens (0 = the full pool)
 static std::tuple<int64_t, std::function<std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>(const torch::Tensor&)>>
-get_symm_buffer_layout_for_sm90_fused_mega_moe(
+get_symm_buffer_layout_for_sm90_fp8_fp4_mega_moe(
     const int& num_ranks, const int& num_experts,
     const int& num_max_tokens_per_rank, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
@@ -31,13 +31,13 @@ get_symm_buffer_layout_for_sm90_fused_mega_moe(
     DG_HOST_ASSERT(num_ranks > 0);
     DG_HOST_ASSERT(num_experts % num_ranks == 0);
     if (not use_fp8_dispatch)
-        DG_HOST_UNREACHABLE("SM90 fused FP8 MegaMoE supports FP8 dispatch only");
+        DG_HOST_UNREACHABLE("SM90 FP8/FP4 MegaMoE supports FP8 dispatch only");
     if (activation != "swiglu")
-        DG_HOST_UNREACHABLE("SM90 fused FP8 MegaMoE supports the swiglu activation only");
+        DG_HOST_UNREACHABLE("SM90 FP8/FP4 MegaMoE supports the swiglu activation only");
     DG_HOST_ASSERT(num_max_tokens_per_rank > 0 and
-                   num_max_tokens_per_rank % layout::kSM90FusedLCMBlockM == 0);
+                   num_max_tokens_per_rank % layout::kSM90FP8FP4LCMBlockM == 0);
     if (hidden <= 0 or hidden % 128 != 0 or intermediate_hidden <= 0 or intermediate_hidden % 128 != 0)
-        DG_HOST_UNREACHABLE("SM90 fused FP8 MegaMoE requires hidden and intermediate_hidden to be positive multiples of 128");
+        DG_HOST_UNREACHABLE("SM90 FP8/FP4 MegaMoE requires hidden and intermediate_hidden to be positive multiples of 128");
     // The kernel L2 arrival mask covers at most 64 per-64-K groups. Checked here as well as at launch so a shape this path
     // cannot serve is reported before a symmetric buffer is allocated for it.
     DG_HOST_ASSERT(intermediate_hidden / 64 <= 64);
@@ -46,9 +46,9 @@ get_symm_buffer_layout_for_sm90_fused_mega_moe(
 
     // Workspace bytes
     const int num_experts_per_rank = num_experts / num_ranks;
-    const int num_max_pool_tokens = get_num_max_pool_tokens_sm90_fused(
+    const int num_max_pool_tokens = get_num_max_pool_tokens_sm90_fp8_fp4(
         num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
-    const auto workspace_end_ptr = layout::SM90FusedWorkspace(
+    const auto workspace_end_ptr = layout::SM90FP8FP4Workspace(
         nullptr, num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_ring_tokens).get_end_ptr();
 
     // Layouts
@@ -78,7 +78,7 @@ get_symm_buffer_layout_for_sm90_fused_mega_moe(
 
     // Data pools hold the ring (the full pool when no ring); SF pools are padded for the worst-case BLOCK_M
     const int num_data_pool_tokens = num_ring_tokens == 0 ? num_max_pool_tokens : num_ring_tokens;
-    const int num_max_padded_sf_pool_tokens = get_num_padded_sf_pool_tokens_sm90_fused(num_data_pool_tokens);
+    const int num_max_padded_sf_pool_tokens = get_num_padded_sf_pool_tokens_sm90_fp8_fp4(num_data_pool_tokens);
 
     // L1 input buffer
     const auto l1_token_buffer = layout::Buffer(
@@ -142,8 +142,8 @@ get_symm_buffer_layout_for_sm90_fused_mega_moe(
             torch::TensorOptions().dtype(torch::kFloat32).device(buffer.device()));
         return std::make_tuple(x, x_sf, topk_idx, topk_weights, l1_acts, l1_acts_sf, l2_acts, l2_acts_sf);
     };
-    // + the split-K region (ready flags + fp32 partials, layout::kSM90FusedSplitKBytes; zero at allocation, reset by every launch)
-    return {reinterpret_cast<int64_t>(combine_token_buffer.get_end_ptr()) + static_cast<int64_t>(layout::kSM90FusedSplitKBytes),
+    // + the split-K region (ready flags + fp32 partials, layout::kSM90FP8FP4SplitKBytes; zero at allocation, reset by every launch)
+    return {reinterpret_cast<int64_t>(combine_token_buffer.get_end_ptr()) + static_cast<int64_t>(layout::kSM90FP8FP4SplitKBytes),
             slice_input_buffers};
 }
 
@@ -151,7 +151,7 @@ get_symm_buffer_layout_for_sm90_fused_mega_moe(
 // derived here from `num_experts_per_wave` (0 = full pool, -1 = auto wave size, N > 0 = fixed wave size) and must be
 // passed back unchanged at every launch.
 static std::tuple<int64_t, std::function<std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>(const torch::Tensor&)>, int, int>
-get_symm_buffer_size_for_sm90_fused_mega_moe(
+get_symm_buffer_size_for_sm90_fp8_fp4_mega_moe(
     const int& num_ranks, const int& num_experts,
     const int& num_max_tokens_per_rank, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
@@ -159,12 +159,12 @@ get_symm_buffer_size_for_sm90_fused_mega_moe(
     const int& num_experts_per_wave, const int& l2_act_sf_gran_k) {
     DG_HOST_ASSERT(num_ranks > 0);
     DG_HOST_ASSERT(num_experts % num_ranks == 0);
-    const auto [num_ring_tokens, l2_lag_encoded] = get_num_ring_tokens_for_sm90_fused_mega_moe(
+    const auto [num_ring_tokens, l2_lag_encoded] = get_num_ring_tokens_for_sm90_fp8_fp4_mega_moe(
         num_ranks, num_experts, num_experts / num_ranks,
         num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden,
         num_experts_per_wave, l2_act_sf_gran_k);
-    const auto [num_bytes, slice_input_buffers] = get_symm_buffer_layout_for_sm90_fused_mega_moe(
+    const auto [num_bytes, slice_input_buffers] = get_symm_buffer_layout_for_sm90_fp8_fp4_mega_moe(
         num_ranks, num_experts,
         num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden,
@@ -174,8 +174,8 @@ get_symm_buffer_size_for_sm90_fused_mega_moe(
 }
 
 // SM90 (Hopper) fused FP8 MegaMoE entry point: the same contract as `fp8_mega_moe` (FP8 e4m3 weights with block
-// (128, 128) float scale factors) on a buffer sized by `get_symm_buffer_size_for_sm90_fused_mega_moe`.
-static void sm90_fused_fp8_mega_moe(
+// (128, 128) float scale factors) on a buffer sized by `get_symm_buffer_size_for_sm90_fp8_fp4_mega_moe`.
+static void sm90_fp8_fp4_mega_moe(
     const torch::Tensor& y,
     const std::tuple<torch::Tensor, torch::Tensor>& l1_weights_tuple,
     const std::tuple<torch::Tensor, torch::Tensor>& l2_weights_tuple,
@@ -188,7 +188,7 @@ static void sm90_fused_fp8_mega_moe(
     const std::string& activation,
     const std::optional<float>& activation_clamp_opt,
     const bool& fast_math,
-    // `num_ring_tokens`, `l2_lag_encoded` and `l2_act_sf_gran_k` are the values `get_symm_buffer_size_for_sm90_fused_mega_moe`
+    // `num_ring_tokens`, `l2_lag_encoded` and `l2_act_sf_gran_k` are the values `get_symm_buffer_size_for_sm90_fp8_fp4_mega_moe`
     // sized `sym_buffer` with; `num_tokens_bound` is the caller's bound on this call's per-rank token count on every rank (0 = capacity)
     const int& num_ring_tokens,
     const int& num_tokens_bound,
@@ -200,15 +200,15 @@ static void sm90_fused_fp8_mega_moe(
 
     // Architecture check
     if (jit->device.get_arch_major() != 9)
-        DG_HOST_UNREACHABLE("SM90 fused FP8 MegaMoE requires a compute capability 9.x GPU");
+        DG_HOST_UNREACHABLE("SM90 FP8/FP4 MegaMoE requires a compute capability 9.x GPU");
 
     // Config checks: block (128, 128) float SF for weights, per-token per-128-K float SF for activations
     const auto num_tokens = static_cast<int>(y.size(0));
     const auto [rm, rn, rk] = recipe;
     if (rm != 128 or rn != 128 or rk != 128)
-        DG_HOST_UNREACHABLE("SM90 fused FP8 MegaMoE requires recipe=(128, 128, 128)");
+        DG_HOST_UNREACHABLE("SM90 FP8/FP4 MegaMoE requires recipe=(128, 128, 128)");
     if (activation != "swiglu")
-        DG_HOST_UNREACHABLE("SM90 fused FP8 MegaMoE supports the swiglu activation only");
+        DG_HOST_UNREACHABLE("SM90 FP8/FP4 MegaMoE supports the swiglu activation only");
 
     // Activation checks
     const auto activation_clamp =
@@ -239,7 +239,7 @@ static void sm90_fused_fp8_mega_moe(
                     num_experts_per_rank, false, true, torch::kFloat);
     if (not l1_weights_sf.is_contiguous() or not l2_weights_sf.is_contiguous())
         DG_HOST_UNREACHABLE(
-            "SM90 fused FP8 MegaMoE weight scale factors must use contiguous natural layouts");
+            "SM90 FP8/FP4 MegaMoE weight scale factors must use contiguous natural layouts");
 
     // Check stats counter
     if (cumulative_local_expert_recv_stats.has_value()) {
@@ -260,7 +260,7 @@ static void sm90_fused_fp8_mega_moe(
     DG_HOST_ASSERT(num_tokens_bound >= 0);
     DG_HOST_ASSERT(num_tokens_bound == 0 or num_tokens_bound >= num_tokens);
     DG_HOST_ASSERT(num_tokens_bound <= num_max_tokens_per_rank);
-    const auto [num_required_bytes, slice] = get_symm_buffer_layout_for_sm90_fused_mega_moe(
+    const auto [num_required_bytes, slice] = get_symm_buffer_layout_for_sm90_fp8_fp4_mega_moe(
         num_ranks, num_experts,
         num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden,
@@ -271,7 +271,7 @@ static void sm90_fused_fp8_mega_moe(
     // Already registered tensors
     const auto [x, x_sf, topk_idx, topk_weights, l1_acts, l1_acts_sf, l2_acts, l2_acts_sf] = slice(sym_buffer);
 
-    sm90_fp8_fused_mega_moe(y,
+    deep_gemm::sm90_fp8_fp4_mega_moe(y,
                             l1_acts, l1_acts_sf,
                             l2_acts, l2_acts_sf,
                             l1_weights, l2_weights,
@@ -290,11 +290,11 @@ static void sm90_fused_fp8_mega_moe(
         sym_buffer.zero_();
 }
 
-// SM90 fused MegaMoE with packed MXFP4 routed weights (opt-in; PR #411 weight format): each weight is the processed triple
+// SM90 FP8/FP4 MegaMoE with packed MXFP4 routed weights (opt-in; PR #411 weight format): each weight is the processed triple
 // `(packed E2M1 int8 [E, N, K/2], relative UE8M0 uint8 [E, N, K/32] with physical [E, K/128, N, 4] payload, FP32 secondary [E])`
 // returned by `transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90`. Activations, the symm buffer and the schedule are those of
-// `sm90_fused_fp8_mega_moe`. Row weights use split-N; tiled weights also support split-M, which preexpanded weights require.
-static void sm90_fused_fp8_mxfp4_mega_moe(
+// `sm90_fp8_fp4_mega_moe`. Row weights use split-N; tiled weights also support split-M, which preexpanded weights require.
+static void sm90_fp8_mxfp4_mega_moe(
     const torch::Tensor& y,
     const std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>& l1_weights_tuple,
     const std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>& l2_weights_tuple,
@@ -318,16 +318,16 @@ static void sm90_fused_fp8_mxfp4_mega_moe(
     const auto [l2_weights, l2_sfb, l2_secondary] = l2_weights_tuple;
 
     if (jit->device.get_arch_major() != 9)
-        DG_HOST_UNREACHABLE("SM90 fused MXFP4 MegaMoE requires a compute capability 9.x GPU");
+        DG_HOST_UNREACHABLE("SM90 MXFP4 MegaMoE requires a compute capability 9.x GPU");
 
     // Config checks: MXFP4 weights (K32 block scale), per-token per-128-K float SF for activations
     DG_HOST_ASSERT(y.is_cuda() and y.dim() == 2 and y.scalar_type() == torch::kBFloat16 and y.is_contiguous());
     const auto num_tokens = static_cast<int>(y.size(0));
     const auto [rm, rn, rk] = recipe;
     if (rm != 1 or rn != 1 or rk != 32)
-        DG_HOST_UNREACHABLE("SM90 fused MXFP4 MegaMoE requires recipe=(1, 1, 32)");
+        DG_HOST_UNREACHABLE("SM90 MXFP4 MegaMoE requires recipe=(1, 1, 32)");
     if (activation != "swiglu")
-        DG_HOST_UNREACHABLE("SM90 fused MXFP4 MegaMoE supports the swiglu activation only");
+        DG_HOST_UNREACHABLE("SM90 MXFP4 MegaMoE supports the swiglu activation only");
     const auto activation_clamp =
         activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
     DG_HOST_ASSERT(activation_clamp >= 0);
@@ -357,7 +357,7 @@ static void sm90_fused_fp8_mxfp4_mega_moe(
     DG_HOST_ASSERT(intermediate_hidden_2 == 2 * intermediate_hidden);
     // 256-wide split-N tile (even N block counts), the coalesced SFB payload (hidden <= 8192), the L2 arrival mask
     if (hidden % 512 != 0 or (2 * intermediate_hidden) % 512 != 0 or hidden > 8192)
-        DG_HOST_UNREACHABLE("SM90 fused MXFP4 MegaMoE requires hidden and 2 x intermediate_hidden to be multiples of 512 and hidden <= 8192");
+        DG_HOST_UNREACHABLE("SM90 MXFP4 MegaMoE requires hidden and 2 x intermediate_hidden to be multiples of 512 and hidden <= 8192");
     DG_HOST_ASSERT(intermediate_hidden / 64 <= 64);
 
     // Relative UE8M0 SFB: uint8, public shape [E, N, K/32], contiguous (physical [E, K/128, N, 4])
@@ -390,7 +390,7 @@ static void sm90_fused_fp8_mxfp4_mega_moe(
     DG_HOST_ASSERT(num_tokens_bound >= 0);
     DG_HOST_ASSERT(num_tokens_bound == 0 or num_tokens_bound >= num_tokens);
     DG_HOST_ASSERT(num_tokens_bound <= num_max_tokens_per_rank);
-    const auto [num_required_bytes, slice] = get_symm_buffer_layout_for_sm90_fused_mega_moe(
+    const auto [num_required_bytes, slice] = get_symm_buffer_layout_for_sm90_fp8_fp4_mega_moe(
         num_ranks, num_experts,
         num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden,
@@ -401,7 +401,7 @@ static void sm90_fused_fp8_mxfp4_mega_moe(
 
     // the FP32 weight-SF arguments of the FP8 launcher are unused on this path
     const auto unused_sf = torch::empty({0}, y.options().dtype(torch::kFloat));
-    sm90_fp8_fused_mega_moe(y,
+    deep_gemm::sm90_fp8_fp4_mega_moe(y,
                             l1_acts, l1_acts_sf,
                             l2_acts, l2_acts_sf,
                             l1_weights, l2_weights,
@@ -480,4 +480,4 @@ static void expand_mxfp4_mega_moe_weight(const torch::Tensor& packed, const torc
        mask.has_value() ? mask->data_ptr() : nullptr, static_cast<int>(expert_offset), n, k);
 }
 
-} // namespace deep_gemm::sm90_fused_mega
+} // namespace deep_gemm::sm90_fp8_fp4_mega

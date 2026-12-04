@@ -1,5 +1,5 @@
 #pragma once
-// SM90 fused MegaMoE configuration and shape selection.
+// SM90 FP8/FP4 MegaMoE configuration and shape selection.
 
 #include <format>
 
@@ -9,7 +9,7 @@
 #include "runtime.hpp"
 #include "../../utils/math.hpp"
 
-#include <deep_gemm/layout/sm90_fused_mega_moe.cuh>
+#include <deep_gemm/layout/sm90_fp8_fp4_mega_moe.cuh>
 
 namespace deep_gemm {
 
@@ -22,10 +22,10 @@ namespace deep_gemm {
 //   - No 2-CTA cluster MMA: TMA multicast cluster=2 may still be used.
 //   - Activation SF is float, not UE8M0 int: L1 input uses per-128 K and the
 //     fused L1 epilogue writes L2 activation SF at per-128 or per-64 K granularity (the buffer's l2_act_sf_gran_k).
-// The kernel implementation is in `deep_gemm/impls/sm90_fp8_fused_mega_moe.cuh`.
+// The kernel implementation is in `deep_gemm/impls/sm90_fp8_fp4_mega_moe.cuh`.
 // ============================================================================
 
-struct MegaMoESM90FusedConfig {
+struct MegaMoESM90FP8FP4Config {
     int block_m, block_n, block_k;
     int cluster_size;
     int num_max_pool_tokens;
@@ -38,7 +38,7 @@ struct MegaMoESM90FusedConfig {
     int num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads;
     bool half_l2_cd;
     bool multicast_on_b;
-    // > 0: L2 tiles interleaved into the L1 phase at this lag (units of kSM90FusedLagUnitM m-blocks, encoded lag + 1000 x group); 0: wave schedule
+    // > 0: L2 tiles interleaved into the L1 phase at this lag (units of kSM90FP8FP4LagUnitM m-blocks, encoded lag + 1000 x group); 0: wave schedule
     int l2_lag_units;
     // L2 BF16 staging passes (0 = derived from half_l2_cd; 4 = quarter-width buffer)
     int l2_cd_passes;
@@ -63,8 +63,8 @@ struct MegaMoESM90FusedConfig {
     int split_k_half1_sixteenths;
     bool mxfp4_preexpanded;
 
-    friend std::ostream& operator << (std::ostream& os, const MegaMoESM90FusedConfig& config) {
-        os << "MegaMoESM90FusedConfig("
+    friend std::ostream& operator << (std::ostream& os, const MegaMoESM90FP8FP4Config& config) {
+        os << "MegaMoESM90FP8FP4Config("
            << "block_m=" << config.block_m << ", block_n=" << config.block_n << ", block_k=" << config.block_k
            << ", cluster_size=" << config.cluster_size
            << ", num_max_pool_tokens=" << config.num_max_pool_tokens
@@ -93,48 +93,48 @@ struct MegaMoESM90FusedConfig {
     }
 };
 
-// L2-lag schedule constants (schedule selection: `get_buffer_schedule_sm90_fused` below)
-static constexpr int kSm90FusedAutoLagMinTokens = 1024;
-static constexpr double kSm90FusedAutoLagFraction = 0.45;
-static constexpr int kSm90FusedAutoLagGroup = 4;
-static constexpr int kSm90FusedAutoLagMinUnits = 8;
-static constexpr int kSm90FusedAutoLagMaxUnits = 64;
-static constexpr int kSm90FusedLagRingMargin = 4;
+// L2-lag schedule constants (schedule selection: `get_buffer_schedule_sm90_fp8_fp4` below)
+static constexpr int kSm90FP8FP4AutoLagMinTokens = 1024;
+static constexpr double kSm90FP8FP4AutoLagFraction = 0.45;
+static constexpr int kSm90FP8FP4AutoLagGroup = 4;
+static constexpr int kSm90FP8FP4AutoLagMinUnits = 8;
+static constexpr int kSm90FP8FP4AutoLagMaxUnits = 64;
+static constexpr int kSm90FP8FP4LagRingMargin = 4;
 
-static int get_auto_late_lag_sm90_fused(const int& num_max_tokens_per_rank, const int& num_topk, const int& num_experts_per_rank) {
+static int get_auto_late_lag_sm90_fp8_fp4(const int& num_max_tokens_per_rank, const int& num_topk, const int& num_experts_per_rank) {
     const int units_per_expert = std::max(1, (num_max_tokens_per_rank * num_topk + num_experts_per_rank * 1024 - 1) /
                                              (num_experts_per_rank * 1024));
     const int units = num_experts_per_rank * units_per_expert;
-    return std::clamp(static_cast<int>(kSm90FusedAutoLagFraction * units + 0.5), kSm90FusedAutoLagMinUnits, kSm90FusedAutoLagMaxUnits);
+    return std::clamp(static_cast<int>(kSm90FP8FP4AutoLagFraction * units + 0.5), kSm90FP8FP4AutoLagMinUnits, kSm90FP8FP4AutoLagMaxUnits);
 }
 
 // Schedule a symm buffer is sized for. Decided once here from the wave-size knob (Python `num_experts_per_wave`, 0 when unset) and
 // the capacity, returned to Python with the ring capacity and the encoded lag and passed back at every launch, so the ring capacity
 // and the kernel schedule can never disagree.
-//   knob 0 (unset): kLag from kSm90FusedAutoLagMinTokens tokens per rank (a lag-sized ring running the L2-lag schedule), kFullPool below it
+//   knob 0 (unset): kLag from kSm90FP8FP4AutoLagMinTokens tokens per rank (a lag-sized ring running the L2-lag schedule), kFullPool below it
 //   knob -1:        kWave, ring sized by the occupancy heuristic at the capacity
 //   knob N > 0:     kWave, ring sized for a fixed wave of N experts (at call time the wave size is re-derived from the stored capacity, like SM100)
-enum class Sm90FusedBufferSchedule { kFullPool, kWave, kLag };
+enum class Sm90FP8FP4BufferSchedule { kFullPool, kWave, kLag };
 
-static Sm90FusedBufferSchedule get_buffer_schedule_sm90_fused(const int& num_max_tokens_per_rank, const int& num_experts_per_wave_knob) {
+static Sm90FP8FP4BufferSchedule get_buffer_schedule_sm90_fp8_fp4(const int& num_max_tokens_per_rank, const int& num_experts_per_wave_knob) {
     DG_HOST_ASSERT(num_experts_per_wave_knob >= -1);
     if (num_experts_per_wave_knob != 0)
-        return Sm90FusedBufferSchedule::kWave;
-    return num_max_tokens_per_rank >= kSm90FusedAutoLagMinTokens ? Sm90FusedBufferSchedule::kLag : Sm90FusedBufferSchedule::kFullPool;
+        return Sm90FP8FP4BufferSchedule::kWave;
+    return num_max_tokens_per_rank >= kSm90FP8FP4AutoLagMinTokens ? Sm90FP8FP4BufferSchedule::kLag : Sm90FP8FP4BufferSchedule::kFullPool;
 }
 
 // Template encoding consumed by the scheduler: lag + 1000 * group
-static int get_l2_lag_encoded_sm90_fused(const int& lag) {
-    return lag > 0 ? lag + 1000 * kSm90FusedAutoLagGroup : 0;
+static int get_l2_lag_encoded_sm90_fp8_fp4(const int& lag) {
+    return lag > 0 ? lag + 1000 * kSm90FP8FP4AutoLagGroup : 0;
 }
 
-static int sm90_fused_lag_units_of(const int& encoded) { return encoded % 1000; }
-static int sm90_fused_lag_group_of(const int& encoded) { return std::max(encoded / 1000, 1); }
+static int sm90_fp8_fp4_lag_units_of(const int& encoded) { return encoded % 1000; }
+static int sm90_fp8_fp4_lag_group_of(const int& encoded) { return std::max(encoded / 1000, 1); }
 
-// Ring capacity (in pool blocks) that the lag schedule needs: L2(p) is issued at most kSM90FusedLagUnitM * (lag + group) pool
+// Ring capacity (in pool blocks) that the lag schedule needs: L2(p) is issued at most kSM90FP8FP4LagUnitM * (lag + group) pool
 // blocks after L1(p), plus the blocks that may be in flight on top.
-static int get_lag_ring_blocks_sm90_fused(const int& lag, const int& group) {
-    return static_cast<int>(layout::kSM90FusedLagUnitM) * (lag + std::max(group, 1)) + kSm90FusedLagRingMargin;
+static int get_lag_ring_blocks_sm90_fp8_fp4(const int& lag, const int& group) {
+    return static_cast<int>(layout::kSM90FP8FP4LagUnitM) * (lag + std::max(group, 1)) + kSm90FP8FP4LagRingMargin;
 }
 
 // Wave-layout helpers. The pool sizer below is the worst-case token span of a wave of `num_experts_per_wave`
@@ -142,7 +142,7 @@ static int get_lag_ring_blocks_sm90_fused(const int& lag, const int& group) {
 // (`get_generic_num_experts_per_wave_for_mega_moe_sm90`) with the ring capacity as an upper bound, which is
 // what the fused path adds: a wave whose span does not fit the ring would make the schedule wait on a slot
 // the same wave still owns. The bound also narrows the tail-ratio sweep, so the two do not share code.
-static int get_num_wave_pool_tokens_sm90_fused(
+static int get_num_wave_pool_tokens_sm90_fp8_fp4(
     const int& num_ranks, const int& num_topk, const int& num_max_tokens_per_rank,
     const int& num_experts_per_wave, const int& block_m) {
     DG_HOST_ASSERT(num_max_tokens_per_rank % block_m == 0);
@@ -157,13 +157,13 @@ static int get_num_wave_pool_tokens_sm90_fused(
             block_m));
 }
 
-static int get_capped_num_experts_per_wave_sm90_fused(
+static int get_capped_num_experts_per_wave_sm90_fp8_fp4(
     const int& num_experts_per_rank, const int& num_tokens, const int& num_topk,
     const int& intermediate_hidden, const int& block_m, const int& block_n, const int& num_sms,
     const int& num_ring_tokens, const int& num_max_tokens_per_rank, const int& num_ranks) {
     int num_max_experts_per_wave = num_experts_per_rank;
     while (num_max_experts_per_wave > 0 and
-           get_num_wave_pool_tokens_sm90_fused(
+           get_num_wave_pool_tokens_sm90_fp8_fp4(
                num_ranks, num_topk, num_max_tokens_per_rank,
                num_max_experts_per_wave, block_m) > num_ring_tokens)
         --num_max_experts_per_wave;
@@ -205,63 +205,63 @@ static int get_capped_num_experts_per_wave_sm90_fused(
 }
 
 // Decode single wave: the BLOCK_M-64 split-N topology under this many tokens per rank runs one wave of all local experts when its worst-case pool fits the ring.
-static constexpr int kSm90FusedSingleWaveMaxTokens = 256;
+static constexpr int kSm90FP8FP4SingleWaveMaxTokens = 256;
 
 // Per-call wave schedule on lag-ring buffers: when the call's worst-case pool (num_ranks x per-rank token bound x topk rows plus one
 // padding block per local expert) fits the ring, every pool block of the call maps to ring generation 0, so no slot is reused inside
 // the call and the wave schedule cannot wait on a slot release. Without a caller bound the capacity is tested, which never fits.
-static constexpr int kSm90FusedCallWaveMaxTokens = 256;
+static constexpr int kSm90FP8FP4CallWaveMaxTokens = 256;
 
-static bool sm90_fused_single_wave_pool_fits(const int& num_ranks, const int& num_topk, const int& num_wave_bound_tokens_per_rank,
+static bool sm90_fp8_fp4_single_wave_pool_fits(const int& num_ranks, const int& num_topk, const int& num_wave_bound_tokens_per_rank,
                                        const int& num_experts_per_rank, const int& block_m, const int& num_ring_tokens) {
-    return get_num_wave_pool_tokens_sm90_fused(num_ranks, num_topk, num_wave_bound_tokens_per_rank, num_experts_per_rank, block_m) <= num_ring_tokens;
+    return get_num_wave_pool_tokens_sm90_fp8_fp4(num_ranks, num_topk, num_wave_bound_tokens_per_rank, num_experts_per_rank, block_m) <= num_ring_tokens;
 }
 
-static bool sm90_fused_is_decode_single_wave_call(const int& block_m, const int& num_tokens) {
-    return block_m == 64 and num_tokens <= kSm90FusedSingleWaveMaxTokens;
+static bool sm90_fp8_fp4_is_decode_single_wave_call(const int& block_m, const int& num_tokens) {
+    return block_m == 64 and num_tokens <= kSm90FP8FP4SingleWaveMaxTokens;
 }
 
 // Per-rank token count the M-keyed host rules are evaluated at: the caller's global bound when given (the same on every rank), else this rank's own count.
-static int sm90_fused_rule_tokens_per_rank(const int& num_tokens, const int& num_tokens_bound) {
+static int sm90_fp8_fp4_rule_tokens_per_rank(const int& num_tokens, const int& num_tokens_bound) {
     return num_tokens_bound > 0 ? num_tokens_bound : num_tokens;
 }
 
-static bool sm90_fused_call_wave_class(const int& block_m, const int& num_tokens, const int& num_tokens_bound) {
+static bool sm90_fp8_fp4_call_wave_class(const int& block_m, const int& num_tokens, const int& num_tokens_bound) {
     if (block_m == 64)
-        return num_tokens <= kSm90FusedSingleWaveMaxTokens;
+        return num_tokens <= kSm90FP8FP4SingleWaveMaxTokens;
     if (block_m == 128)
-        return sm90_fused_rule_tokens_per_rank(num_tokens, num_tokens_bound) <= kSm90FusedCallWaveMaxTokens;
+        return sm90_fp8_fp4_rule_tokens_per_rank(num_tokens, num_tokens_bound) <= kSm90FP8FP4CallWaveMaxTokens;
     return false;
 }
 
-// Publish-batch rule: calls with at least this many tokens per rank publish kSm90FusedPullPublishBatch pull rows per release fence.
-static constexpr int kSm90FusedPullPublishMinTokens = 8192;
-static constexpr int kSm90FusedPullPublishBatch = 16;
+// Publish-batch rule: calls with at least this many tokens per rank publish kSm90FP8FP4PullPublishBatch pull rows per release fence.
+static constexpr int kSm90FP8FP4PullPublishMinTokens = 8192;
+static constexpr int kSm90FP8FP4PullPublishBatch = 16;
 
-static constexpr int kSm90FusedPullEagerMaxTokens = 256;
-static constexpr int kSm90FusedPdlMaxTokens = 256;
+static constexpr int kSm90FP8FP4PullEagerMaxTokens = 256;
+static constexpr int kSm90FP8FP4PdlMaxTokens = 256;
 // MXFP4 split-K: K range of half 1 in sixteenths (notes §52)
-static constexpr int kSm90FusedSplitKHalf1Sixteenths = 7;
+static constexpr int kSm90FP8FP4SplitKHalf1Sixteenths = 7;
 
-static int get_num_max_pool_tokens_sm90_fused(
+static int get_num_max_pool_tokens_sm90_fp8_fp4(
     const int& num_ranks, const int& num_max_tokens_per_rank, const int& num_topk,
     const int& num_experts_per_rank) {
-    return layout::get_sm90_fused_max_pool_tokens(num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
+    return layout::get_sm90_fp8_fp4_max_pool_tokens(num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
 }
 
-static int get_num_padded_sf_pool_tokens_sm90_fused(const int& num_data_pool_tokens) {
+static int get_num_padded_sf_pool_tokens_sm90_fp8_fp4(const int& num_data_pool_tokens) {
     int num_padded = 0;
-    for (const int& block_m: layout::kSM90FusedCandidateBlockM)
+    for (const int& block_m: layout::kSM90FP8FP4CandidateBlockM)
         num_padded = std::max(num_padded, layout::get_num_sf_ring_tokens(num_data_pool_tokens, block_m));
     return num_padded;
 }
 
-static bool is_candidate_block_m_sm90_fused(const int& block_m) {
-    return std::any_of(layout::kSM90FusedCandidateBlockM, layout::kSM90FusedCandidateBlockM + layout::kNumSM90FusedCandidateBlockMs,
+static bool is_candidate_block_m_sm90_fp8_fp4(const int& block_m) {
+    return std::any_of(layout::kSM90FP8FP4CandidateBlockM, layout::kSM90FP8FP4CandidateBlockM + layout::kNumSM90FP8FP4CandidateBlockMs,
                        [=](const auto& candidate) { return candidate == block_m; });
 }
 
-static std::tuple<int, int> get_block_config_sm90_fused(
+static std::tuple<int, int> get_block_config_sm90_fp8_fp4(
     const int& num_ranks, const int& num_experts,
     const int& num_topk, const int& num_tokens) {
     const float expected_tokens_per_expert =
@@ -273,11 +273,11 @@ static std::tuple<int, int> get_block_config_sm90_fused(
     const int block_m = 64;
     const int num_epilogue_warpgroups = 2;
 
-    DG_HOST_ASSERT(is_candidate_block_m_sm90_fused(block_m));
+    DG_HOST_ASSERT(is_candidate_block_m_sm90_fp8_fp4(block_m));
     return {block_m, num_epilogue_warpgroups * 128};
 }
 
-static int get_num_experts_per_wave_sm90_fused(
+static int get_num_experts_per_wave_sm90_fp8_fp4(
     const int& num_experts_per_rank, const int& num_tokens, const int& num_topk,
     const int& intermediate_hidden, const int& block_m, const int& block_n, const int& num_sms,
     const int& num_ring_tokens, const int& num_max_tokens_per_rank, const int& num_ranks,
@@ -290,18 +290,18 @@ static int get_num_experts_per_wave_sm90_fused(
     // only happens after the wave's whole L1 phase) and deadlock. The
     // occupancy-driven early returns below are only safe when the ring covers
     // the full pool.
-    const int num_max_pool_tokens = get_num_max_pool_tokens_sm90_fused(
+    const int num_max_pool_tokens = get_num_max_pool_tokens_sm90_fp8_fp4(
         num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
     const bool call_pool_fits_ring = num_ring_tokens < num_max_pool_tokens and
-        sm90_fused_call_wave_class(block_m, num_tokens, num_tokens_bound) and
-        sm90_fused_single_wave_pool_fits(num_ranks, num_topk, num_wave_bound_tokens_per_rank, num_experts_per_rank, block_m, num_ring_tokens);
+        sm90_fp8_fp4_call_wave_class(block_m, num_tokens, num_tokens_bound) and
+        sm90_fp8_fp4_single_wave_pool_fits(num_ranks, num_topk, num_wave_bound_tokens_per_rank, num_experts_per_rank, block_m, num_ring_tokens);
     if (num_ring_tokens < num_max_pool_tokens and not call_pool_fits_ring)
-        return get_capped_num_experts_per_wave_sm90_fused(
+        return get_capped_num_experts_per_wave_sm90_fp8_fp4(
             num_experts_per_rank, num_tokens, num_topk,
             intermediate_hidden, block_m, block_n, num_sms,
             num_ring_tokens, num_wave_bound_tokens_per_rank, num_ranks);
 
-    if (sm90_fused_is_decode_single_wave_call(block_m, num_tokens))
+    if (sm90_fp8_fp4_is_decode_single_wave_call(block_m, num_tokens))
         return num_experts_per_rank;
 
     const float expected_tokens_per_expert =
@@ -321,25 +321,25 @@ static int get_num_experts_per_wave_sm90_fused(
         if (single_wave_blocks >= 4 * num_sms)
             return num_experts_per_rank;
     }
-    return get_capped_num_experts_per_wave_sm90_fused(
+    return get_capped_num_experts_per_wave_sm90_fp8_fp4(
         num_experts_per_rank, num_tokens, num_topk,
         intermediate_hidden, block_m, block_n, num_sms,
         num_ring_tokens, num_max_tokens_per_rank, num_ranks);
 }
 
 // MXFP4 split-M (kernel kMXFP4SplitM, the 128 x 256 tile of the FP8 prefill path, cluster 1): tiled weights and the per-128 L2
-// activation SF only. Chosen above kSm90FusedSingleWaveMaxTokens tokens per rank, i.e. exactly where the split-N tile leaves its
+// activation SF only. Chosen above kSm90FP8FP4SingleWaveMaxTokens tokens per rank, i.e. exactly where the split-N tile leaves its
 // single wave of all local experts: split-N then runs waves of num_sms / n-blocks experts whose L2 tiles wait on the same wave's
 // L1 output (Flash M320 / M384 L2 prologue p50 19 / 12 us vs 0.4 us split-M; split-N M256 -> M264 437 -> 531 us), while split-M
 // keeps one schedule. With the split-M swap tails (kernel kMode 2 / 3) A/B vs split-N (notes pr440-mxfp4-port.md §32), Flash / Pro,
 // 8..64 experts per rank: M <= 256 +0.5..+37 %, M >= 264 -0.6..-16 % up to M8192 (Pro M1024 within noise: +0.5 / -0.6..-1.5 %
 // over seeds). The former rule (>= 18 L1 tiles per SM, before the swap tails) lost up to 14 % below its threshold.
-static bool use_mxfp4_split_m_sm90_fused(const int& num_tokens, const int& l2_act_sf_gran_k, const bool& mxfp4_tiled) {
+static bool use_mxfp4_split_m_sm90_fp8_fp4(const int& num_tokens, const int& l2_act_sf_gran_k, const bool& mxfp4_tiled) {
     return mxfp4_tiled and l2_act_sf_gran_k == 128 and
-        num_tokens > kSm90FusedSingleWaveMaxTokens;
+        num_tokens > kSm90FP8FP4SingleWaveMaxTokens;
 }
 
-static std::tuple<int, int, int> get_block_mn_config_sm90_fused(
+static std::tuple<int, int, int> get_block_mn_config_sm90_fp8_fp4(
     const int& num_ranks, const int& num_experts, const int& num_experts_per_rank,
     const int& num_tokens, const int& num_topk,
     const int& hidden, const int& intermediate_hidden, const int& l2_act_sf_gran_k,
@@ -349,12 +349,12 @@ static std::tuple<int, int, int> get_block_mn_config_sm90_fused(
     // rows) or, for tiled weights at large token counts, the split-M 128 x 256 tile (kernel kMXFP4Weights static_assert)
     if (mxfp4_weights) {
         DG_HOST_ASSERT((2 * intermediate_hidden) % 512 == 0 and hidden % 512 == 0 and
-                       "SM90 fused MXFP4 MegaMoE needs hidden and 2 x intermediate_hidden to be multiples of 512 (256-wide tile)");
-        if (mxfp4_preexpanded or use_mxfp4_split_m_sm90_fused(num_tokens, l2_act_sf_gran_k, mxfp4_tiled))
+                       "SM90 MXFP4 MegaMoE needs hidden and 2 x intermediate_hidden to be multiples of 512 (256-wide tile)");
+        if (mxfp4_preexpanded or use_mxfp4_split_m_sm90_fp8_fp4(num_tokens, l2_act_sf_gran_k, mxfp4_tiled))
             return {128, 256, 256};
         return {64, 256, 256};
     }
-    const auto [block_m, num_epilogue_threads] = get_block_config_sm90_fused(
+    const auto [block_m, num_epilogue_threads] = get_block_config_sm90_fp8_fp4(
         num_ranks, num_experts, num_topk, num_tokens);
     const float expected_tokens_per_expert =
         static_cast<float>(num_tokens) * num_ranks * num_topk / num_experts;
@@ -376,25 +376,25 @@ static std::tuple<int, int, int> get_block_mn_config_sm90_fused(
     return {block_m, block_n, num_epilogue_threads};
 }
 
-// Lag schedule: the ring holds the lag + group units plus the in-flight blocks (get_lag_ring_blocks_sm90_fused), sized at BLOCK_M 128.
-static std::pair<int, int> get_lag_ring_tokens_sm90_fused(
+// Lag schedule: the ring holds the lag + group units plus the in-flight blocks (get_lag_ring_blocks_sm90_fp8_fp4), sized at BLOCK_M 128.
+static std::pair<int, int> get_lag_ring_tokens_sm90_fp8_fp4(
     const int& num_ranks, const int& num_max_tokens_per_rank, const int& num_topk, const int& num_experts_per_rank) {
-    const int lag = get_auto_late_lag_sm90_fused(num_max_tokens_per_rank, num_topk, num_experts_per_rank);
-    const int lag_encoded = get_l2_lag_encoded_sm90_fused(lag);
-    const int num_max_pool_tokens = get_num_max_pool_tokens_sm90_fused(
+    const int lag = get_auto_late_lag_sm90_fp8_fp4(num_max_tokens_per_rank, num_topk, num_experts_per_rank);
+    const int lag_encoded = get_l2_lag_encoded_sm90_fp8_fp4(lag);
+    const int num_max_pool_tokens = get_num_max_pool_tokens_sm90_fp8_fp4(
         num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
-    const int tokens = get_lag_ring_blocks_sm90_fused(lag, sm90_fused_lag_group_of(lag_encoded)) * 128;
+    const int tokens = get_lag_ring_blocks_sm90_fp8_fp4(lag, sm90_fp8_fp4_lag_group_of(lag_encoded)) * 128;
     // Clamping to the full pool leaves the encoded lag describing more ring than is allocated, which is
     // safe: a pool-sized ring never wraps, so the lag schedule has no capacity constraint to violate (and the
     // launch skips the wrap assertion for it).
-    return {std::min(math::align(tokens, layout::kSM90FusedLCMBlockM), num_max_pool_tokens), lag_encoded};
+    return {std::min(math::align(tokens, layout::kSM90FP8FP4LCMBlockM), num_max_pool_tokens), lag_encoded};
 }
 
 // Wave schedule: the ring capacity is derived from the wave size, mirroring SM100's causality
 // (E_wave is decided first, the pool capacity is derived from it) instead of
 // deriving E_wave from a user-supplied capacity. -1 = auto wave size from the occupancy heuristic,
 // N > 0 = fixed wave size for the derivation only.
-static int get_wave_ring_tokens_sm90_fused(
+static int get_wave_ring_tokens_sm90_fp8_fp4(
     const int& num_ranks, const int& num_experts, const int& num_experts_per_rank,
     const int& num_max_tokens_per_rank, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
@@ -402,10 +402,10 @@ static int get_wave_ring_tokens_sm90_fused(
     // Size with the worst-case token count: block_m is monotone in num_tokens,
     // so the sizing block_m >= any call-time block_m and the call-time capacity
     // clamp never fires for buffers derived here.
-    const auto [block_m, block_n, num_epilogue_threads] = get_block_mn_config_sm90_fused(
+    const auto [block_m, block_n, num_epilogue_threads] = get_block_mn_config_sm90_fp8_fp4(
         num_ranks, num_experts, num_experts_per_rank,
         num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden, l2_act_sf_gran_k);
-    const int num_max_pool_tokens = get_num_max_pool_tokens_sm90_fused(
+    const int num_max_pool_tokens = get_num_max_pool_tokens_sm90_fp8_fp4(
         num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
     int num_experts_per_wave;
     if (num_experts_per_wave_knob > 0) {
@@ -415,7 +415,7 @@ static int get_wave_ring_tokens_sm90_fused(
         // heuristic with the full pool as the bound -- the cap is then a no-op, since a wave of every local
         // expert spans at most a full pool. The per-call chooser cannot be used here: its gates read the
         // stored ring capacity, which does not exist yet.
-        num_experts_per_wave = get_capped_num_experts_per_wave_sm90_fused(
+        num_experts_per_wave = get_capped_num_experts_per_wave_sm90_fp8_fp4(
             num_experts_per_rank, num_max_tokens_per_rank, num_topk,
             intermediate_hidden, block_m, block_n, runtime->get_num_sms(),
             num_max_pool_tokens, num_max_tokens_per_rank, num_ranks);
@@ -423,26 +423,26 @@ static int get_wave_ring_tokens_sm90_fused(
         // headroom between producer and consumer.
         num_experts_per_wave = std::min(std::max(num_experts_per_wave, 2), num_experts_per_rank);
     }
-    return std::min(math::align(get_num_wave_pool_tokens_sm90_fused(
+    return std::min(math::align(get_num_wave_pool_tokens_sm90_fp8_fp4(
                         num_ranks, num_topk, num_max_tokens_per_rank, num_experts_per_wave, block_m),
-                    layout::kSM90FusedLCMBlockM),
+                    layout::kSM90FP8FP4LCMBlockM),
                     num_max_pool_tokens);
 }
 
 // Ring capacity (0 = full-pool buffers, no ring) and encoded L2 lag (0 = wave schedule) of a symm buffer.
-static std::pair<int, int> get_num_ring_tokens_for_sm90_fused_mega_moe(
+static std::pair<int, int> get_num_ring_tokens_for_sm90_fp8_fp4_mega_moe(
     const int& num_ranks, const int& num_experts, const int& num_experts_per_rank,
     const int& num_max_tokens_per_rank, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
     const int& num_experts_per_wave_knob, const int& l2_act_sf_gran_k) {
-    const auto schedule = get_buffer_schedule_sm90_fused(num_max_tokens_per_rank, num_experts_per_wave_knob);
-    if (schedule == Sm90FusedBufferSchedule::kFullPool)
+    const auto schedule = get_buffer_schedule_sm90_fp8_fp4(num_max_tokens_per_rank, num_experts_per_wave_knob);
+    if (schedule == Sm90FP8FP4BufferSchedule::kFullPool)
         return {0, 0};
-    DG_HOST_ASSERT(num_max_tokens_per_rank % layout::kSM90FusedLCMBlockM == 0 and
+    DG_HOST_ASSERT(num_max_tokens_per_rank % layout::kSM90FP8FP4LCMBlockM == 0 and
                    "num_max_tokens_per_rank must be token-aligned before deriving a ring capacity");
-    if (schedule == Sm90FusedBufferSchedule::kLag)
-        return get_lag_ring_tokens_sm90_fused(num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
-    return {get_wave_ring_tokens_sm90_fused(
+    if (schedule == Sm90FP8FP4BufferSchedule::kLag)
+        return get_lag_ring_tokens_sm90_fp8_fp4(num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
+    return {get_wave_ring_tokens_sm90_fp8_fp4(
                 num_ranks, num_experts, num_experts_per_rank,
                 num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
                 num_experts_per_wave_knob, l2_act_sf_gran_k),
@@ -450,15 +450,15 @@ static std::pair<int, int> get_num_ring_tokens_for_sm90_fused_mega_moe(
 }
 
 // Weight-SF staging slot of one math warpgroup (floats; kernel `kNumWeightSFFloatsPerWG`); `wg_block_n` is the warpgroup's N extent.
-static int get_weight_sf_floats_per_warpgroup_sm90_fused(const int& hidden, const int& intermediate_hidden, const int& wg_block_n) {
+static int get_weight_sf_floats_per_warpgroup_sm90_fp8_fp4(const int& hidden, const int& intermediate_hidden, const int& wg_block_n) {
     const int num_sf_groups_per_wg = wg_block_n >= 128 ? wg_block_n / 128 : 1;
     return std::max(2 * (hidden / 128), num_sf_groups_per_wg * (intermediate_hidden / 128));
 }
 
 // L2 stage mode 4 parks the four unwanted rows of every stmatrix.x4 in the warpgroup's weight-SF slot, which must hold at least this many bytes (kernel static_assert).
-static constexpr int kSm90FusedStmatrixJunkSlotBytes = 256;
+static constexpr int kSm90FP8FP4StmatrixJunkSlotBytes = 256;
 
-static std::pair<int, int> get_pipeline_config_sm90_fused(
+static std::pair<int, int> get_pipeline_config_sm90_fp8_fp4(
     const int& smem_capacity,
     const int& num_experts, const int& hidden, const int& intermediate_hidden,
     const int& block_m, const int& block_n, const int& block_k,
@@ -498,7 +498,7 @@ static std::pair<int, int> get_pipeline_config_sm90_fused(
     const int num_epilogue_warpgroups = num_epilogue_warps / 4;
     const int wg_block_n = (block_m == 64 and num_epilogue_warpgroups > 1) ? block_n / num_epilogue_warpgroups :
         ((block_m == 128 and block_n == 256 and num_epilogue_warpgroups == 4) ? 128 : block_n);
-    const int weight_sf_floats_per_wg = get_weight_sf_floats_per_warpgroup_sm90_fused(hidden, intermediate_hidden, wg_block_n);
+    const int weight_sf_floats_per_wg = get_weight_sf_floats_per_warpgroup_sm90_fp8_fp4(hidden, intermediate_hidden, wg_block_n);
     const int smem_weight_sf = align(
         num_epilogue_warpgroups * weight_sf_floats_per_wg * static_cast<int>(sizeof(float)), 128);
 
@@ -522,8 +522,8 @@ static std::pair<int, int> get_pipeline_config_sm90_fused(
 
 // Mirror the kernel's pre-barrier region (send buffers, CD staging and the GEMM stages) so a hidden size the
 // combine vectorization cannot serve is rejected before JIT compilation.
-static uint32_t get_sm90_fused_pre_barrier_smem_size_for_combine(
-    const int& hidden, const MegaMoESM90FusedConfig& config) {
+static uint32_t get_sm90_fp8_fp4_pre_barrier_smem_size_for_combine(
+    const int& hidden, const MegaMoESM90FP8FP4Config& config) {
     constexpr int kSmemAlignment = 1024;
     const int num_dispatch_warps = config.num_dispatch_threads / 32;
     const int num_l2_cd_passes = config.l2_cd_passes != 0 ? config.l2_cd_passes : (config.half_l2_cd ? 2 : 1);
@@ -541,7 +541,7 @@ static uint32_t get_sm90_fused_pre_barrier_smem_size_for_combine(
     return static_cast<uint32_t>(smem_send_buffers + smem_cd + smem_expanded_b + smem_gemm);
 }
 
-static MegaMoESM90FusedConfig get_mega_moe_config_sm90_fused(
+static MegaMoESM90FP8FP4Config get_mega_moe_config_sm90_fp8_fp4(
     const int& num_ranks, const int& num_experts, const int& num_experts_per_rank,
     const int& num_max_tokens_per_rank, const int& num_tokens, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
@@ -559,7 +559,7 @@ static MegaMoESM90FusedConfig get_mega_moe_config_sm90_fused(
     const bool& split_k_hint = false,
     const bool& mxfp4_preexpanded = false) {
     // The preexpanded layout requires split-M, independently of the local token count.
-    const auto [block_m, block_n, num_epilogue_threads] = get_block_mn_config_sm90_fused(
+    const auto [block_m, block_n, num_epilogue_threads] = get_block_mn_config_sm90_fp8_fp4(
         num_ranks, num_experts, num_experts_per_rank,
         num_tokens, num_topk, hidden, intermediate_hidden, l2_act_sf_gran_k,
         mxfp4_weights, mxfp4_tiled, mxfp4_preexpanded);
@@ -571,7 +571,7 @@ static MegaMoESM90FusedConfig get_mega_moe_config_sm90_fused(
     // Small-M tiles use the MXFP4 hybrid swap-AB path; split-M stays on shared operands.
     const bool mxfp4_swap_ab = mxfp4_weights and not mxfp4_split_m;
     const float mxfp4_expected_tokens_per_expert =
-        static_cast<float>(sm90_fused_rule_tokens_per_rank(num_tokens, num_tokens_bound)) * num_ranks * num_topk / num_experts;
+        static_cast<float>(sm90_fp8_fp4_rule_tokens_per_rank(num_tokens, num_tokens_bound)) * num_ranks * num_topk / num_experts;
     // Larger register-A buckets pay off only above these routing-density thresholds.
     const int mxfp4_rs_decode_mode = mxfp4_expected_tokens_per_expert > 26.0f ? 7 :
         (mxfp4_expected_tokens_per_expert > 20.0f ? 6 :
@@ -588,7 +588,7 @@ static MegaMoESM90FusedConfig get_mega_moe_config_sm90_fused(
         (2 * intermediate_hidden) % block_n == 0 and hidden % block_n == 0;
     const int cluster_size = (block_m == 128 and block_n == 256 and cluster_pairing_valid and not mxfp4_weights) ? 2 : 1;
     const bool multicast_on_b = cluster_size == 2;
-    const int num_max_pool_tokens = get_num_max_pool_tokens_sm90_fused(
+    const int num_max_pool_tokens = get_num_max_pool_tokens_sm90_fp8_fp4(
         num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
     // 0 means "no ring": data pools sized by the full pool (legacy behavior).
     const int num_effective_ring_tokens = num_ring_tokens == 0 ? num_max_pool_tokens : num_ring_tokens;
@@ -597,35 +597,35 @@ static MegaMoESM90FusedConfig get_mega_moe_config_sm90_fused(
     DG_HOST_ASSERT(num_tokens_bound <= num_max_tokens_per_rank);
     const int call_bound = num_tokens_bound > 0 ? num_tokens_bound : num_max_tokens_per_rank;
     const int num_wave_bound_tokens_per_rank =
-        std::min(num_max_tokens_per_rank, align(std::max(call_bound, 1), layout::kSM90FusedLCMBlockM));
+        std::min(num_max_tokens_per_rank, align(std::max(call_bound, 1), layout::kSM90FP8FP4LCMBlockM));
     // a qualifying call on a lag ring whose worst-case single-wave pool fits runs the wave schedule (kL2LagUnits 0) on the same ring
-    const int l2_lag_units_buffer = sm90_fused_lag_units_of(l2_lag_encoded);
+    const int l2_lag_units_buffer = sm90_fp8_fp4_lag_units_of(l2_lag_encoded);
     const bool call_wave_schedule = l2_lag_units_buffer > 0 and num_ring_tokens != 0 and
-        sm90_fused_call_wave_class(block_m, num_tokens, num_tokens_bound) and
-        sm90_fused_single_wave_pool_fits(num_ranks, num_topk, num_wave_bound_tokens_per_rank, num_experts_per_rank, block_m, num_ring_tokens);
+        sm90_fp8_fp4_call_wave_class(block_m, num_tokens, num_tokens_bound) and
+        sm90_fp8_fp4_single_wave_pool_fits(num_ranks, num_topk, num_wave_bound_tokens_per_rank, num_experts_per_rank, block_m, num_ring_tokens);
     // every other call on a lag ring runs the lag of its own per-rank token bound, never above the buffer's (the ring demand grows with the lag)
     const int l2_lag_units_call = std::min(l2_lag_units_buffer,
-        get_auto_late_lag_sm90_fused(num_wave_bound_tokens_per_rank, num_topk, num_experts_per_rank));
-    DG_HOST_ASSERT(get_lag_ring_blocks_sm90_fused(l2_lag_units_call, sm90_fused_lag_group_of(l2_lag_encoded)) <=
-                   get_lag_ring_blocks_sm90_fused(l2_lag_units_buffer, sm90_fused_lag_group_of(l2_lag_encoded)) &&
+        get_auto_late_lag_sm90_fp8_fp4(num_wave_bound_tokens_per_rank, num_topk, num_experts_per_rank));
+    DG_HOST_ASSERT(get_lag_ring_blocks_sm90_fp8_fp4(l2_lag_units_call, sm90_fp8_fp4_lag_group_of(l2_lag_encoded)) <=
+                   get_lag_ring_blocks_sm90_fp8_fp4(l2_lag_units_buffer, sm90_fp8_fp4_lag_group_of(l2_lag_encoded)) &&
                    "the buffer's ring must hold the call's lag schedule");
-    const int l2_lag_encoded_launch = call_wave_schedule ? 0 : get_l2_lag_encoded_sm90_fused(l2_lag_units_call);
-    const int l2_lag_units = sm90_fused_lag_units_of(l2_lag_encoded_launch);
+    const int l2_lag_encoded_launch = call_wave_schedule ? 0 : get_l2_lag_encoded_sm90_fp8_fp4(l2_lag_units_call);
+    const int l2_lag_units = sm90_fp8_fp4_lag_units_of(l2_lag_encoded_launch);
     DG_HOST_ASSERT((l2_lag_units == 0 or num_ring_tokens != 0) && "the L2-lag schedule needs a ring-sized buffer");
     if (num_ring_tokens != 0) {
-        DG_HOST_ASSERT(num_ring_tokens % layout::kSM90FusedLCMBlockM == 0);
+        DG_HOST_ASSERT(num_ring_tokens % layout::kSM90FP8FP4LCMBlockM == 0);
         DG_HOST_ASSERT(num_ring_tokens <= num_max_pool_tokens);
         if (l2_lag_units > 0) {
             DG_HOST_ASSERT(num_ring_tokens % block_m == 0);
-            // the wrap constraint is the allocation's own block count (get_lag_ring_blocks_sm90_fused, sized at BLOCK_M 128 for the buffer's
+            // the wrap constraint is the allocation's own block count (get_lag_ring_blocks_sm90_fp8_fp4, sized at BLOCK_M 128 for the buffer's
             // lag; the call's lag and BLOCK_M are at most those). A ring clamped to the full pool never reuses a slot, so it is exempt
             if (num_ring_tokens < num_max_pool_tokens) {
-                const int group = sm90_fused_lag_group_of(l2_lag_encoded_launch);
-                DG_HOST_ASSERT(num_ring_tokens / block_m >= get_lag_ring_blocks_sm90_fused(l2_lag_units, group) &&
+                const int group = sm90_fp8_fp4_lag_group_of(l2_lag_encoded_launch);
+                DG_HOST_ASSERT(num_ring_tokens / block_m >= get_lag_ring_blocks_sm90_fp8_fp4(l2_lag_units, group) &&
                                "Lag schedule: the ring must hold the lag + group units plus the in-flight blocks");
             }
         } else {
-            const int num_min_ring_tokens = get_num_wave_pool_tokens_sm90_fused(
+            const int num_min_ring_tokens = get_num_wave_pool_tokens_sm90_fp8_fp4(
                 num_ranks, num_topk, call_wave_schedule ? num_wave_bound_tokens_per_rank : num_max_tokens_per_rank, 1, block_m);
             DG_HOST_ASSERT(num_ring_tokens >= num_min_ring_tokens &&
                            "Ring capacity must be within [tokens from all ranks, full pool]");
@@ -637,7 +637,7 @@ static MegaMoESM90FusedConfig get_mega_moe_config_sm90_fused(
     // The wave size is re-derived from the (derived-at-allocation) capacity via
     // the occupancy heuristic, with the capacity clamp evaluated at this call's per-rank token bound (num_tokens_bound).
     const int num_experts_per_wave = l2_lag_units > 0 ? num_experts_per_rank :
-        get_num_experts_per_wave_sm90_fused(
+        get_num_experts_per_wave_sm90_fp8_fp4(
             num_experts_per_rank, num_tokens, num_topk,
             intermediate_hidden, block_m, block_n, num_sms,
             num_effective_ring_tokens, num_max_tokens_per_rank, num_ranks,
@@ -668,16 +668,16 @@ static MegaMoESM90FusedConfig get_mega_moe_config_sm90_fused(
         num_ec_token_stripes <= 32 and 32 + num_ec_claim_words * 4 <= 64;
     const int num_task_pool_tokens = num_max_pool_tokens;
     DG_HOST_ASSERT(num_task_pool_tokens <= num_max_pool_tokens and num_task_pool_tokens % block_m == 0);
-    const int tile_table_entries = layout::get_sm90_fused_tile_table_entries_compact<int>(
+    const int tile_table_entries = layout::get_sm90_fp8_fp4_tile_table_entries_compact<int>(
         num_task_pool_tokens, block_m, (2 * intermediate_hidden) / block_n, hidden / block_n, num_sms);
     const bool ring_mode_pull = num_ring_tokens != 0 and num_effective_ring_tokens < num_max_pool_tokens;
     const auto pull_publish_batch_fits_ring = [&](const int& n) {
         return not ring_mode_pull or
                n * num_sms * (num_dispatch_threads / 32) < (num_effective_ring_tokens / block_m - num_experts_per_rank - 1) * block_m;
     };
-    const bool pull_publish_rule_on = sm90_fused_rule_tokens_per_rank(num_tokens, num_tokens_bound) >= kSm90FusedPullPublishMinTokens and
-        pull_publish_batch_fits_ring(kSm90FusedPullPublishBatch);
-    const int pull_publish_batch = pull_publish_rule_on ? kSm90FusedPullPublishBatch : 1;
+    const bool pull_publish_rule_on = sm90_fp8_fp4_rule_tokens_per_rank(num_tokens, num_tokens_bound) >= kSm90FP8FP4PullPublishMinTokens and
+        pull_publish_batch_fits_ring(kSm90FP8FP4PullPublishBatch);
+    const int pull_publish_batch = pull_publish_rule_on ? kSm90FP8FP4PullPublishBatch : 1;
     // Publish-batch bound (ring mode): a dispatch warp at pool block p waits for the L1 consumers of block p - R (R = ring blocks),
     // which need every row of that block published. The kernel publishes a warp's pending rows before it blocks on a slot; this
     // bound additionally keeps the batch's unpublished span (N x 264 / block_m + one partial tail block per expert) inside the ring.
@@ -691,13 +691,13 @@ static MegaMoESM90FusedConfig get_mega_moe_config_sm90_fused(
     int l2_cd_passes = 0;
     int l2_stage_mode = 0;
     if (split_m2) {
-        // row passes on the quarter-width buffer: stmatrix (mode 4) when the weight-SF slot holds kSm90FusedStmatrixJunkSlotBytes, else plain stores (mode 2)
+        // row passes on the quarter-width buffer: stmatrix (mode 4) when the weight-SF slot holds kSm90FP8FP4StmatrixJunkSlotBytes, else plain stores (mode 2)
         const int weight_sf_slot_bytes =
-            get_weight_sf_floats_per_warpgroup_sm90_fused(hidden, intermediate_hidden, block_n) * static_cast<int>(sizeof(float));
-        l2_stage_mode = weight_sf_slot_bytes >= kSm90FusedStmatrixJunkSlotBytes ? 4 : 2;
+            get_weight_sf_floats_per_warpgroup_sm90_fp8_fp4(hidden, intermediate_hidden, block_n) * static_cast<int>(sizeof(float));
+        l2_stage_mode = weight_sf_slot_bytes >= kSm90FP8FP4StmatrixJunkSlotBytes ? 4 : 2;
         l2_cd_passes = l2_stage_mode != 0 ? 4 : 2;
     }
-    auto [num_stages, smem_size] = get_pipeline_config_sm90_fused(
+    auto [num_stages, smem_size] = get_pipeline_config_sm90_fp8_fp4(
         SM90ArchSpec::smem_capacity,
         num_experts, hidden, intermediate_hidden,
         block_m, block_n, block_k,
@@ -706,7 +706,7 @@ static MegaMoESM90FusedConfig get_mega_moe_config_sm90_fused(
         early_combine_fits_smem, pull_publish_batch, mxfp4_weights,
         mxfp4_expanded_buffers, mxfp4_preexpanded);
     if (not split_m2 and split_phase_prefill and num_stages < 3 and not mxfp4_weights) {
-        const auto [ns_half, sz_half] = get_pipeline_config_sm90_fused(
+        const auto [ns_half, sz_half] = get_pipeline_config_sm90_fp8_fp4(
             SM90ArchSpec::smem_capacity,
             num_experts, hidden, intermediate_hidden,
             block_m, block_n, block_k,
@@ -721,13 +721,13 @@ static MegaMoESM90FusedConfig get_mega_moe_config_sm90_fused(
     }
 
     // The early-combine signal reads the k-block kNumStages ahead of the current tile, so both GEMMs need
-    // strictly more k-blocks than stages (impls/sm90_fp8_fused_mega_moe.cuh, kEarlyCombine). num_stages is only
+    // strictly more k-blocks than stages (impls/sm90_fp8_fp4_mega_moe.cuh, kEarlyCombine). num_stages is only
     // final here; the smem above was sized with early combine on, so demoting now over-allocates, never under.
     const int early_combine = (early_combine_fits_smem != 0 and
                                hidden / block_k > num_stages and
                                intermediate_hidden / block_k > num_stages) ? 1 : 0;
     const auto split_k_half_fits = [&](const int& num_k_blocks) {
-        const int half1 = 2 * (num_k_blocks * kSm90FusedSplitKHalf1Sixteenths / 32);
+        const int half1 = 2 * (num_k_blocks * kSm90FP8FP4SplitKHalf1Sixteenths / 32);
         return std::min(half1, num_k_blocks - half1) > num_stages;
     };
 
@@ -747,10 +747,10 @@ static MegaMoESM90FusedConfig get_mega_moe_config_sm90_fused(
     // half 1 (the CTA that hands its partial over) gets the shorter K range, 2 x floor(K x h / 32) k-blocks (even); Flash EP8 B=1, h = 8 / 7
     // / 6: 50.1 / 47.2 / 48.9 us (notes §52). Every half needs more than num_stages
     // k-blocks with early combine (kernel static_assert)
-    const int split_k_half1_sixteenths = split_k_max_tokens > 0 ? kSm90FusedSplitKHalf1Sixteenths : 8;
+    const int split_k_half1_sixteenths = split_k_max_tokens > 0 ? kSm90FP8FP4SplitKHalf1Sixteenths : 8;
     DG_HOST_ASSERT(split_k_half1_sixteenths >= 1 and split_k_half1_sixteenths <= 15);
 
-    const auto config = MegaMoESM90FusedConfig {
+    const auto config = MegaMoESM90FP8FP4Config {
         block_m, block_n, block_k,
         cluster_size,
         num_max_pool_tokens, num_task_pool_tokens, num_padded_sf_pool_tokens,
@@ -778,7 +778,7 @@ static MegaMoESM90FusedConfig get_mega_moe_config_sm90_fused(
 
     if (deep_jit::get_env<int>("DG_JIT_DEBUG") or deep_jit::get_env<int>("DG_PRINT_CONFIGS")) {
         const auto key = std::format(
-            "MegaMoESM90FusedConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, num_tokens_bound={}, num_topk={}, mxfp4={})",
+            "MegaMoESM90FP8FP4Config(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, num_tokens_bound={}, num_topk={}, mxfp4={})",
             num_ranks, num_experts, hidden, intermediate_hidden, num_max_tokens_per_rank, num_tokens,
             num_tokens_bound, num_topk, mxfp4_weights);
         static std::unordered_set<std::string> printed;

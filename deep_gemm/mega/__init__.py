@@ -15,8 +15,8 @@ except Exception as exception:
     print(f'Failed to load mega kernels, please check your PyTorch version: {exception}')
 
 from .. import _C
-from .sm90_fused import (
-    SM90FusedSymmBuffer,
+from .sm90_fp8_fp4 import (
+    SM90FP8FP4SymmBuffer,
     fp8_mxfp4_mega_moe,
     expand_mxfp4_mega_moe_weights,
     build_mxfp4_mega_moe_expert_mask,

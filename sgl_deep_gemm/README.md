@@ -31,6 +31,8 @@ To release a new set of wheels, please contact SGLang team and run the [release 
 
 For each major version release (0.X.Y -> 0.(X+1).0), a new branch should be created (release/v0.(X+1).0) for stability purpose.
 
-SM90 fused MXFP4 MegaMoE is opt-in through `get_symm_buffer_for_sm90_mega_moe(..., fused=True)` and `fp8_mxfp4_mega_moe`. The default FP8 entry point and buffer remain unchanged. See the docstrings in [`mega/sm90_fused.py`](../deep_gemm/mega/sm90_fused.py) and [`mega/mxfp4.py`](../deep_gemm/mega/mxfp4.py) for weight preparation, buffer lifetime, and API contracts.
+SM90 FP8/FP4 MegaMoE uses FP8 activations with FP8 or MXFP4 routed weights. SM90 has no native FP4 matrix multiplication; MXFP4 weights are software-decoded to FP8 operands for WGMMA.
+
+Create the buffer with `get_symm_buffer_for_sm90_mega_moe(..., fused=True)`, then call `fp8_mega_moe` for FP8 weights or `fp8_mxfp4_mega_moe` for MXFP4 weights. The default FP8 path and buffer remain unchanged. See the docstrings in [`mega/sm90_fp8_fp4.py`](../deep_gemm/mega/sm90_fp8_fp4.py) and [`mega/mxfp4.py`](../deep_gemm/mega/mxfp4.py) for weight preparation, buffer lifetime, and API contracts.
 
 For any incoming pull requests, it should be rebased upon `dev` branch. Any newly added or modified tests should be put under `sgl_deep_gemm/tests`

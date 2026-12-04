@@ -6,7 +6,7 @@
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/common/types.cuh>
 #include <deep_gemm/layout/mega_moe_inference.cuh>
-#include <deep_gemm/layout/sm90_fused_mega_moe.cuh>
+#include <deep_gemm/layout/sm90_fp8_fp4_mega_moe.cuh>
 #include <deep_gemm/ptx/ld_st.cuh>
 #include <deep_gemm/ptx/utils.cuh>
 #include <deep_gemm/scheduler/mega_moe/inference.cuh>
@@ -46,7 +46,7 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           // split-K: K half 1 runs k-blocks [0, k1), half 0 [k1, K), k1 = 2 x floor(K x kSplitKHalf1Sixteenths / 32): half 1 hands
           // its partial over, so a shorter half 1 hides the hand-off latency behind the longer half 0 (8 = even split)
           uint32_t kSplitKHalf1Sixteenths = 8>
-struct SM90FusedMegaMoEScheduler {
+struct SM90FP8FP4MegaMoEScheduler {
     DG_STATIC_ASSERT(L1_SHAPE_N % BLOCK_N == 0, "Invalid shape");
     DG_STATIC_ASSERT(L2_SHAPE_N % BLOCK_N == 0, "Invalid shape");
     DG_STATIC_ASSERT(L1_SHAPE_K % BLOCK_K == 0, "Invalid shape");
@@ -96,7 +96,7 @@ struct SM90FusedMegaMoEScheduler {
     // Layout: `stored_num_tokens_per_expert[i]` holds expert (i * 32 + lane_idx)'s count
     uint32_t stored_num_tokens_per_expert[kNumExpertsPerLane] = {};
 
-    // L2-lag schedule state (kL2LagUnits > 0). A unit is up to layout::kSM90FusedLagUnitM consecutive m-blocks of one expert
+    // L2-lag schedule state (kL2LagUnits > 0). A unit is up to layout::kSM90FP8FP4LagUnitM consecutive m-blocks of one expert
     // times all N blocks; inside a unit the order is m-inner and pair validity is decided per position (lag_decode).
     // The global sequence is
     //   L1(U0) .. L1(U_lag)  L2(U0)  L1(U_lag+1)  L2(U1)  ...  then the remaining L2 units,
@@ -114,7 +114,7 @@ struct SM90FusedMegaMoEScheduler {
     static constexpr uint32_t kLagUnitsOnly = kL2LagUnits % 1000u;
     static constexpr uint32_t kLagGroupUnits = (kL2LagUnits / 1000u) > 0 ? (kL2LagUnits / 1000u) : 1u;
 
-    CUTLASS_DEVICE explicit SM90FusedMegaMoEScheduler(const WorkspaceT& workspace): workspace(workspace) {
+    CUTLASS_DEVICE explicit SM90FP8FP4MegaMoEScheduler(const WorkspaceT& workspace): workspace(workspace) {
         block_idx = blockIdx.x;
     }
 
@@ -207,7 +207,7 @@ struct SM90FusedMegaMoEScheduler {
 
     template <bool kStopAtTail = false>
     CUTLASS_DEVICE cute::tuple<BlockPhase, uint32_t, uint32_t, uint32_t> get_next_block_lag() {
-        constexpr uint32_t kUnitM = layout::kSM90FusedLagUnitM;
+        constexpr uint32_t kUnitM = layout::kSM90FP8FP4LagUnitM;
         while (true) {
             if (l2_expert >= kNumExpertsPerRank)
                 return {BlockPhase::None, 0, 0, 0};
@@ -357,7 +357,7 @@ struct SM90FusedMegaMoEScheduler {
         return {BlockPhase::None, 0, 0, 0};
     }
 
-    // does the workspace publish the recv counts through per-source flags (SM90FusedWorkspace) or through the summed count (layout::Workspace)?
+    // does the workspace publish the recv counts through per-source flags (SM90FP8FP4Workspace) or through the summed count (layout::Workspace)?
     template <typename T, typename = void> struct HasHeadLL : std::false_type {};
     template <typename T> struct HasHeadLL<T, std::void_t<decltype(T::kHeadLL)>> : std::bool_constant<T::kHeadLL> {};
     static constexpr bool kHeadLL = HasHeadLL<WorkspaceT>::value;
@@ -559,7 +559,7 @@ struct SM90FusedMegaMoEScheduler {
                                                             const uint32_t& capacity, Func&& func) {
         DG_STATIC_ASSERT(kClusterSize == 1 or kClusterSize == 2, "dynamic tail: 1- or 2-CTA clusters");
         DG_STATIC_ASSERT(kClusterSize == kTileTableClusterSize, "dynamic tail: the tag-load scope must cover the publishing CTA");
-        constexpr uint32_t kUnitM = layout::kSM90FusedLagUnitM;
+        constexpr uint32_t kUnitM = layout::kSM90FP8FP4LagUnitM;
         fetch_expert_recv_count();
         set_expert_idx(0);
         if constexpr (kSplitK) {
@@ -695,7 +695,7 @@ struct SM90FusedMegaMoEScheduler {
                                                      uint32_t num_published, Func&& func) {
         DG_STATIC_ASSERT(kTileTableClusterSize == 1 and not kMulticastOnB, "tail by rows: n-inner chunks of 1-CTA clusters");
         DG_STATIC_ASSERT(BLOCK_M == 128, "tail by rows: four 32-row classes of the last m-block");
-        constexpr uint32_t kUnitM = layout::kSM90FusedLagUnitM;
+        constexpr uint32_t kUnitM = layout::kSM90FP8FP4LagUnitM;
         // pass of an expert's last m-block: 0 (97..128 valid rows), 1 (65..96), 2 (33..64), 3 (1..32)
         const auto last_pass = [](const uint32_t& num_tokens) { return 3u - ((num_tokens - 1u) % BLOCK_M) / 32u; };
         // tail start (restored at every pass)

@@ -341,7 +341,7 @@ from . import mega
 from .mega import (
     SymmBuffer,
     MegaMoECombineEpilogue,
-    SM90FusedSymmBuffer,
+    SM90FP8FP4SymmBuffer,
     transform_weights_for_mega_moe,
     transform_scales_for_mega_moe,
     transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90,
@@ -407,12 +407,12 @@ def get_symm_buffer_for_sm90_mega_moe(group,
                                       activation: str = 'swiglu',
                                       fused: bool = False,
                                       num_experts_per_wave: Optional[int] = None,
-                                      l2_act_sf_gran_k: Optional[int] = None) -> Union[SM90SymmBuffer, SM90FusedSymmBuffer]:
+                                      l2_act_sf_gran_k: Optional[int] = None) -> Union[SM90SymmBuffer, SM90FP8FP4SymmBuffer]:
     from .utils.math import align
     if fused:
         num_max_tokens_per_rank = align(
-            num_max_tokens_per_rank, _C.get_token_alignment_for_sm90_fused_mega_moe())
-        return SM90FusedSymmBuffer(
+            num_max_tokens_per_rank, _C.get_token_alignment_for_sm90_fp8_fp4_mega_moe())
+        return SM90FP8FP4SymmBuffer(
             group, num_experts, num_max_tokens_per_rank, num_topk,
             hidden, intermediate_hidden, use_fp8_dispatch, activation,
             num_experts_per_wave, l2_act_sf_gran_k)
@@ -486,8 +486,8 @@ def fp8_mega_moe(y: torch.Tensor,
     """`num_tokens_bound`: upper bound on this call's per-rank token count on every rank (e.g. the maximum over a DP step);
     lets the launch pick its schedule by the call instead of by the buffer capacity. None = the buffer capacity, and a
     bound above it is rejected."""
-    if isinstance(sym_buffer, SM90FusedSymmBuffer):
-        _C.sm90_fused_fp8_mega_moe(
+    if isinstance(sym_buffer, SM90FP8FP4SymmBuffer):
+        _C.sm90_fp8_fp4_mega_moe(
             y, *l1_weights, *l2_weights, cumulative_local_expert_recv_stats,
             sym_buffer.buffer, sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(),
             sym_buffer.num_max_tokens_per_rank, sym_buffer.num_experts, sym_buffer.num_topk,
