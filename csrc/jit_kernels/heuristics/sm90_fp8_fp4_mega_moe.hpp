@@ -289,7 +289,7 @@ static int get_num_experts_per_wave_sm90_fp8_fp4(
     // single wave (L1 epilogue of generation g+1 waits on L2 consumption that
     // only happens after the wave's whole L1 phase) and deadlock. The
     // occupancy-driven early returns below are only safe when the ring covers
-    // the full pool.
+    // this call's whole pool.
     const int num_max_pool_tokens = get_num_max_pool_tokens_sm90_fp8_fp4(
         num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
     const bool call_pool_fits_ring = num_ring_tokens < num_max_pool_tokens and
@@ -301,7 +301,7 @@ static int get_num_experts_per_wave_sm90_fp8_fp4(
             intermediate_hidden, block_m, block_n, num_sms,
             num_ring_tokens, num_wave_bound_tokens_per_rank, num_ranks);
 
-    if (sm90_fp8_fp4_is_decode_single_wave_call(block_m, num_tokens))
+    if (call_pool_fits_ring or sm90_fp8_fp4_is_decode_single_wave_call(block_m, num_tokens))
         return num_experts_per_rank;
 
     const float expected_tokens_per_expert =
@@ -553,7 +553,7 @@ static MegaMoESM90FP8FP4Config get_mega_moe_config_sm90_fp8_fp4(
     // encoded L2-lag schedule the symm buffer was sized for (the value the sizing returned); -1 = none, i.e. the wave schedule
     const int& l2_lag_encoded_in = -1,
     const bool& mxfp4_weights = false,
-    // MXFP4 weights preprocessed into the tiled layout: decode modes 3..5 are the mappings that read it
+    // MXFP4 weights preprocessed into the tiled layout: decode modes 3..7 are the mappings that read it
     const bool& mxfp4_tiled = false,
     // caller hint for the MXFP4 small-B split-K instance (see split_k_max_tokens below)
     const bool& split_k_hint = false,
@@ -580,6 +580,11 @@ static MegaMoESM90FP8FP4Config get_mega_moe_config_sm90_fp8_fp4(
         (mxfp4_tiled ? (mxfp4_swap_ab ? mxfp4_rs_decode_mode : 3) :
          (mxfp4_swap_ab ? 2 : 1));
     const int block_k = 128;
+    // split-M reuses epilogue shared memory across tiles through a three-K-block handoff.
+    if (mxfp4_split_m and (hidden / block_k < 3 or intermediate_hidden / block_k < 3))
+        DG_HOST_UNREACHABLE(std::format(
+            "SM90 MXFP4 split-M requires H/block_k and I/block_k >= 3; got H={}, I={}, block_k={}",
+            hidden, intermediate_hidden, block_k));
     const int num_sms = runtime->get_num_sms();
     const bool cluster_pairing_valid =
         num_sms % 2 == 0 and
@@ -590,6 +595,13 @@ static MegaMoESM90FP8FP4Config get_mega_moe_config_sm90_fp8_fp4(
     const bool multicast_on_b = cluster_size == 2;
     const int num_max_pool_tokens = get_num_max_pool_tokens_sm90_fp8_fp4(
         num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
+    // Scheduler tags encode the full-capacity pool, even when this call uses a smaller ring or bound.
+    const auto tile_tag_bits = layout::get_sm90_fp8_fp4_tile_tag_bits(
+        num_experts_per_rank, num_max_pool_tokens / block_m, (2 * intermediate_hidden) / block_n, hidden / block_n);
+    if (tile_tag_bits > layout::kSM90FP8FP4TileTagBits)
+        DG_HOST_UNREACHABLE(std::format(
+            "SM90 FP8/FP4 MegaMoE requires at most {} tile-tag bits; got {}",
+            layout::kSM90FP8FP4TileTagBits, tile_tag_bits));
     // 0 means "no ring": data pools sized by the full pool (legacy behavior).
     const int num_effective_ring_tokens = num_ring_tokens == 0 ? num_max_pool_tokens : num_ring_tokens;
     DG_HOST_ASSERT(num_tokens_bound == 0 or num_tokens_bound >= num_tokens);
@@ -728,7 +740,8 @@ static MegaMoESM90FP8FP4Config get_mega_moe_config_sm90_fp8_fp4(
                                intermediate_hidden / block_k > num_stages) ? 1 : 0;
     const auto split_k_half_fits = [&](const int& num_k_blocks) {
         const int half1 = 2 * (num_k_blocks * kSm90FP8FP4SplitKHalf1Sixteenths / 32);
-        return std::min(half1, num_k_blocks - half1) > num_stages;
+        const int min_half = std::min(half1, num_k_blocks - half1);
+        return min_half > 0 and (not early_combine or min_half > num_stages);
     };
 
     // MXFP4 small-B split-K (notes §52): compiled only on the caller's hint (`split_k`: a decode step of one global token, where a rank
@@ -738,9 +751,12 @@ static MegaMoESM90FP8FP4Config get_mega_moe_config_sm90_fp8_fp4(
     // instance without it. The caller selects the hint through the split_k API argument.
     const int split_k_max_tokens = (split_k_hint and mxfp4_tiled and mxfp4_swap_ab and
                                     mxfp4_decode_mode >= 4 and l2_lag_units == 0 and cluster_size == 1 and num_epilogue_threads == 256 and
+                                    num_experts_per_wave == num_experts_per_rank and
+                                    tile_tag_bits < layout::kSM90FP8FP4TileTagBits and
                                     (hidden / block_k) % 2 == 0 and (intermediate_hidden / block_k) % 2 == 0 and
-                                    (not early_combine or (split_k_half_fits(hidden / block_k) and
-                                                         split_k_half_fits(intermediate_hidden / block_k))) and
+                                    split_k_half_fits(hidden / block_k) and split_k_half_fits(intermediate_hidden / block_k) and
+                                    layout::get_sm90_fp8_fp4_split_k_max_pool_blocks(
+                                        num_experts_per_rank, num_sms, 2 * intermediate_hidden, hidden, block_n) > 0 and
                                     // both halves of two experts' L1 tiles fit the grid: one-expert-only splitting (Pro: 2 x 24 L1 n-blocks per
                                     // m-block, 78 SMs) almost never triggers and the instance still pays the code (Pro B=1 +1.3 us, notes §52)
                                     4 * ((2 * intermediate_hidden) / block_n) <= num_sms) ? 32 : 0;

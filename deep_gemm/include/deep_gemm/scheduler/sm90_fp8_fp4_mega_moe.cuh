@@ -435,27 +435,23 @@ struct SM90FP8FP4MegaMoEScheduler {
     using TileEntry = uint2;
 
     // Bit widths of the compact entry (the value ranges are template constants)
-    CUTLASS_HOST_DEVICE static constexpr uint32_t bits_for(uint32_t max_value) {
-        uint32_t bits = 1;
-        while (bits < 32 and (max_value >> bits) != 0)
-            ++ bits;
-        return bits;
-    }
-    static constexpr uint32_t kEBits = bits_for(kNumExpertsPerRank);
-    static constexpr uint32_t kMBits = bits_for(kNumMaxPoolBlocks);
-    static constexpr uint32_t kNBits = bits_for(kNumL1BlockNs > kNumL2BlockNs ? kNumL1BlockNs : kNumL2BlockNs);
-    static constexpr uint32_t kTBits = bits_for(kNumMaxTokensPerExpert);
-    static constexpr uint32_t kPBits = bits_for(kNumMaxPoolBlocks);
-    DG_STATIC_ASSERT(kNumMaxPoolBlocks == 0 or (kEBits + kMBits + kNBits <= 29u), "tile table: tag word overflow");
+    static constexpr uint32_t kEBits = layout::get_sm90_fp8_fp4_tile_field_bits(kNumExpertsPerRank);
+    static constexpr uint32_t kMBits = layout::get_sm90_fp8_fp4_tile_field_bits(kNumMaxPoolBlocks);
+    static constexpr uint32_t kNBits = layout::get_sm90_fp8_fp4_tile_field_bits(
+        kNumL1BlockNs > kNumL2BlockNs ? kNumL1BlockNs : kNumL2BlockNs);
+    static constexpr uint32_t kTBits = layout::get_sm90_fp8_fp4_tile_field_bits(kNumMaxTokensPerExpert);
+    static constexpr uint32_t kPBits = layout::get_sm90_fp8_fp4_tile_field_bits(kNumMaxPoolBlocks);
     // split-K: the K half, above the n-block field
-    static constexpr uint32_t kHBit = kEBits + kMBits + kNBits;
-    DG_STATIC_ASSERT(not kSplitK or kHBit < 29u, "split-K: no tag-word bit for the K half");
+    static constexpr uint32_t kHBit = layout::get_sm90_fp8_fp4_tile_tag_bits(
+        kNumExpertsPerRank, kNumMaxPoolBlocks, kNumL1BlockNs, kNumL2BlockNs);
+    DG_STATIC_ASSERT(kNumMaxPoolBlocks == 0 or kHBit <= layout::kSM90FP8FP4TileTagBits, "tile table: tag word overflow");
+    DG_STATIC_ASSERT(not kSplitK or kHBit < layout::kSM90FP8FP4TileTagBits, "split-K: no tag-word bit for the K half");
     // Payload word format: the expert's token count and its pool-block offset share the word when they fit; otherwise
     // (kTilePayloadByRows) the entry carries the tile's valid row count, a "last m-block of the expert" flag and the pool offset,
     // and the replayer rebuilds a token count that yields the same `get_valid_m` and the same pair validity as the expert's count.
     // Only those two derived quantities and the pool offset are read after a replay.
     static constexpr bool kTilePayloadByRows = kNumMaxTokensPerExpert != 0 and (kTBits + kPBits > 32u);
-    static constexpr uint32_t kVBits = bits_for(BLOCK_M);
+    static constexpr uint32_t kVBits = layout::get_sm90_fp8_fp4_tile_field_bits(BLOCK_M);
     DG_STATIC_ASSERT(not kTilePayloadByRows or (kVBits + 1u + kPBits <= 32u), "tile table: payload word overflow");
 
     CUTLASS_DEVICE static uint32_t ld_acquire_tile_tag(const TileEntry* entry) {

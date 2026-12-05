@@ -13,6 +13,24 @@ static constexpr int kSM90FP8FP4MaxCandidateBlockM = 128;
 static constexpr int kSM90FP8FP4LCMBlockM = 128;
 static constexpr uint32_t kSM90FP8FP4LagUnitM = 8;
 
+// Compact tile tags reserve the top three bits for the pair/split flag and phase.
+static constexpr uint32_t kSM90FP8FP4TileTagBits = 29;
+
+CUTLASS_HOST_DEVICE constexpr uint32_t get_sm90_fp8_fp4_tile_field_bits(uint32_t max_value) {
+    uint32_t bits = 1;
+    while (bits < 32 and (max_value >> bits) != 0)
+        ++ bits;
+    return bits;
+}
+
+CUTLASS_HOST_DEVICE constexpr uint32_t get_sm90_fp8_fp4_tile_tag_bits(
+    const uint32_t num_experts_per_rank, const uint32_t num_max_pool_blocks,
+    const uint32_t num_l1_block_ns, const uint32_t num_l2_block_ns) {
+    return get_sm90_fp8_fp4_tile_field_bits(num_experts_per_rank) +
+           get_sm90_fp8_fp4_tile_field_bits(num_max_pool_blocks) +
+           get_sm90_fp8_fp4_tile_field_bits(num_l1_block_ns > num_l2_block_ns ? num_l1_block_ns : num_l2_block_ns);
+}
+
 // Split-K region (MXFP4 small-B, kernel kSplitKMaxTokens; notes §52), behind the combine buffer of every fused symm buffer: one u32
 // ready flag per tile slot (zeroed by SM0 in the tail of every launch), then per tile slot the fp32 partial of the K half 1 CTA
 // (256 math threads x 2 weight halves x 16 swap accumulators). L1 tiles take slots [0, P x L1 n-blocks), L2 tiles follow (P = the
@@ -22,6 +40,14 @@ static constexpr uint32_t kSM90FP8FP4SplitKTileFloats = 256 * 32;
 static constexpr uint64_t kSM90FP8FP4SplitKFlagBytes = kSM90FP8FP4SplitKTileSlots * sizeof(uint32_t);
 static constexpr uint64_t kSM90FP8FP4SplitKBytes =
     kSM90FP8FP4SplitKFlagBytes + static_cast<uint64_t>(kSM90FP8FP4SplitKTileSlots) * kSM90FP8FP4SplitKTileFloats * sizeof(float);
+
+CUTLASS_HOST_DEVICE constexpr uint32_t get_sm90_fp8_fp4_split_k_max_pool_blocks(
+    const uint32_t num_experts_per_rank, const uint32_t num_sms,
+    const uint32_t l1_n, const uint32_t l2_n, const uint32_t block_n) {
+    return math::constexpr_min(math::constexpr_min(num_experts_per_rank, num_sms / (2 * (l1_n / block_n))),
+                               math::constexpr_min(num_sms / (l2_n / block_n),
+                                                   kSM90FP8FP4SplitKTileSlots / ((l1_n + l2_n) / block_n)));
+}
 
 // Combine staging ladder of `impls/sm90_fp8_fp4_mega_moe.cuh`, shared with the host so a hidden size the
 // vectorization cannot serve is reported before JIT compilation. Three whole-row slots per combine

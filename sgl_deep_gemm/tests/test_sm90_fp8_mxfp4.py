@@ -140,6 +140,8 @@ def run_case(name, m, fm, args, rank, nr, group, seed):
     buf_kwargs = dict(use_fp8_fp4=True)
     if args.gran:
         buf_kwargs['l2_act_sf_gran_k'] = args.gran
+    if args.experts_per_wave is not None:
+        buf_kwargs['num_experts_per_wave'] = args.experts_per_wave
     buf = deep_gemm.get_symm_buffer_for_sm90_mega_moe(group, num_experts, max(num_tokens_bound, args.capacity), topk, hidden, ih, **buf_kwargs)
     gran = buf.l2_act_sf_gran_k
     buf.x[:m].copy_(x_fp8); buf.x_sf[:m].copy_(x_sf)
@@ -155,7 +157,18 @@ def run_case(name, m, fm, args, rank, nr, group, seed):
         if args.reuse == 'mask':
             mask = torch.empty(num_experts, device='cuda', dtype=torch.int32)
 
+    split_partials = None
+    expected_split_k = getattr(args, 'check_split_k', None)
+    if expected_split_k is not None:
+        # The buffer ends with 128 x (256 x 32) FP32 partials; see
+        # layout/sm90_fp8_fp4_mega_moe.cuh, kSM90FP8FP4SplitKTileFloats.
+        # Only a K-half producer writes these; cleanup resets the preceding
+        # flags, not these values. This observes actual execution, not a hint.
+        split_partials = buf.buffer[-128 * 256 * 32 * 4:].view(torch.float32)
+
     def launch(y, recv_stats):
+        if split_partials is not None:
+            split_partials.fill_(float('nan'))
         if expanded is not None:
             if mask is not None:
                 deep_gemm.build_mxfp4_mega_moe_expert_mask(buf.topk_idx[:m].to(torch.int32), mask)
@@ -173,7 +186,7 @@ def run_case(name, m, fm, args, rank, nr, group, seed):
         matched = False
         try:
             launch(torch.empty(m, hidden, dtype=torch.bfloat16, device='cuda'), None)
-        except RuntimeError as error:
+        except (RuntimeError, ValueError) as error:
             matched = args.expect_error in str(error)
             if not matched:
                 dist_print(f'Unexpected launch error: {error}', once_in_node=True)
@@ -184,6 +197,13 @@ def run_case(name, m, fm, args, rank, nr, group, seed):
         buf.destroy()
         dist.barrier()
         return ok
+
+    def check_split_k_execution():
+        if split_partials is not None:
+            if expected_split_k:
+                assert bool(torch.isfinite(split_partials).any()), f'{name}: split-K wrote no partials'
+            else:
+                assert bool(torch.isnan(split_partials).all()), f'{name}: fallback wrote split-K partials'
 
     if getattr(args, 'check_stats_device', False):
         cpu_stats = torch.zeros(epr, dtype=torch.int32, device='cpu')
@@ -204,6 +224,7 @@ def run_case(name, m, fm, args, rank, nr, group, seed):
         y = torch.empty(m, hidden, dtype=torch.bfloat16, device='cuda')
         launch(y, None)
         torch.cuda.synchronize()
+        check_split_k_execution()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             launch(y, stats)
@@ -214,6 +235,7 @@ def run_case(name, m, fm, args, rank, nr, group, seed):
                 for expanded_weight in expanded:
                     expanded_weight.view(torch.uint8).fill_(0x7f)
             graph.replay()
+            check_split_k_execution()
             outs.append(y.clone())
         torch.cuda.synchronize()
     else:
@@ -221,6 +243,7 @@ def run_case(name, m, fm, args, rank, nr, group, seed):
             y = torch.empty(m, hidden, dtype=torch.bfloat16, device='cuda')
             launch(y, stats)
             torch.cuda.synchronize()
+            check_split_k_execution()
             outs.append(y)
 
     refs = [reference(x_fp8, x_sf, route, topk_w, ref_l1, ref_l2, rank, nr, group,
@@ -246,6 +269,7 @@ def run_case(name, m, fm, args, rank, nr, group, seed):
     f = torch.tensor([0 if ok else 1], device='cuda'); dist.all_reduce(f, op=dist.ReduceOp.MAX, group=group)
     dist_print(f'  [{name:<24}] gran={gran} diff={diff:.6f} max_abs={max_abs:.6f} relative_l2={relative_l2:.6f} '
                f'bitwise_repeat={bitwise} nan={nan} finite={finite} stats={stats_ok} '
+               f'{"split_k_executed=" + str(expected_split_k) + " " if split_partials is not None else ""}'
                f'{"OK" if f.item() == 0 else "FAIL"}', once_in_node=True)
     if args.dump_y:   # output only (small): bitwise comparisons between kernel variants
         torch.save(outs[0].cpu(), os.path.join(args.dump_y, f'{name}.rank{rank}.pt'))
@@ -263,15 +287,40 @@ def worker(local_rank, nlr, args):
             dict(hidden=1024, ih=2048, topk=6, expect_error='SM90 MXFP4 decode combine requires'),
             dict(hidden=1024, ih=2048, topk=4, check_stats_device=True),
             dict(hidden=1536, ih=1024, topk=6),
-            dict(hidden=4096, ih=1024, topk=6, split_k=True, m=[1]),
+            # A large lag-ring allocation with a small call bound used to
+            # cap this split-M wave against capacity rather than the bound.
+            dict(reuse='full', m=[8], capacity=4096),
+            dict(reuse='mask', m=[8], capacity=4096, route='concentrated'),
+            dict(reuse='full', m=[8], capacity=4096, gran=64,
+                 expect_error='l2_act_sf_gran_k=128'),
+            # The partial-buffer sentinel must be written by real split-K
+            # work, and stay untouched when a hint falls back.
+            dict(hidden=4096, ih=2048, topk=2, split_k=True, m=[1],
+                 route='concentrated', check_split_k=True),
+            dict(hidden=4096, ih=2048, topk=2, split_k=True, m=[1],
+                 experts_per_wave=1, check_split_k=False),
+            dict(hidden=8192, ih=512, topk=2, split_k=True, m=[1],
+                 capacity=16512, sms=64, check_split_k=False),
+            dict(hidden=8192, ih=768, topk=2, split_k=True, m=[1],
+                 capacity=6272, sms=24, check_split_k=False),
             dict(hidden=4096, ih=2048, topk=6, capacity=20480, sms=78),
             dict(hidden=8192, ih=2048, topk=6, m=[1024], capacity=131072),
             # Each combine warp must publish more than one stripe per lane.
             dict(hidden=4096, ih=1024, topk=1, experts_per_rank=8, layout='row',
-                 m=[deep_gemm.get_num_sms() * 8 * 32 + 128]),
+                 sms=24, m=[24 * 8 * 32 + 128]),
+            # I256 is valid for row decode but not the split-M cross-tile handoff.
+            dict(hidden=4096, ih=256, topk=1, experts_per_rank=1, reuse='full', m=[1],
+                 expect_error='SM90 MXFP4 split-M requires'),
+            dict(hidden=4096, ih=256, topk=1, experts_per_rank=1, m=[1024],
+                 expect_error='SM90 MXFP4 split-M requires'),
+            dict(hidden=4096, ih=256, topk=1, experts_per_rank=1, layout='row'),
         )
+        selected = set(range(len(cases))) if args.boundary_cases is None else set(args.boundary_cases)
+        assert selected and selected <= set(range(len(cases))), 'Invalid boundary-case index'
         default_sms = deep_gemm.get_num_sms()
         for index, overrides in enumerate(cases):
+            if index not in selected:
+                continue
             case_args = argparse.Namespace(**vars(args))
             case_args.expect_error = None
             case_args.bound, case_args.graph = True, True
@@ -282,7 +331,7 @@ def worker(local_rank, nlr, args):
             if not run_case(name, case_args.m[0], 1, case_args, rank, nr, group, seed=448):
                 fails.append(name)
         deep_gemm.set_num_sms(default_sms)
-        total = len(cases)
+        total = len(selected)
     else:
         for m in args.m:
             for fm in args.fm:
@@ -320,15 +369,20 @@ if __name__ == '__main__':
     p.add_argument('--dump-y', default='')
     p.add_argument('--input-root', default='')
     p.add_argument("--capacity", type=int, default=1)
+    p.add_argument('--experts-per-wave', type=int, default=None)
     p.add_argument('--split-k', action='store_true')   # Optional performance hint for single-token decode.
     p.add_argument('--bound', action='store_true')
     p.add_argument('--uneven', action='store_true', help='Use per-rank token counts M, M/4, 1, 0 for four-rank weight-reuse regression')
-    p.add_argument('--expect-error', help='Require a RuntimeError containing this message at launch')
+    p.add_argument('--expect-error', help='Require a launch error containing this message')
     p.add_argument('--shape-boundaries', action='store_true', help='Run single-rank launch-shape boundary cases')
+    p.add_argument('--boundary-cases', type=int, nargs='+',
+                   help='Run selected --shape-boundaries case indices (default: all)')
     a = p.parse_args()
     if a.uneven and (not a.bound or a.np != 4 or a.layout != 'tiled' or
                      a.reuse == 'none' or min(a.m) < 1):
         p.error('--uneven requires --bound, --np 4, --layout tiled, --reuse full/mask and positive M')
     if a.shape_boundaries and (a.np != 1 or a.reuse != 'none' or a.layout != 'tiled' or a.uneven or a.split_k):
         p.error('--shape-boundaries requires --np 1, --layout tiled and no reuse, uneven or split-K mode')
+    if a.boundary_cases is not None and (not a.shape_boundaries or min(a.boundary_cases) < 0):
+        p.error('--boundary-cases requires --shape-boundaries and nonnegative indices')
     torch.multiprocessing.spawn(worker, args=(a.np, a), nprocs=a.np)

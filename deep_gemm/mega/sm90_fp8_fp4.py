@@ -4,9 +4,7 @@ Activations are FP8. MXFP4 weights are decoded to FP8 operands for WGMMA;
 SM90 does not support native FP4 matrix multiplication.
 """
 import torch
-from typing import Optional, Tuple, Union
-
-from ..utils.math import align
+from typing import Optional, Tuple
 
 # noinspection PyBroadException
 try:
@@ -19,7 +17,7 @@ from .. import _C
 from ._buffer import _allocate_symm_buffer
 from .mxfp4 import (
     MXFP4ProcessedWeights as _MXFP4ProcessedWeights,
-    transform_weights_for_fp8_mxfp4_mega_moe_sm90,
+    transform_weights_for_fp8_mxfp4_mega_moe_sm90 as transform_weights_for_fp8_mxfp4_mega_moe_sm90,
     _validate_processed_mxfp4_kernel_weights,
 )
 
@@ -127,6 +125,8 @@ def fp8_mxfp4_mega_moe(y: torch.Tensor,
             f'SM90 MXFP4 weights do not match the buffer: expected {expected_l1_shape} and {expected_l2_shape}, '
             f'got {tuple(l1_weights[0].shape)} and {tuple(l2_weights[0].shape)}')
     if preexpanded_weights is not None:
+        if sym_buffer.l2_act_sf_gran_k != 128:
+            raise ValueError('SM90 MXFP4 weight reuse requires l2_act_sf_gran_k=128')
         _validate_preexpanded_weights(l1_weights, l2_weights, preexpanded_weights)
         l1_weights = (preexpanded_weights[0], *l1_weights[1:])
         l2_weights = (preexpanded_weights[1], *l2_weights[1:])

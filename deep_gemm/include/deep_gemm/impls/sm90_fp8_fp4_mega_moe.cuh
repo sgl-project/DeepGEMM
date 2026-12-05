@@ -318,9 +318,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     // pool blocks of a split-K call: one m-block per expert (kSplitKMaxTokens <= BLOCK_M), and the tile slots of both GEMMs fit
     // (both halves of every L1 tile and every L2 tile in one pass of the grid: m-blocks <= kNumSMs / (2 x L1 n-blocks), Flash 2, Pro 1)
     constexpr uint32_t kSplitKMaxPoolBlocks = kSplitK ?
-        math::constexpr_min(math::constexpr_min(kNumExpertsPerRank, kNumSMs / (2 * (L1_SHAPE_N / BLOCK_N))),
-                            math::constexpr_min(kNumSMs / (L2_SHAPE_N / BLOCK_N),
-                                                layout::kSM90FP8FP4SplitKTileSlots / ((L1_SHAPE_N + L2_SHAPE_N) / BLOCK_N))) : 0u;
+        layout::get_sm90_fp8_fp4_split_k_max_pool_blocks(kNumExpertsPerRank, kNumSMs, L1_SHAPE_N, L2_SHAPE_N, BLOCK_N) : 0u;
     const auto split_k_flags = static_cast<uint32_t*>(combine_token_buffer.get_end_ptr());
     const auto split_k_partials = reinterpret_cast<float*>(math::advance_ptr(combine_token_buffer.get_end_ptr(), layout::kSM90FP8FP4SplitKFlagBytes));
 
