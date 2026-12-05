@@ -385,6 +385,16 @@ static void sm90_fp8_fp4_mega_moe(
             DG_HOST_UNREACHABLE(std::format(
                 "SM90 MXFP4 decode combine requires each chunk to hold topk slices; "
                 "got chunk_bytes={}, topk={}, slice_bytes={}", chunk_bytes, num_topk, slice_bytes));
+        const auto sfa_bytes_per_stage = align(
+            (kL2ActsSFGranK == config.block_k ? 1 : 2) * config.block_m * static_cast<int>(sizeof(float)), 128);
+        const auto sfb_bytes_per_stage = config.mxfp4_preexpanded ? 0 : config.block_n * (config.block_k / 32);
+        const auto worklist_bytes = layout::get_sm90_fp8_fp4_moe_combine_worklist_bytes(
+            num_max_tokens_per_rank, runtime->get_num_sms(), num_combine_warps);
+        const auto available_bytes = config.num_stages * (sfa_bytes_per_stage + sfb_bytes_per_stage);
+        if (worklist_bytes > static_cast<uint64_t>(available_bytes))
+            DG_HOST_UNREACHABLE(std::format(
+                "SM90 MXFP4 decode combine requires the work list to fit retired SFA/SFB stages; "
+                "got required_bytes={}, available_bytes={}", worklist_bytes, available_bytes));
     }
     const int wg_block_m = config.block_m / wg_split_m;
     const int wg_block_n = config.block_n / wg_split_n;

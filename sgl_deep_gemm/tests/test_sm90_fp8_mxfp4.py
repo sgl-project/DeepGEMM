@@ -305,6 +305,8 @@ def worker(local_rank, nlr, args):
                  capacity=6272, sms=24, check_split_k=False),
             dict(hidden=4096, ih=2048, topk=6, capacity=20480, sms=78),
             dict(hidden=8192, ih=2048, topk=6, m=[1024], capacity=131072),
+            dict(hidden=8192, ih=2048, topk=6, capacity=131072,
+                 expect_error='SM90 MXFP4 decode combine requires the work list to fit retired SFA/SFB stages'),
             # Each combine warp must publish more than one stripe per lane.
             dict(hidden=4096, ih=1024, topk=1, experts_per_rank=8, layout='row',
                  sms=24, m=[24 * 8 * 32 + 128]),
@@ -381,8 +383,9 @@ if __name__ == '__main__':
     if a.uneven and (not a.bound or a.np != 4 or a.layout != 'tiled' or
                      a.reuse == 'none' or min(a.m) < 1):
         p.error('--uneven requires --bound, --np 4, --layout tiled, --reuse full/mask and positive M')
-    if a.shape_boundaries and (a.np != 1 or a.reuse != 'none' or a.layout != 'tiled' or a.uneven or a.split_k):
-        p.error('--shape-boundaries requires --np 1, --layout tiled and no reuse, uneven or split-K mode')
+    if a.shape_boundaries and (a.np != 1 or int(os.environ.get('WORLD_SIZE', 1)) != 1 or
+                               a.reuse != 'none' or a.layout != 'tiled' or a.uneven or a.split_k):
+        p.error('--shape-boundaries requires one global rank, --layout tiled and no reuse, uneven or split-K mode')
     if a.boundary_cases is not None and (not a.shape_boundaries or min(a.boundary_cases) < 0):
         p.error('--boundary-cases requires --shape-boundaries and nonnegative indices')
     torch.multiprocessing.spawn(worker, args=(a.np, a), nprocs=a.np)

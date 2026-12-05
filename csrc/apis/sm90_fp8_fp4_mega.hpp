@@ -203,6 +203,8 @@ static void sm90_fp8_fp4_mega_moe(
         DG_HOST_UNREACHABLE("SM90 FP8/FP4 MegaMoE requires a compute capability 9.x GPU");
 
     // Config checks: block (128, 128) float SF for weights, per-token per-128-K float SF for activations
+    DG_HOST_ASSERT(y.is_cuda() and y.dim() == 2 and y.scalar_type() == torch::kBFloat16 and y.is_contiguous());
+    DG_HOST_ASSERT(y.device() == l1_weights.device() and y.device() == l2_weights.device());
     const auto num_tokens = static_cast<int>(y.size(0));
     const auto [rm, rn, rk] = recipe;
     if (rm != 128 or rn != 128 or rk != 128)
@@ -222,6 +224,7 @@ static void sm90_fp8_fp4_mega_moe(
     DG_HOST_ASSERT(l2_weights.scalar_type() == torch::kFloat8_e4m3fn);
     const auto [num_experts_per_rank, intermediate_hidden_2, hidden] = get_shape<3>(l1_weights);
     const auto [num_experts_per_rank_, hidden_, intermediate_hidden] = get_shape<3>(l2_weights);
+    DG_HOST_ASSERT(y.size(1) == hidden);
     DG_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
     DG_HOST_ASSERT(num_experts_per_rank == num_experts_per_rank_);
     DG_HOST_ASSERT(hidden == hidden_);
@@ -232,6 +235,8 @@ static void sm90_fp8_fp4_mega_moe(
     DG_HOST_ASSERT(intermediate_hidden / 64 <= 64);
 
     // Weight SFs are raw global-memory loads in natural MN-major order.
+    DG_HOST_ASSERT(l1_weights_sf.is_cuda() and l1_weights_sf.device() == y.device());
+    DG_HOST_ASSERT(l2_weights_sf.is_cuda() and l2_weights_sf.device() == y.device());
     constexpr int kGranMN = 128, kGranK = 128;
     check_sf_layout(l1_weights_sf, intermediate_hidden * 2, hidden, kGranMN, kGranK,
                     num_experts_per_rank, false, true, torch::kFloat);

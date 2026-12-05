@@ -69,6 +69,17 @@ static void check_boundaries() {
     }
     DG_HOST_ASSERT(rejected);
 
+    // Keep the GPU output-contract fixture on the oversized-worklist fallback.
+    runtime->num_sms = 78;
+    const auto [ring, lag] = get_num_ring_tokens_for_sm90_fp8_fp4_mega_moe(
+        1, 8, 8, 20480, 6, 4096, 2048, 0, 128);
+    const auto fp8 = get_mega_moe_config_sm90_fp8_fp4(
+        1, 8, 8, 20480, 4, 6, 4096, 2048,
+        get_num_padded_sf_pool_tokens_sm90_fp8_fp4(ring), 128, ring, 0, lag);
+    DG_HOST_ASSERT(fp8.block_m == 64 and fp8.block_n == 256 and
+                   fp8.num_epilogue_threads == 256 and fp8.num_stages == 4);
+    DG_HOST_ASSERT(layout::get_sm90_fp8_fp4_moe_combine_worklist_bytes(20480, 78, 8) >
+                   fp8.num_stages * align(fp8.block_m * static_cast<int>(sizeof(float)), 128));
     std::cout << "SM90_CONFIG_BOUNDARIES_PASS\n";
 }
 

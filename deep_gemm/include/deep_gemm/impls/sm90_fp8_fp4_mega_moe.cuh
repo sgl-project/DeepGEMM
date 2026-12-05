@@ -4657,9 +4657,14 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         constexpr bool kCombineMXFP4 = kMXFP4Weights and kDecodeTopology;
         constexpr uint32_t kMXFP4CombineSliceBytes = layout::get_sm90_mxfp4_combine_slice_bytes(
             kHidden, kNumTopk, kNumCombineWarps, kNumChunkBytes);
+        constexpr uint32_t kCombineWorkListBytes =
+            kNumStages * (SMEM_SFA_SIZE_PER_STAGE + SMEM_SFB_SIZE_PER_STAGE);
+        constexpr bool kCombineWorkListFits = SMEM_SFA_SIZE_PER_STAGE > 0 and
+            layout::get_sm90_fp8_fp4_moe_combine_worklist_bytes(kNumMaxTokensPerRank, kNumSMs, kNumCombineWarps) <= kCombineWorkListBytes;
         constexpr uint32_t kCombineSliced = kCombineMXFP4 ?
             ((kNumHiddenBytes % kMXFP4CombineSliceBytes == 0 and kNumTopk * kMXFP4CombineSliceBytes <= kNumChunkBytes) ? 2u : 0u) :
-            ((kDecodeTopology and kNumChunks == 1 and kHidden % (kNumCombineWarps * 256) == 0 and kCombineSlicedFits) ? kCombineSlicedForm : 0u);
+            ((kDecodeTopology and kNumChunks == 1 and kHidden % (kNumCombineWarps * 256) == 0 and kCombineSlicedFits and
+              kCombineWorkListFits) ? kCombineSlicedForm : 0u);
         DG_STATIC_ASSERT(not kCombineMXFP4 or kCombineSliced == 2, "MXFP4 SM-major token ownership needs the dynamic sliced combine");
         // stripe j of (this SM, math warp w): FP8 SM-minor (a CTA owns kNumCombineWarps consecutive tokens per stripe); MXFP4 SM-major
         // (token = (j * kNumCombineWarps + w) * kNumSMs + sm), so a small batch lands one token per SM instead of all on SM 0. Every
@@ -4676,10 +4681,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         // All math warps rendezvous before initialising this worklist below.
         // SFA/SFB stages are contiguous and retired there; weight SF/barriers
         // remain outside this alias. cap=16384 requires 868 B, vs 768 B of SFA.
-        constexpr uint32_t kCombineWorkListBytes =
-            kNumStages * (SMEM_SFA_SIZE_PER_STAGE + SMEM_SFB_SIZE_PER_STAGE);
-        DG_STATIC_ASSERT(kCombineSliced != 2 or (SMEM_SFA_SIZE_PER_STAGE > 0 and
-                         (1u + kNumWLEntries) * 4u <= kCombineWorkListBytes),
+        DG_STATIC_ASSERT(kCombineSliced != 2 or kCombineWorkListFits,
                          "the sliced-combine work list needs the retired SFA/SFB stage area");
         // PDL: this warpgroup's last tile is published (L2 scatter issued, arrivals released); let the runtime schedule the
         // next grid. Its CTAs only get an SM once this CTA exits and may not touch memory before their own wait, so the

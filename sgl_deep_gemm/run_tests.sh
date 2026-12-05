@@ -350,6 +350,7 @@ else
   run_test test_sm90_fp8_mxfp4.py --np "${NPROC}" --m 64 1024 --fm 0 1 --graph --bound
   run_test test_sm90_fp8_fp4_config.py
   run_test test_sm90_fp8_mxfp4.py --np 1 --shape-boundaries
+  run_test test_sm90_fp8_fp4.py --np 1 --use-fp8-fp4 --shape-boundaries
   run_test test_sm90_mxfp4_expand.py
   run_test test_sm90_fp8_mxfp4.py --np "${NPROC}" --m 1 64 1024 --fm 0 --graph --reuse full
   MXFP4_MASK_ARGS=(--np "$((NPROC < 4 ? NPROC : 4))")

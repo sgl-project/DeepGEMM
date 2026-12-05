@@ -56,6 +56,13 @@ static constexpr uint32_t kSM90FP8FP4CombineChunkSlots = 3;
 static constexpr uint32_t kSM90FP8FP4CombineMaxRegistersPerLane = 128;
 static constexpr uint32_t kSM90FP8FP4CombineElemBytes = 2;   // bf16
 
+CUTLASS_HOST_DEVICE constexpr uint64_t get_sm90_fp8_fp4_moe_combine_worklist_bytes(
+    const uint32_t num_max_tokens_per_rank, const uint32_t num_sms, const uint32_t num_combine_warps) {
+    const auto stripes = math::constexpr_ceil_div(static_cast<uint64_t>(num_max_tokens_per_rank),
+                                                static_cast<uint64_t>(num_sms) * num_combine_warps);
+    return (1 + num_combine_warps * stripes) * sizeof(uint32_t);
+}
+
 CUTLASS_HOST_DEVICE constexpr uint32_t get_sm90_fp8_fp4_moe_combine_num_chunks(
     const uint32_t hidden, const uint32_t num_combine_warps,
     const uint32_t smem_before_barriers, const bool split_mn_warpgroups) {
