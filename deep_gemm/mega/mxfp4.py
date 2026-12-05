@@ -434,6 +434,7 @@ def validate_mxfp4_mega_moe_weights(
     The transform calls this automatically. Call it again after loading or
     assembling processed triples yourself. The relative scale offsets must
     be in [1, 12]; raw checkpoint UE8M0 exponents are not kernel-ready scales.
+    Final secondary scales must be finite and positive.
     This check reads scale values and may synchronize CUDA. Launch wrappers
     perform only metadata checks and trust the prepared weights to be immutable.
     """
@@ -444,6 +445,10 @@ def validate_mxfp4_mega_moe_weights(
             bool(((sf >= 1) & (sf <= 12)).all().item()),
             f'{name} processed MXFP4 scale offsets must be in [1, 12]; '
             'transform raw checkpoint UE8M0 scales before use')
+        secondary = weights[2]
+        _require(
+            bool((torch.isfinite(secondary) & (secondary > 0)).all().item()),
+            f'{name} processed MXFP4 secondary scale must contain only finite positive values')
 
 
 def _validate_processed_mxfp4_kernel_weights(

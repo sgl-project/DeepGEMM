@@ -74,7 +74,32 @@ class MXFP4WeightContracts(unittest.TestCase):
             with self.subTest(codes=codes), self.assertRaises(ValueError):
                 mxfp4._process_mxfp4_e8m0(weight, scales)
 
-    def test_processed_scale_offsets(self):
+    def test_secondary_scale_product_range(self):
+        for exponent, value, valid in (
+            (130, 1e38, False),  # 4 * 1e38 overflows FP32.
+            (127, 2. ** -149, False),  # 0.5 * the smallest subnormal rounds to zero.
+            (130, 1e37, True),
+            (127, 2. ** -148, True),
+        ):
+            l1 = (torch.zeros((1, 1024, 256), dtype=torch.int8),
+                  torch.full((1, 1024, 16), exponent, dtype=torch.uint8))
+            l2 = (torch.zeros((1, 512, 256), dtype=torch.int8),
+                  torch.full((1, 512, 16), exponent, dtype=torch.uint8))
+            for index in (0, 1):
+                scales = [torch.ones(1), torch.ones(1)]
+                scales[index] = torch.tensor([value], dtype=torch.float32)
+                with self.subTest(layer=index, exponent=exponent, value=value):
+                    if valid:
+                        processed = mxfp4.transform_weights_for_fp8_mxfp4_mega_moe_sm90(
+                            l1, l2, *scales, layout='tiled')
+                        expected = torch.exp2(torch.tensor([exponent - 128.])) * scales[index]
+                        self.assertTrue(torch.equal(processed[index][2], expected))
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'secondary scale.*finite positive'):
+                            mxfp4.transform_weights_for_fp8_mxfp4_mega_moe_sm90(
+                                l1, l2, *scales, layout='tiled')
+
+    def test_processed_scale_values(self):
         l1 = (
             torch.zeros((1, 512, 256), dtype=torch.int8),
             torch.ones((1, 512, 16), dtype=torch.uint8),
@@ -95,6 +120,14 @@ class MXFP4WeightContracts(unittest.TestCase):
                 weights[index] = (packed, sf, secondary)
                 with self.subTest(layer=index, offset=value), self.assertRaisesRegex(
                     ValueError, r'scale offsets must be in \[1, 12\]'
+                ):
+                    mxfp4.validate_mxfp4_mega_moe_weights(*weights)
+            for value in (0., -1., float('inf'), float('nan')):
+                weights = [l1, l2]
+                packed, sf, _ = weights[index]
+                weights[index] = (packed, sf, torch.tensor([value]))
+                with self.subTest(layer=index, secondary=value), self.assertRaisesRegex(
+                    ValueError, 'secondary scale.*finite positive'
                 ):
                     mxfp4.validate_mxfp4_mega_moe_weights(*weights)
 
