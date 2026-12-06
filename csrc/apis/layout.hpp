@@ -127,10 +127,12 @@ static void register_apis(pybind11::module_& m) {
       py::arg("num_groups") = std::nullopt,
       py::arg("is_sfa") = std::nullopt,
       py::arg("disable_ue8m0_cast") = false,
-      py::arg("psum_layout") = std::nullopt);
+      py::arg("psum_layout") = std::nullopt,
+      py::arg("min_mn_stride") = 0);
 
     m.def("get_tma_aligned_size", &get_tma_aligned_size);
-    m.def("get_mn_major_tma_aligned_tensor", &get_mn_major_tma_aligned_tensor);
+    m.def("get_mn_major_tma_aligned_tensor", &get_mn_major_tma_aligned_tensor,
+      py::arg("sf"), py::arg("min_mn_stride") = 0);
     m.def("get_mn_major_tma_aligned_packed_ue8m0_tensor", &get_mn_major_tma_aligned_packed_ue8m0_tensor,
       py::arg("sf"), py::arg("psum_layout") = std::nullopt);
     m.def("get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor", &get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor,
