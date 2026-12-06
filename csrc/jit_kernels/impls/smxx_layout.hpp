@@ -59,14 +59,27 @@ static std::tuple<int, int, int, int, int, torch::Tensor> preprocess_sf(const to
 }
 
 // `min_mn_stride` lets a caller ask for wider MN rows than TMA alignment needs: SM90 FP8 GEMMs load 16-byte activation
-// scale rows (M <= 4) much slower than 32-byte ones. A layout that is already TMA-aligned is returned unchanged.
-// Padding elements are zero, so a kernel may load them.
+// scale rows (M <= 4) much slower than 32-byte ones. A layout that is already TMA-aligned is returned unchanged, and so
+// is one with rows of at least `min_mn_stride` whose storage holds them. Padding written here is zero; padding a caller
+// laid out may hold anything, which only reaches output rows past `mn` that are never stored.
 static torch::Tensor get_mn_major_tma_aligned_tensor(const torch::Tensor& sf, const int& min_mn_stride = 0) {
     const auto [dim, num_sf_batches, mn, sf_k, tma_aligned_mn, batched_sf] = preprocess_sf(sf);
 
     // The last kernel already gives a column-major TMA aligned layout
     if ((batched_sf.stride(0) == tma_aligned_mn * sf_k or dim == 2) and batched_sf.stride(1) == 1 and batched_sf.stride(2) == tma_aligned_mn)
         return (dim == 2) ? batched_sf.squeeze(0) : batched_sf;
+
+    // A caller may also lay out the wider rows itself (e.g. its quantization kernel allocates `min_mn_stride` rows),
+    // as long as the stride stays TMA-aligned and the storage holds every whole row, padding included
+    if (min_mn_stride > 0) {
+        const auto mn_stride = batched_sf.stride(2);
+        const auto num_tma_aligned_elems = static_cast<int64_t>(16 / sf.element_size());
+        const auto needed_bytes = (batched_sf.storage_offset() + num_sf_batches * sf_k * mn_stride) * static_cast<int64_t>(sf.element_size());
+        if (mn_stride >= min_mn_stride and mn_stride % num_tma_aligned_elems == 0 and batched_sf.stride(1) == 1 and
+            (dim == 2 or batched_sf.stride(0) == mn_stride * sf_k) and
+            static_cast<int64_t>(batched_sf.storage().nbytes()) >= needed_bytes)
+            return (dim == 2) ? batched_sf.squeeze(0) : batched_sf;
+    }
 
     // Allocate whole padded rows (`empty_strided` would end at the last real element), so loads of the padding stay in bounds
     const auto mn_stride = std::max(tma_aligned_mn, min_mn_stride);
