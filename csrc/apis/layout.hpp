@@ -15,7 +15,8 @@ static torch::Tensor transform_sf_into_required_layout(const torch::Tensor& sf,
                                                        const std::optional<int>& num_groups,
                                                        const std::optional<bool>& is_sfa,
                                                        const bool& disable_ue8m0_cast,
-                                                       const std::optional<torch::Tensor>& psum_layout = std::nullopt) {
+                                                       const std::optional<torch::Tensor>& psum_layout = std::nullopt,
+                                                       const int& min_mn_stride = 0) {
     const auto arch_major = jit->device.get_arch_major();
 
     // Get granularity MN/K from recipe
@@ -36,7 +37,7 @@ static torch::Tensor transform_sf_into_required_layout(const torch::Tensor& sf,
 
     // FP32 per-token scales on SM90: transform to TMA-aligned and MN-major
     if (sf.scalar_type() == torch::kFloat and gran_mn == 1 and (gran_k == 128 or gran_k == 32) and (arch_major == 9 or disable_ue8m0_cast))
-        return get_mn_major_tma_aligned_tensor(sf);
+        return get_mn_major_tma_aligned_tensor(sf, min_mn_stride);
 
     // FP32 block scales on SM90: no need to transform, check SFB requirements
     if (sf.scalar_type() == torch::kFloat and ((gran_mn == 128 and gran_k == 128) or (gran_mn == 32 and gran_k == 32)) and (arch_major == 9 or disable_ue8m0_cast))
@@ -67,7 +68,9 @@ static std::tuple<torch::Tensor, torch::Tensor, int, int> transform_sf_pair_into
         const std::optional<int>& num_groups_b,
         const bool& disable_ue8m0_cast = false,
         // PSUM layout only applies to SFA (B is weights with no gaps)
-        const std::optional<torch::Tensor>& psum_layout = std::nullopt) {
+        const std::optional<torch::Tensor>& psum_layout = std::nullopt,
+        // Minimum MN stride of a transposed FP32 SFA (see `get_mn_major_tma_aligned_tensor`)
+        const int& sfa_min_mn_stride = 0) {
     // Use default recipe, if none is specified
     if (not recipe_a.has_value() and not recipe.has_value())
         recipe = get_default_recipe(sfa.scalar_type(), sfb.scalar_type());
@@ -77,8 +80,8 @@ static std::tuple<torch::Tensor, torch::Tensor, int, int> transform_sf_pair_into
     DG_HOST_ASSERT(recipe_a.has_value() != recipe.has_value());
 
     // Transform SFA and SFB layout (PSUM only for SFA)
-    const auto transformed_sfa = recipe.has_value() ? transform_sf_into_required_layout(sfa, m, k, recipe.value(), num_groups_a, true, disable_ue8m0_cast, psum_layout)
-                                                    : transform_sf_into_required_layout(sfa, m, k, recipe_a.value(), num_groups_a, std::nullopt, disable_ue8m0_cast, psum_layout);
+    const auto transformed_sfa = recipe.has_value() ? transform_sf_into_required_layout(sfa, m, k, recipe.value(), num_groups_a, true, disable_ue8m0_cast, psum_layout, sfa_min_mn_stride)
+                                                    : transform_sf_into_required_layout(sfa, m, k, recipe_a.value(), num_groups_a, std::nullopt, disable_ue8m0_cast, psum_layout, sfa_min_mn_stride);
     const auto transformed_sfb = recipe.has_value() ? transform_sf_into_required_layout(sfb, n, k, recipe.value(), num_groups_b, false, disable_ue8m0_cast)
                                                     : transform_sf_into_required_layout(sfb, n, k, recipe_b.value(), num_groups_b, std::nullopt, disable_ue8m0_cast);
     const int gran_k_a = recipe_a.has_value() ? std::get<1>(recipe_a.value()) : std::get<2>(recipe.value());
