@@ -109,7 +109,9 @@ static MegaMoEArchPolicy get_mega_moe_arch_policy(
     const SM10xArch& arch, const MmaKind& mma_kind, const bool& fp4_weights,
     const int& block_m, const int& block_k, const int& gran_k,
     const int& store_block_m_l1, const int& store_block_m_l2,
-    const bool& has_tile_override, const bool& can_simt_pull) {
+    const bool& has_tile_override, const bool& can_simt_pull,
+    const bool& is_gated = true, const bool& can_mxfp8fp4_simt_pull = true,
+    const int& num_bytes_per_pull = 0) {
     const auto use = [&](const MegaMoEMainloop& mainloop, const char* disable_env) {
         return is_mega_moe_mainloop_valid(mainloop, arch, mma_kind, fp4_weights, block_m, block_k, gran_k) and
                deep_jit::get_env<int>(disable_env, 1) != 0;
@@ -142,10 +144,23 @@ static MegaMoEArchPolicy get_mega_moe_arch_policy(
             // (not with a `DG_MEGA_MOE_TILES` override)
             const bool small_stores = use_k96 and block_m == 192 and not has_tile_override;
             const bool bm240_stores = mma_kind == MmaKind::NVFP4 and block_m == 240 and not has_tile_override;
+            int eff_store_l1 = small_stores ? 32 : bm240_stores ? 24 : store_block_m_l1;
+            int eff_store_l2 = small_stores or bm240_stores ? 8 : store_block_m_l2;
+            if (not has_tile_override and mma_kind == MmaKind::MXFP8FP4) {
+                if (block_m == 64) {
+                    eff_store_l1 = 8;
+                    eff_store_l2 = 8;
+                } else if (block_m == 192 and not is_gated and num_bytes_per_pull >= 6144) {
+                    eff_store_l1 = 32;
+                    eff_store_l2 = 16;
+                }
+            }
+            const bool default_simt_pull =
+                (mma_kind == MmaKind::NVFP4 and block_m <= 128) or
+                (mma_kind == MmaKind::MXFP8FP4 and block_m <= 64 and can_mxfp8fp4_simt_pull);
             return {use_k96 ? MegaMoEMainloop::SM103UltraK96 : MegaMoEMainloop::Default,
-                    small_stores ? 32 : bm240_stores ? 24 : store_block_m_l1,
-                    small_stores or bm240_stores ? 8 : store_block_m_l2,
-                    simt_pull(mma_kind == MmaKind::NVFP4 and block_m <= 128), SM100ArchSpec::smem_capacity};
+                    eff_store_l1, eff_store_l2,
+                    simt_pull(default_simt_pull), SM100ArchSpec::smem_capacity};
         }
         case SM10xArch::SM100:
             return {MegaMoEMainloop::Default, store_block_m_l1, store_block_m_l2, simt_pull(false), SM100ArchSpec::smem_capacity};
@@ -488,10 +503,17 @@ static MegaMoEConfig get_mega_moe_config(
 
     const auto sm10x_arch = get_sm10x_arch();
     const bool has_tile_override = not deep_jit::get_env<std::string>("DG_MEGA_MOE_TILES").empty();
+    const bool use_fp8_combine = deep_jit::get_env<int>("DG_USE_FP8_COMBINE") != 0;
+    const bool can_mxfp8fp4_simt_pull =
+        num_experts_per_rank <= 64 and num_token_bytes <= 8192 and
+        (hidden <= 4096 or hidden == 5120 or hidden % (use_fp8_combine ? 2048 : 1024) == 0);
     auto policy = get_mega_moe_arch_policy(
         sm10x_arch, mma_kind, fp4_weights, block_m, block_k, gran_k,
         store_block_m_l1, store_block_m_l2, has_tile_override,
-        is_mma_with_sf(mma_kind) and num_token_bytes % 512 == 0);
+        is_mma_with_sf(mma_kind) and num_token_bytes % 512 == 0,
+        is_gated,
+        can_mxfp8fp4_simt_pull,
+        num_bytes_per_pull);
 
     // Opt-in: whole tokens of one pull chunk batch into one TMA transaction (not the SIMT pull, nor the one-shot full-pool pull).
     // A batch must not wait on its own unpublished tokens, so require the ring to cover the full pool.
