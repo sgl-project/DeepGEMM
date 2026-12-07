@@ -2414,7 +2414,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     // Wait shared memory release from previous TMA store
                     // And fence `shared_storage.amax_reduction`
                     const uint32_t tma_stage_idx = s % kNumTMAStoreStages;
-                    ptx::tma_store_wait<kNumTMAStoreStages - 1>();
+                    ptx::tma_store_wait_read<kNumTMAStoreStages - 1>();
                     ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
 
                     // Blockwise-128 quantizes the L2 activations over a 128-element K group spanning both CTAs
@@ -2646,6 +2646,24 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     expert_gains[2] = {g1.x, g1.y}, expert_gains[3] = {g1.z, g1.w};
                 }
 
+                // Source metadata of this warp's rows (2 per atom) of store block `s`, from a per-task base pointer
+                const auto* block_src_metadata = workspace.get_token_src_metadata_ptr(pool_m_idx);
+                const auto load_src_metadata = [&](const uint32_t& s, layout::TokenSrcMetadata (&metadata)[kNumAtomsPerStore]) {
+                    #pragma unroll
+                    for (uint32_t j = 0; j < kNumAtomsPerStore; ++ j) {
+                        const uint32_t m_idx_in_block = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M_L2 + j * ATOM_M + warp_idx_in_wg * 2 + lane_idx / 16;
+                        if (m_idx_in_block < valid_m)
+                            metadata[j] = task_info.is_shared() ?
+                                layout::TokenSrcMetadata(sym_buffer.rank_idx, pool_m_idx + m_idx_in_block, kNumTopk) :
+                                block_src_metadata[m_idx_in_block];
+                    }
+                };
+                // Up to 4 atoms per store block, read the source metadata one store block ahead (wider ones would spill)
+                constexpr bool kSrcMetadataAhead = kNumAtomsPerStore <= 4;
+                layout::TokenSrcMetadata next_src_metadata[kNumAtomsPerStore];
+                if (kSrcMetadataAhead and num_valid_store_blocks > 0)
+                    load_src_metadata(0, next_src_metadata);
+
                 // L2 BF16 epilogue: write GEMM output to remote combine buffer via NVLink
                 #pragma unroll
                 for (uint32_t s = 0; s < kNumStoreBlocks; ++ s) {
@@ -2654,15 +2672,16 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     wait_and_prefetch_next(s, num_valid_store_blocks, raw_values);
                     auto& store_block_raw_values = raw_values[s % (kNumPrefetchStages + 1)];
 
-                    // Read the source metadata of this warp's rows (2 per atom) before the shared memory stores to overlap the latency
+                    // This store block's source metadata (read one store block ahead if enabled, then the next one's is issued)
                     layout::TokenSrcMetadata cached_src_metadata[kNumAtomsPerStore];
-                    #pragma unroll
-                    for (uint32_t j = 0; j < kNumAtomsPerStore; ++ j) {
-                        const uint32_t m_idx_in_block = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M_L2 + j * ATOM_M + warp_idx_in_wg * 2 + lane_idx / 16;
-                        if (m_idx_in_block < valid_m)
-                            cached_src_metadata[j] = task_info.is_shared() ?
-                                layout::TokenSrcMetadata(sym_buffer.rank_idx, pool_m_idx + m_idx_in_block, kNumTopk) :
-                                *workspace.get_token_src_metadata_ptr(pool_m_idx + m_idx_in_block);
+                    if constexpr (kSrcMetadataAhead) {
+                        #pragma unroll
+                        for (uint32_t j = 0; j < kNumAtomsPerStore; ++ j)
+                            cached_src_metadata[j] = next_src_metadata[j];
+                        if (s + 1 < num_valid_store_blocks)
+                            load_src_metadata(s + 1, next_src_metadata);
+                    } else {
+                        load_src_metadata(s, cached_src_metadata);
                     }
                     __syncwarp();
 
