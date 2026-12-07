@@ -50,7 +50,7 @@ def gains(expert_ids, hidden):
     return weight
 
 
-def reference(x, ids, weights, activation, post_norm):
+def reference(x, ids, weights, activation, post_norm, shared_gain=None):
     # Signed unit diagonals give both GEMMs analytically, independent of MegaMoE.
     total = torch.zeros_like(x, dtype=torch.float)
     for slot in range(ids.shape[1]):
@@ -66,7 +66,8 @@ def reference(x, ids, weights, activation, post_norm):
         out = dequant * sign
         if post_norm:
             out = out * (out.square().mean(-1, keepdim=True) + 1e-6).rsqrt()
-            out = out * gains(expert, x.shape[1]) * weights[:, slot, None]
+            g = shared_gain[None, :] if shared_gain is not None else gains(expert, x.shape[1])
+            out = out * g * weights[:, slot, None]
         else:
             out = out.bfloat16().float()
         total += torch.where(expert[:, None] >= 0, out, 0.)
@@ -89,9 +90,9 @@ def check(out, want, fp8_combine, name):
 def run_case(rank, world, group, args, mma_type, fp8_combine, activation):
     os.environ["DG_USE_FP8_COMBINE"] = str(int(fp8_combine))
     experts = 4 * world
-    buf = deep_gemm.get_symm_buffer_for_mega_moe(
+    buf = deep_gemm.mega.SymmBuffer(
         group, experts, args.rows, 4, args.hidden, args.intermediate,
-        mma_type=mma_type, activation=activation,
+        mma_type=mma_type, activation=activation, gather_output=(mma_type == "fp8xfp4"),
     )
     try:
         w1, w2 = diagonal_weights(4, args.hidden, args.intermediate, rank, mma_type, activation)
@@ -125,6 +126,36 @@ def run_case(rank, world, group, args, mma_type, fp8_combine, activation):
             check(out, want, fp8_combine, name)
             if rank == 0:
                 print(f"PASS {name}", flush=True)
+        # Verify broadcast_y (BF16 rank-outer & FP8 staged broadcast) and post-norm:
+        # BF16 combine uses shared 1D gain (exercises multi-chunk kFusedPostNormPartials when hidden > 2048);
+        # FP8 combine uses per-expert 2D gain (required by kFusedPostNormPartials with FP8 combine).
+        if mma_type == "fp8xfp4":
+            shared_gain = gains(torch.tensor(0, device="cuda"), args.hidden)
+            for post_norm in ((False, True) if activation == "relu2" else (False,)):
+                use_shared = post_norm and not fp8_combine
+                norm_weight = (shared_gain if use_shared else local_gain) if post_norm else None
+                want = reference(x, ids, weights, activation, post_norm,
+                                 shared_gain=shared_gain if use_shared else None)
+                gathered_want = [torch.empty_like(want) for _ in range(world)]
+                dist.all_gather(gathered_want, want, group=group)
+                out = buf.gathered_y[:world * args.rows]
+                out.fill_(float("nan"))
+                # Barrier before launch so peer NVLink writes cannot race with another rank's NaN fill
+                torch.cuda.synchronize()
+                dist.barrier(group)
+                deep_gemm.fp8_fp4_mega_moe(
+                    out, w1, w2, buf, recipe=(1, 1, 32), fast_math=False,
+                    post_expert_norm=post_norm,
+                    post_expert_norm_weight=norm_weight,
+                    broadcast_y=True,
+                )
+                torch.cuda.synchronize()
+                tag = "shared" if use_shared else "per_expert"
+                name = f"{activation} {mma_type} fp8_combine={fp8_combine} broadcast_y=True post_norm={post_norm}({tag})"
+                for peer in range(world):
+                    check(out[peer * args.rows:(peer + 1) * args.rows], gathered_want[peer], fp8_combine, name)
+                if rank == 0:
+                    print(f"PASS {name}", flush=True)
         dist.barrier()
     finally:
         buf.destroy()
