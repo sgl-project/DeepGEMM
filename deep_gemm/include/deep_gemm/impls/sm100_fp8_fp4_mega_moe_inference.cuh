@@ -1513,43 +1513,24 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     // TRT weights are 2D `[E * N, K]` rows (no shared experts); `localize_rows` homes row half `d` of each expert in domain `d`
                     const uint32_t expert_n_idx = task_info.local_expert_idx * shape_n + n_idx;
 
-                    // L1's row swap is handled in the epilogue; L2's shuffle in the descriptor.
-                    if (task_info.block_phase == sched::BlockPhase::Linear1) {
-                        if (cute::elect_one_sync()) {
-                            if (reuse_weights_in_l2) {
-                                tma::copy<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, false, kWeightEvictLast>(
-                                    tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], k_idx, expert_n_idx, 2);
-                            } else {
-                                tma::copy<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, false, kWeightEvictNormal>(
-                                    tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], k_idx, expert_n_idx, 2);
-                            }
-                        }
-                    } else {
-                        #pragma unroll
-                        for (uint32_t atom = 0; atom < BLOCK_K_BYTES / 128; ++ atom) {
-                            auto* tile = shared_storage.smem_b[stage_idx] + atom * LOAD_BLOCK_N * 128;
-                            auto* full = reinterpret_cast<uint64_t*>(&shared_storage.full_barriers[stage_idx]);
-                            if (cute::elect_one_sync()) {
-                                cute::SM100_TMA_2SM_LOAD_4D::copy(
-                                    tensor_map_b_ptr, full, weight_cache_hint, tile,
-                                    k_idx + atom * 128, 0, 0, expert_n_idx / 32);
-                            }
+                    // Rows land in GMEM order; L1's row swap and L2's 32-row shuffle are undone in the epilogue
+                    if (cute::elect_one_sync()) {
+                        if (reuse_weights_in_l2) {
+                            tma::copy<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, false, kWeightEvictLast>(
+                                tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], k_idx, expert_n_idx, 2);
+                        } else {
+                            tma::copy<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, false, kWeightEvictNormal>(
+                                tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], k_idx, expert_n_idx, 2);
                         }
                     }
                     __syncwarp();
                     if (cute::elect_one_sync()) {
-                        const bool is_l1 = task_info.block_phase == sched::BlockPhase::Linear1;
                         auto* full = reinterpret_cast<uint64_t*>(&shared_storage.full_barriers[stage_idx]);
                         const uint32_t sf_row_block = expert_n_idx / 128;
                         const uint32_t sf_k_chunk = k_block_idx * kNumSFWordsPerStage;
-                        if (is_l1)
-                            cute::SM100_TMA_2SM_LOAD_3D::copy(
-                                tensor_map_sfb_ptr, full, weight_cache_hint, shared_storage.smem_sfb[stage_idx],
-                                0, sf_k_chunk, sf_row_block);
-                        else
-                            cute::SM100_TMA_2SM_LOAD_5D::copy(
-                                tensor_map_sfb_ptr, full, weight_cache_hint, shared_storage.smem_sfb[stage_idx],
-                                0, 0, 0, sf_k_chunk, sf_row_block);
+                        cute::SM100_TMA_2SM_LOAD_3D::copy(
+                            tensor_map_sfb_ptr, full, weight_cache_hint, shared_storage.smem_sfb[stage_idx],
+                            0, sf_k_chunk, sf_row_block);
                         if (is_leader_cta)
                             shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(
                                 (sizeof(SharedStorage::smem_b[0]) + sizeof(SharedStorage::smem_sfb[0])) * 2);
@@ -2703,20 +2684,25 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         // Store into shared memory
                         // NOTES: each lane provides its own address for stmatrix; 2 warps share a BF16 swizzle atom
                         auto& values = store_block_raw_values[i];
-                        uint32_t row = lane_idx % 8;
-                        uint32_t col = (epilogue_warp_idx % 2) * 4 + lane_idx / 8;
-                        const auto smem_ptr = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l2[epilogue_wg_idx]) +
-                            (warp_idx_in_wg / 2) * STORE_BLOCK_M_L2 * kSwizzleCDMode +
-                            i * ATOM_M * kSwizzleCDMode +
-                            row * (kNumBankGroupBytes * 8) +
-                            (col ^ row) * kNumBankGroupBytes;
-                        ptx::SM90_U32x4_STSM_T<uint32_t>::copy(
-                            math::cast_into_bf16_and_pack(values[0], values[1]),
-                            math::cast_into_bf16_and_pack(values[2], values[3]),
-                            math::cast_into_bf16_and_pack(values[4], values[5]),
-                            math::cast_into_bf16_and_pack(values[6], values[7]),
-                            smem_ptr
-                        );
+                        const auto smem_atom = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l2[epilogue_wg_idx]) +
+                            (warp_idx_in_wg / 2) * STORE_BLOCK_M_L2 * kSwizzleCDMode + i * ATOM_M * kSwizzleCDMode;
+                        const uint32_t col = (epilogue_warp_idx % 2) * 4 + lane_idx / 8;
+                        // 128B-swizzled row address
+                        const auto smem_row = [&](const uint32_t& row) { return smem_atom + row * kSwizzleCDMode + (col ^ row) * kNumBankGroupBytes; };
+                        if constexpr (kUseShuffledWeights) {
+                            // TRT rows: GMEM row `8 * i1 + i2` of each 32 is channel `4 * i2 + i1`, so this lane holds 4 consecutive channels per token
+                            #pragma unroll
+                            for (uint32_t t = 0; t < 2; ++ t) {
+                                ptx::st_shared(smem_row(lane_idx % 4 * 2 + t) + lane_idx / 4 % 2 * 8,
+                                               math::cast_into_bf16_and_pack(values[t], values[2 + t]),
+                                               math::cast_into_bf16_and_pack(values[4 + t], values[6 + t]));
+                            }
+                        } else {
+                            ptx::SM90_U32x4_STSM_T<uint32_t>::copy(
+                                math::cast_into_bf16_and_pack(values[0], values[1]), math::cast_into_bf16_and_pack(values[2], values[3]),
+                                math::cast_into_bf16_and_pack(values[4], values[5]), math::cast_into_bf16_and_pack(values[6], values[7]),
+                                smem_row(lane_idx % 8));
+                        }
                     }
 
                     // Wait shared memory ready

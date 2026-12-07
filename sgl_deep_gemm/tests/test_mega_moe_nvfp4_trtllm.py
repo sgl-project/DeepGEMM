@@ -130,18 +130,22 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                f'{num_topk}/{num_global_experts} experts, {num_experts} local, '
                f'pool {num_pool_rows} rows', once_in_node=True)
 
-    # Reject scale views incompatible with the dense tensor maps.
-    for layer, sf in enumerate((trt_l1_sf, trt_l2_sf)):
+    # Reject weight and scale views incompatible with the dense tensor maps.
+    for layer, (w, sf) in enumerate(arms['trtllm']):
+        # Gaps between experts: each matrix is dense, but `[E * N, K]` flattening would read the gaps
+        backing = torch.zeros((2 * w.size(0), *w.shape[1:]), dtype=w.dtype, device=w.device)
+        backing[::2] = w
         strided_sf = sf[..., :1].contiguous().expand_as(sf)
-        assert not strided_sf.is_contiguous()
-        weights = list(arms['trtllm'])
-        weights[layer] = (weights[layer][0], strided_sf)
-        try:
-            run(weights, 'trtllm')
-        except RuntimeError as error:
-            assert 'is_contiguous' in str(error), str(error)
-        else:
-            raise AssertionError(f'L{layer + 1} accepted non-contiguous TRT scales')
+        for strided, what in ((backing[::2], 'weights'), (strided_sf, 'scales')):
+            assert not strided.is_contiguous()
+            weights = list(arms['trtllm'])
+            weights[layer] = (strided, sf) if what == 'weights' else (w, strided)
+            try:
+                run(weights, 'trtllm')
+            except RuntimeError as error:
+                assert 'is_contiguous' in str(error), str(error)
+            else:
+                raise AssertionError(f'L{layer + 1} accepted non-contiguous TRT {what}')
 
     y_mm = run(arms['megamoe'], 'megamoe')
     y_trt = run(arms['trtllm'], 'trtllm')
