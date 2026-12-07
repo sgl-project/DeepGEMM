@@ -681,8 +681,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     // NOTES: the SIMT pull keeps a whole token slice per lane in registers, so its dispatch warps keep at least 96
     // (fewer would spill the slice and serialize the remote loads)
     constexpr bool kUseMoreEpilogueRegisters = kNumExpertsPerRank <= 64;
-    // Keep the diagnostic stack address resident across dispatch and broadcast synchronization.
-    constexpr bool kUseMoreDispatchRegisters = kUseReLU2 and kBroadcastY;
+    // Keep the diagnostic stack address or wide SIMT-pull token slices (>4 KiB) in registers without spilling.
+    constexpr bool kUseMoreDispatchRegisters =
+        (kUseReLU2 and kBroadcastY) or (kUseSimtPull and kNumHiddenTokenBytes > 4096u);
     constexpr uint32_t kNumDispatchRegisters = kUseMoreDispatchRegisters ? (BLOCK_M >= 192 ? 112 : 128) :
                                              (kUseMoreEpilogueRegisters and not kUseSimtPull) ? 48 : 96;
     constexpr uint32_t kNumNonEpilogueRegisters = kUseMoreEpilogueRegisters ? 40 : 72;
@@ -716,9 +717,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr bool kCombineChunk4Valid =
         (kHidden % 4 == 0) and ((kHidden / 4) % kCombineChunkAlignElems == 0) and
         (kNumChunkSlots * kNumEpilogueWarps * (kNumHiddenBytes / 4) + kNumRMSWeightsSmemBytes <= kNumReusableSmemBytes);
+    constexpr uint32_t kNumMaxCombineRegs =
+        (kBroadcastY and kNumEpilogueRegisters <= 184u) ? 64u : kNumMaxRegistersForBuffer;
     constexpr uint32_t kNumCombineChunks =
-        (kCombineChunk1Valid and kHidden <= 32 * kNumMaxRegistersForBuffer) ? 1u :
-        (kCombineChunk2Valid and (kHidden / 2) <= 32 * kNumMaxRegistersForBuffer) ? 2u :
+        (kCombineChunk1Valid and kHidden <= 32 * kNumMaxCombineRegs) ? 1u :
+        (kCombineChunk2Valid and (kHidden / 2) <= 32 * kNumMaxCombineRegs) ? 2u :
         kCombineChunk4Valid ? 4u : kCombineChunk2Valid ? 2u : 1u;
     DG_STATIC_ASSERT(kCombineChunk1Valid or kCombineChunk2Valid or kCombineChunk4Valid,
                      "No valid combine chunk count satisfies alignment and SMEM budget");
@@ -1492,9 +1495,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             const uint32_t half_n = shape_n / 2, n_idx = n_block_idx * BLOCK_N, half_idx = n_idx >= half_n;
             const uint32_t half_n_idx = n_idx - half_idx * half_n, expert_idx = task_info.is_shared() ? 0 : task_info.local_expert_idx;
             constexpr uint64_t kWeightEvictLast = static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_LAST);
-            constexpr uint64_t kWeightEvictNormal = static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_NORMAL);
+            constexpr uint64_t kWeightEvictFirst = static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_FIRST);
             const bool reuse_weights_in_l2 = not task_info.is_shared() and task_info.num_m_blocks >= 2;
-            const uint64_t weight_cache_hint = reuse_weights_in_l2 ? kWeightEvictLast : kWeightEvictNormal;
+            const uint64_t weight_cache_hint = reuse_weights_in_l2 ? kWeightEvictLast : kWeightEvictFirst;
 
             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
                 // Wait consumer release
@@ -1520,7 +1523,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 tma::copy<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, false, kWeightEvictLast>(
                                     tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], k_idx, expert_n_idx, 2);
                             } else {
-                                tma::copy<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, false, kWeightEvictNormal>(
+                                tma::copy<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, false, kWeightEvictFirst>(
                                     tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], k_idx, expert_n_idx, 2);
                             }
                         }
@@ -1583,7 +1586,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 4, kWeightEvictLast>(
                                 tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2, k_idx, half_n_idx, half_idx, expert_idx);
                         } else {
-                            tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 4, kWeightEvictNormal>(
+                            tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 4, kWeightEvictFirst>(
                                 tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2, k_idx, half_n_idx, half_idx, expert_idx);
                         }
                     }
@@ -1644,14 +1647,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleK64Mode, cutlass::float_e2m1_t, 4, kWeightEvictLast>(
                                     tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<cutlass::float_e2m1_t*>(shared_storage.smem_b[stage_idx]), 2, k_idx, half_n_idx, half_idx, expert_idx);
                             } else {
-                                tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleK64Mode, cutlass::float_e2m1_t, 4, kWeightEvictNormal>(
+                                tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleK64Mode, cutlass::float_e2m1_t, 4, kWeightEvictFirst>(
                                     tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<cutlass::float_e2m1_t*>(shared_storage.smem_b[stage_idx]), 2, k_idx, half_n_idx, half_idx, expert_idx);
                             }
                         } else if (reuse_weights_in_l2) {
                             tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 4, kWeightEvictLast>(
                                 tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2, k_idx, half_n_idx, half_idx, expert_idx);
                         } else {
-                            tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 4, kWeightEvictNormal>(
+                            tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 4, kWeightEvictFirst>(
                                 tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2, k_idx, half_n_idx, half_idx, expert_idx);
                         }
                         if (load_sfb) {
@@ -1659,7 +1662,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 tma::copy<BLOCK_N, 1, 0, uint32_t, false, kWeightEvictLast>(
                                     tensor_map_sfb_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfb[stage_idx], sfb_n_idx, sfb_k_idx, 2);
                             } else {
-                                tma::copy<BLOCK_N, 1, 0, uint32_t, false, kWeightEvictNormal>(
+                                tma::copy<BLOCK_N, 1, 0, uint32_t, false, kWeightEvictFirst>(
                                     tensor_map_sfb_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfb[stage_idx], sfb_n_idx, sfb_k_idx, 2);
                             }
                         }
@@ -3565,14 +3568,32 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         }
                     }
                 } else {
-                    #pragma unroll
-                    for (uint32_t j = 0; j < kNumUint4PerLane; ++ j) {
-                        uint4 casted;
-                        auto casted_bf16 = reinterpret_cast<nv_bfloat162*>(&casted);
+                    if constexpr (kBroadcastY and kNumUint4PerLane <= 8) {
+                        uint4 casted[kNumUint4PerLane];
                         #pragma unroll
-                        for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l)
-                            casted_bf16[l] = __float22bfloat162_rn(reduced[j * kNumElemsPerUint4 + l]);
-                        store_bf16_uint4(j * 32 + lane_idx, casted);
+                        for (uint32_t j = 0; j < kNumUint4PerLane; ++ j) {
+                            auto casted_bf16 = reinterpret_cast<nv_bfloat162*>(&casted[j]);
+                            #pragma unroll
+                            for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l)
+                                casted_bf16[l] = __float22bfloat162_rn(reduced[j * kNumElemsPerUint4 + l]);
+                        }
+                        #pragma unroll
+                        for (uint32_t r = 0; r < kNumRanks; ++ r) {
+                            const uint32_t peer = (sym_buffer.rank_idx + r) % kNumRanks;
+                            #pragma unroll
+                            for (uint32_t j = 0; j < kNumUint4PerLane; ++ j)
+                                *sym_buffer.map(y_chunk_ptr + j * 32 + lane_idx, peer) = casted[j];
+                        }
+                    } else {
+                        #pragma unroll
+                        for (uint32_t j = 0; j < kNumUint4PerLane; ++ j) {
+                            uint4 casted;
+                            auto casted_bf16 = reinterpret_cast<nv_bfloat162*>(&casted);
+                            #pragma unroll
+                            for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l)
+                                casted_bf16[l] = __float22bfloat162_rn(reduced[j * kNumElemsPerUint4 + l]);
+                            store_bf16_uint4(j * 32 + lane_idx, casted);
+                        }
                     }
                 }
                 __syncwarp();
