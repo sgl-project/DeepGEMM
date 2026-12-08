@@ -64,10 +64,19 @@ static void sm100_bf16_mega_moe(
     const auto shared_intermediate_hidden = intermediate_hidden * num_shared_experts;
 
     // Heuristics
-    const auto config = get_mega_moe_config(
-        num_ranks, num_experts, num_experts_per_rank,
-        num_max_tokens_per_rank, num_tokens, num_topk, hidden, intermediate_hidden,
-        num_ring_tokens, 0, MmaKind::BF16, global_num_tokens);
+    const auto config = get_mega_moe_config({
+        .num_ranks = num_ranks,
+        .num_experts = num_experts,
+        .num_experts_per_rank = num_experts_per_rank,
+        .num_max_tokens_per_rank = num_max_tokens_per_rank,
+        .num_tokens = num_tokens,
+        .num_topk = num_topk,
+        .hidden = hidden,
+        .intermediate_hidden = intermediate_hidden,
+        .num_ring_tokens = num_ring_tokens,
+        .mma_kind = MmaKind::BF16,
+        .global_num_tokens = global_num_tokens,
+    });
     // The BF16 kernel has a single store block size for both layers
     DG_HOST_ASSERT(config.store_block_m_l1 == config.store_block_m_l2);
 

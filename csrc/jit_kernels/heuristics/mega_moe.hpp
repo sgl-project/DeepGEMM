@@ -94,10 +94,34 @@ struct MegaMoEConfig {
     }
 };
 
+static bool is_mma_with_sf(const MmaKind& mma_kind) {
+    return mma_kind == MmaKind::MXFP8FP4 or mma_kind == MmaKind::MXFP4 or mma_kind == MmaKind::NVFP4;
+}
+
+struct MegaMoEConfigParams {
+    int num_ranks;
+    int num_experts;
+    int num_experts_per_rank;
+    int num_max_tokens_per_rank;
+    int num_tokens;
+    int num_topk;
+    int hidden;
+    int intermediate_hidden;
+    int num_ring_tokens;
+    int num_sf_ring_tokens = 0;
+    MmaKind mma_kind;
+    std::optional<int64_t> global_num_tokens = std::nullopt;
+    bool fp4_weights = false;
+    int gran_k = 32;
+    bool has_shared = false;
+    bool is_gated = true;
+    bool use_fp8_combine = false;
+};
+
 // Architecture-specific MegaMoE policy (SM100 / SM103 / SM107)
 // What the arch picks once the tile is known: the MMA mainloop, its store tiles, the dispatch pull, and the SMEM budget that
-// pull allows. `can_simt_pull` says whether the token layout supports the SIMT pull; `DG_MEGA_MOE_SIMT_PULL=0/1` overrides the
-// arch default, and `DG_MEGA_MOE_SM107_K64=0`, `DG_MEGA_MOE_SM107_K128=0` and `DG_MEGA_MOE_SM103_K96=0` disable the arch mainloops.
+// pull allows. `DG_MEGA_MOE_SIMT_PULL=0/1` overrides the arch default, and `DG_MEGA_MOE_SM107_K64=0`,
+// `DG_MEGA_MOE_SM107_K128=0` and `DG_MEGA_MOE_SM103_K96=0` disable the arch mainloops.
 struct MegaMoEArchPolicy {
     MegaMoEMainloop mainloop;
     int store_block_m_l1, store_block_m_l2;
@@ -105,17 +129,21 @@ struct MegaMoEArchPolicy {
     int smem_capacity;
 };
 
+struct MegaMoETileParams {
+    int block_m, block_k;
+    int store_block_m_l1, store_block_m_l2;
+    int num_token_bytes, num_bytes_per_pull;
+    bool has_tile_override;
+};
+
 static MegaMoEArchPolicy get_mega_moe_arch_policy(
-    const SM10xArch& arch, const MmaKind& mma_kind, const bool& fp4_weights,
-    const int& block_m, const int& block_k, const int& gran_k,
-    const int& store_block_m_l1, const int& store_block_m_l2,
-    const bool& has_tile_override, const bool& can_simt_pull,
-    const bool& is_gated = true, const bool& can_mxfp8fp4_simt_pull = true,
-    const int& num_bytes_per_pull = 0) {
+    const SM10xArch& arch, const MegaMoEConfigParams& cfg, const MegaMoETileParams& tile) {
     const auto use = [&](const MegaMoEMainloop& mainloop, const char* disable_env) {
-        return is_mega_moe_mainloop_valid(mainloop, arch, mma_kind, fp4_weights, block_m, block_k, gran_k) and
+        return is_mega_moe_mainloop_valid(
+                   mainloop, arch, cfg.mma_kind, cfg.fp4_weights, tile.block_m, tile.block_k, cfg.gran_k) and
                deep_jit::get_env<int>(disable_env, 1) != 0;
     };
+    const bool can_simt_pull = is_mma_with_sf(cfg.mma_kind) and tile.num_token_bytes % 512 == 0;
     const int simt_pull_env = deep_jit::get_env<int>("DG_MEGA_MOE_SIMT_PULL", -1);
     const auto simt_pull = [&](const bool& by_default) {
         return can_simt_pull and (simt_pull_env >= 0 ? simt_pull_env != 0 : by_default);
@@ -127,43 +155,52 @@ static MegaMoEArchPolicy get_mega_moe_arch_policy(
                                   MegaMoEMainloop::Default;
             // Packed FP4 weight stages fit the normal SMEM budget and take the SIMT pull. The TMA pull gets oversized SMEM,
             // which shrinks L1 to 8 KiB: too small for the SIMT pull's in-flight remote loads (5 KB per warp at hidden 5120)
-            const bool use_simt_pull = simt_pull(uses_packed_fp4_weights(mainloop) or mma_kind != MmaKind::MXFP8FP4);
+            const bool use_simt_pull = simt_pull(uses_packed_fp4_weights(mainloop) or cfg.mma_kind != MmaKind::MXFP8FP4);
             int smem_capacity = SM100ArchSpec::smem_capacity;
 #if CUDA_VERSION >= 13040
-            if (not use_simt_pull and block_m != 240)
+            if (not use_simt_pull and tile.block_m != 240)
                 smem_capacity = SM107ArchSpec::oversized_smem_capacity;
 #endif
             // 32/16-row store tiles at BM 256 keep 5 stages (not with a `DG_MEGA_MOE_TILES` override)
-            const bool bm256_stores = block_m == 256 and not has_tile_override;
-            return {mainloop, bm256_stores ? 32 : store_block_m_l1, bm256_stores ? 16 : store_block_m_l2,
+            const bool bm256_stores = tile.block_m == 256 and not tile.has_tile_override;
+            return {mainloop, bm256_stores ? 32 : tile.store_block_m_l1, bm256_stores ? 16 : tile.store_block_m_l2,
                     use_simt_pull, smem_capacity};
         }
         case SM10xArch::SM103: {
             const bool use_k96 = use(MegaMoEMainloop::SM103UltraK96, "DG_MEGA_MOE_SM103_K96");
-            // Smaller store tiles at BM 192 fit the 6 stages of two K=96 groups, and 24/8-row store tiles at NVFP4 BM 240
-            // (not with a `DG_MEGA_MOE_TILES` override)
-            const bool small_stores = use_k96 and block_m == 192 and not has_tile_override;
-            const bool bm240_stores = mma_kind == MmaKind::NVFP4 and block_m == 240 and not has_tile_override;
-            int eff_store_l1 = small_stores ? 32 : bm240_stores ? 24 : store_block_m_l1;
-            int eff_store_l2 = small_stores or bm240_stores ? 8 : store_block_m_l2;
-            if (not has_tile_override and mma_kind == MmaKind::MXFP8FP4) {
-                if (block_m == 64) {
-                    eff_store_l1 = 8;
-                    eff_store_l2 = 8;
-                } else if (block_m == 192 and not is_gated and num_bytes_per_pull >= 6144) {
-                    eff_store_l1 = 32;
-                    eff_store_l2 = 16;
+            // Smaller store tiles recover pipeline stages without a `DG_MEGA_MOE_TILES` override:
+            // K=96 BM=192 -> 32/8 (6 stages), NVFP4 BM=240 -> 24/8, MXFP8FP4 BM=64 -> 8/8,
+            // and non-gated MXFP8FP4 BM=192 with wide pulls (>= 6 KiB) -> 32/16 (6 stages at H=8192).
+            int eff_store_l1 = tile.store_block_m_l1, eff_store_l2 = tile.store_block_m_l2;
+            if (not tile.has_tile_override) {
+                if (use_k96 and tile.block_m == 192) {
+                    eff_store_l1 = 32, eff_store_l2 = 8;
+                } else if (cfg.mma_kind == MmaKind::NVFP4 and tile.block_m == 240) {
+                    eff_store_l1 = 24, eff_store_l2 = 8;
+                } else if (cfg.mma_kind == MmaKind::MXFP8FP4) {
+                    if (tile.block_m == 64) {
+                        eff_store_l1 = 8, eff_store_l2 = 8;
+                    } else if (tile.block_m == 192 and not cfg.is_gated and tile.num_bytes_per_pull >= 6144) {
+                        eff_store_l1 = 32, eff_store_l2 = 16;
+                    }
                 }
             }
+            // Wide MXFP8FP4 SIMT pull (H > 4096) takes 128 dispatch regs (leaving 168 epilogue regs), so gate to
+            // 4-chunk-aligned hidden sizes (`hidden % 1024/2048`), plus H=5120 (measured spill-free in 2-chunk FP8 combine).
+            const bool can_mxfp8fp4_simt_pull =
+                cfg.num_experts_per_rank <= 64 and tile.num_token_bytes <= 8192 and
+                (cfg.hidden <= 4096 or cfg.hidden == 5120 or
+                 cfg.hidden % (cfg.use_fp8_combine ? 2048 : 1024) == 0);
             const bool default_simt_pull =
-                (mma_kind == MmaKind::NVFP4 and block_m <= 128) or
-                (mma_kind == MmaKind::MXFP8FP4 and block_m <= 64 and can_mxfp8fp4_simt_pull);
+                (cfg.mma_kind == MmaKind::NVFP4 and tile.block_m <= 128) or
+                (cfg.mma_kind == MmaKind::MXFP8FP4 and tile.block_m <= 64 and can_mxfp8fp4_simt_pull);
             return {use_k96 ? MegaMoEMainloop::SM103UltraK96 : MegaMoEMainloop::Default,
                     eff_store_l1, eff_store_l2,
                     simt_pull(default_simt_pull), SM100ArchSpec::smem_capacity};
         }
         case SM10xArch::SM100:
-            return {MegaMoEMainloop::Default, store_block_m_l1, store_block_m_l2, simt_pull(false), SM100ArchSpec::smem_capacity};
+            return {MegaMoEMainloop::Default, tile.store_block_m_l1, tile.store_block_m_l2,
+                    simt_pull(false), SM100ArchSpec::smem_capacity};
     }
     DG_HOST_UNREACHABLE("Unknown SM10x arch");
 }
@@ -263,10 +300,6 @@ static std::string to_weight_layout_name(const MegaMoEWeightLayout& weight_layou
         case MegaMoEWeightLayout::UpGateBlock16:        return "MegaMoEWeightLayout::UpGateBlock16";
     }
     DG_HOST_UNREACHABLE("Unknown weight layout");
-}
-
-static bool is_mma_with_sf(const MmaKind& mma_kind) {
-    return mma_kind == MmaKind::MXFP8FP4 or mma_kind == MmaKind::MXFP4 or mma_kind == MmaKind::NVFP4;
 }
 
 static bool is_mxf4_mma_kind(const MmaKind& mma_kind) {
@@ -459,17 +492,14 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     return {num_stages, smem_fixed + num_stages * smem_size_per_stage};
 }
 
-static MegaMoEConfig get_mega_moe_config(
-    const int& num_ranks, const int& num_experts, const int& num_experts_per_rank,
-    const int& num_max_tokens_per_rank, const int& num_tokens, const int& num_topk,
-    const int& hidden, const int& intermediate_hidden,
-    const int& num_ring_tokens,
-    const int& num_sf_ring_tokens,
-    const MmaKind& mma_kind,
-    const std::optional<int64_t>& global_num_tokens,
-    const bool& fp4_weights = false,
-    const int& gran_k = 32,
-    const bool& has_shared = false, const bool& is_gated = true) {
+static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
+    const auto& [num_ranks, num_experts, num_experts_per_rank,
+                 num_max_tokens_per_rank, num_tokens, num_topk,
+                 hidden, intermediate_hidden,
+                 num_ring_tokens, num_sf_ring_tokens,
+                 mma_kind, global_num_tokens,
+                 fp4_weights, gran_k, has_shared, is_gated,
+                 use_fp8_combine] = cfg;
 
     // Block config: SM103 240-row and SM107 256-row NVFP4 tiles only with intermediates of 4096 or more (narrower ones
     // measured flat or slower on SM107), and without shared experts
@@ -503,17 +533,15 @@ static MegaMoEConfig get_mega_moe_config(
 
     const auto sm10x_arch = get_sm10x_arch();
     const bool has_tile_override = not deep_jit::get_env<std::string>("DG_MEGA_MOE_TILES").empty();
-    const bool use_fp8_combine = deep_jit::get_env<int>("DG_USE_FP8_COMBINE") != 0;
-    const bool can_mxfp8fp4_simt_pull =
-        num_experts_per_rank <= 64 and num_token_bytes <= 8192 and
-        (hidden <= 4096 or hidden == 5120 or hidden % (use_fp8_combine ? 2048 : 1024) == 0);
-    auto policy = get_mega_moe_arch_policy(
-        sm10x_arch, mma_kind, fp4_weights, block_m, block_k, gran_k,
-        store_block_m_l1, store_block_m_l2, has_tile_override,
-        is_mma_with_sf(mma_kind) and num_token_bytes % 512 == 0,
-        is_gated,
-        can_mxfp8fp4_simt_pull,
-        num_bytes_per_pull);
+    auto policy = get_mega_moe_arch_policy(sm10x_arch, cfg, {
+        .block_m = block_m,
+        .block_k = block_k,
+        .store_block_m_l1 = store_block_m_l1,
+        .store_block_m_l2 = store_block_m_l2,
+        .num_token_bytes = num_token_bytes,
+        .num_bytes_per_pull = num_bytes_per_pull,
+        .has_tile_override = has_tile_override,
+    });
 
     // Opt-in: whole tokens of one pull chunk batch into one TMA transaction (not the SIMT pull, nor the one-shot full-pool pull).
     // A batch must not wait on its own unpublished tokens, so require the ring to cover the full pool.
@@ -577,9 +605,10 @@ static MegaMoEConfig get_mega_moe_config(
     // Print configs for the first time
     if (deep_jit::get_env<int>("DG_PRINT_CONFIGS")) {
         const auto key = std::format(
-            "MegaMoEConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, global_num_tokens={}, num_topk={}, mma_kind={}, fp4_weights={}, gran_k={}, mainloop={}, use_simt_pull={})",
+            "MegaMoEConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, global_num_tokens={}, num_topk={}, mma_kind={}, fp4_weights={}, gran_k={}, is_gated={}, use_fp8_combine={}, mainloop={}, use_simt_pull={})",
             num_ranks, num_experts, hidden, intermediate_hidden, num_max_tokens_per_rank, num_tokens,
             global_num_tokens.value_or(-1), num_topk, static_cast<int>(mma_kind), fp4_weights, gran_k,
+            is_gated, use_fp8_combine,
             to_mainloop_name(config.mainloop), config.use_simt_pull);
         static std::unordered_set<std::string> printed;
         if (printed.count(key) == 0) {
