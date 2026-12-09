@@ -5,6 +5,7 @@
 
 #include <deep_gemm/layout/mega_moe_inference.cuh>
 #include <deep_gemm/layout/sym_buffer.cuh>
+#include <deep_gemm/scheduler/mega_moe/inference.cuh>
 
 #include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
@@ -240,6 +241,14 @@ static void sm100_fp8_fp4_mega_moe(
         mma_kind, global_num_tokens,
         l1_weights.scalar_type() == kPackedFP4,
         gran_k);
+
+    // One-rank token masks wait for their own pulls before the epilogue, so no pool block may wrap the ring
+    if (config.use_simt_pull and num_ranks == 1 and num_shared_experts == 0 and num_tokens <= sched::kOneRankMaskMaxTokens) {
+        const auto num_routed_tokens = num_tokens * std::min(num_topk, num_experts_per_rank);
+        DG_HOST_ASSERT(num_ring_tokens / config.block_m >=
+                       sched::get_num_max_pool_blocks(num_routed_tokens, num_experts_per_rank, config.block_m) and
+                       "The ring cannot hold every pool block of a one-rank token-mask call (buffer sized without the SIMT pull?)");
+    }
 
     if (use_shuffled_weights or use_interleaved_weights) {
         DG_HOST_ASSERT(num_shared_experts == 0);

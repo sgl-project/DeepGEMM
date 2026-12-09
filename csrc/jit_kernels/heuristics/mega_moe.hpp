@@ -235,6 +235,13 @@ static bool is_nvfp4_mma_kind(const MmaKind& mma_kind) {
     return mma_kind == MmaKind::NVFP4;
 }
 
+// Whether some call may take the SIMT pull, before the tile and the weights are known (buffer sizing)
+static bool may_use_simt_pull_for_mega_moe(const MmaKind& mma_kind, const int& hidden) {
+    const bool can_simt_pull = is_mma_with_sf(mma_kind) and (hidden * get_element_bits(mma_kind) / 8) % 512 == 0;
+    const int simt_pull_env = deep_jit::get_env<int>("DG_MEGA_MOE_SIMT_PULL", -1);
+    return can_simt_pull and (simt_pull_env >= 0 ? simt_pull_env != 0 : get_sm10x_arch() == SM10xArch::SM107);
+}
+
 static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
     const int& num_ranks, const int& num_experts,
     const int& num_max_tokens_per_rank, const int& num_topk,

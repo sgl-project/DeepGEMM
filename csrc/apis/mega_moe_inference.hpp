@@ -110,6 +110,17 @@ get_symm_buffer_size_for_mega_moe(
         num_ring_tokens = layout::get_num_max_pool_tokens(
             num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
     }
+    // One-rank token masks (SIMT pull, routed experts): every pool block of a masked call gets its own ring slot
+    if (num_ranks == 1 and num_shared_experts == 0 and may_use_simt_pull_for_mega_moe(mma_kind, hidden)) {
+        const int num_mask_routed_tokens = std::min(num_max_tokens_per_rank, sched::kOneRankMaskMaxTokens) * num_active_topk;
+        for (const auto& block_m: layout::kCandidateBlockM) {
+            if (block_m > largest_block_m)
+                continue;
+            num_ring_tokens = std::max(num_ring_tokens, math::align(
+                sched::get_num_max_pool_blocks(num_mask_routed_tokens, num_experts_per_rank, block_m) * block_m,
+                layout::kLCMCandidateBlockM));
+        }
+    }
 
     // Parse MMA type
     const auto with_sf = is_mma_with_sf(mma_kind);

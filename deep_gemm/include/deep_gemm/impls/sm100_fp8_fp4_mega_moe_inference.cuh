@@ -661,7 +661,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     // One-rank groups: expert token counts from token masks, a `topk_idx` scan or the send counts (see the scheduler)
     // NOTES: the flags live in the count union behind the counts and the send buffer, zeroed in the prologue
     constexpr uint32_t kOneRankScanBudget = 64;
-    constexpr uint32_t kOneRankMaskMaxTokens = 128;
+    // NOTES: the host sizes the ring to hold every pool block of such a call
+    constexpr uint32_t kOneRankMaskMaxTokens = sched::kOneRankMaskMaxTokens;
     constexpr uint32_t kOneRankFlagBaseWord = cute::max<uint32_t>(
         kNumExperts, math::constexpr_ceil_div<uint32_t>(sizeof(SharedStorage::dispatch_send_buffer), sizeof(uint32_t)));
     constexpr uint32_t kNumSpareCountWords =

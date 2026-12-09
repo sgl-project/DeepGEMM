@@ -77,6 +77,18 @@ CUTLASS_HOST_DEVICE constexpr int get_num_max_live_pool_blocks(
     return cute::min(num_total_m_blocks, num_live_blocks_after_warmup + frontier_growth + wave_margin);
 }
 
+// One-rank token masks: at most this many tokens per call
+static constexpr int kOneRankMaskMaxTokens = 128;
+
+// Most pool blocks of one call: `sum_e ceil(count_e / block_m)` over `num_routed_tokens` (token, expert) pairs.
+// Each of at most `min(experts, pairs)` non-empty experts takes one block, the rest add one per `block_m`.
+// NOTES: the one-rank token masks need a ring slot for every pool block (an in-call wrap can deadlock them)
+CUTLASS_HOST_DEVICE constexpr int get_num_max_pool_blocks(
+    const int& num_routed_tokens, const int& num_experts_per_rank, const int& block_m) {
+    const int num_nonempty_experts = cute::min(num_experts_per_rank, num_routed_tokens);
+    return num_nonempty_experts + (num_routed_tokens - num_nonempty_experts) / block_m;
+}
+
 // Computation phase for the current block
 enum class BlockPhase : uint32_t {
     None = 0,
