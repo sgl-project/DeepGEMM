@@ -819,7 +819,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         });
 
         // Grid sync
-        if (not use_local_counts)
+        // NOTES: local counts need none, but the post-norm partials' zeroing above does
+        if (not use_local_counts or kFusedPostNormPartials)
         comm::grid_sync<kNumSMs, kDispatchGridSyncIndex>(
             workspace, sm_idx, thread_idx,
             [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); }
