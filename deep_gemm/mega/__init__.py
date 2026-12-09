@@ -40,6 +40,11 @@ def _check_legacy_fp4_acts_env() -> None:
             )
 
 
+# `layout::kCandidateBlockM`
+_CANDIDATE_BLOCK_MS = (8, 16, 32, 64, 96, 128, 192, 240)
+# Packed top-k words: bits 16-29 hold the expert id, bit 30 selects the FP32 weight of `topk_weights`
+_NUM_PACKED_EXPERT_IDS = 1 << 14
+
 _DEFAULT_SF_GRAN_K = {'fp8xfp4': 32, 'fp8xfp8': 32, 'mxf4xmxf4': 32, 'nvfp4xnvfp4': 16, 'bf16xbf16': 0}
 
 
@@ -70,12 +75,14 @@ class SymmBuffer:
                  max_block_m: Optional[int] = None):
         # `exact_num_max_tokens`: keep the row count as given; `max_block_m`: largest M tile the rings are sized for
         if exact_num_max_tokens:
-            assert num_max_tokens_per_rank > 0 and num_max_tokens_per_rank % 128 == 0, \
-                '`exact_num_max_tokens` needs a positive multiple of 128 rows'
+            if num_max_tokens_per_rank <= 0 or num_max_tokens_per_rank % 128 != 0:
+                raise ValueError('`exact_num_max_tokens` needs a positive multiple of 128 rows')
         else:
             num_max_tokens_per_rank = align(num_max_tokens_per_rank, _C.get_token_alignment_for_mega_moe())
-        assert not (exact_num_max_tokens or max_block_m) or mma_type != 'bf16xbf16', \
-            '`exact_num_max_tokens` and `max_block_m` are not supported by the BF16 kernel'
+        if (exact_num_max_tokens or max_block_m) and mma_type == 'bf16xbf16':
+            raise ValueError('`exact_num_max_tokens` and `max_block_m` are not supported by the BF16 kernel')
+        if max_block_m and max_block_m not in _CANDIDATE_BLOCK_MS:
+            raise ValueError(f'`max_block_m` must be one of {_CANDIDATE_BLOCK_MS}; got {max_block_m}')
         self.max_block_m = int(max_block_m or 0)
         assert activation in ('swiglu', 'swigluoai', 'situ'), f'Unsupported activation `{activation}`'
         assert activation != 'situ' or mma_type in ('fp8xfp4', 'fp8xfp8', 'nvfp4xnvfp4'), \
@@ -286,6 +293,12 @@ def _validate_weight_layout(weight_layout, shared_l1_weights, shared_l2_weights)
     return weight_layout
 
 
+def _uses_sm107_packed_k64(l1_weights: torch.Tensor) -> bool:
+    # Mirrors the C++ choice of `MegaMoEMainloop::SM107PackedK64`: CC 10.7, packed FP4 (int8) weights, not disabled
+    return (torch.cuda.get_device_capability(l1_weights.device) == (10, 7) and l1_weights.dtype == torch.int8 and
+            int(os.environ.get('DG_MEGA_MOE_SM107_K64', '1')) != 0)
+
+
 def _validate_global_num_tokens(global_num_tokens: Optional[int], num_ranks: int,
                                 num_max_tokens_per_rank: int) -> None:
     # Real tokens sent by all EP ranks this call; it only selects the tile, never the result.
@@ -326,9 +339,19 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      split4_combine_max_tokens: int = 0,
                      topk_format: str = 'int64',
                      topk_first_expert: int = 0):
-    # `numerics='trtllm'`: rounding placement of FlashInfer's trtllm-gen MoE; the split-4 combine is not batch-invariant
-    # `topk_format='packed'`: int32 words `(expert id << 16) | bf16(weight)`, ids counted from `topk_first_expert`
-    # `broadcast_y`: `y` is `sym_buffer.gathered_y[:num_ranks * num_tokens]`; every rank gets all ranks' rows, rank-major
+    """Fused FP8 x FP4 (or FP4 x FP4) MoE over the group's experts.
+
+    Input contract: a token's top-k expert ids are distinct (ignoring padded `-1` slots). One-rank groups count
+    and look up tokens per expert from the ids directly, so a repeated id in one token leaves a slot's
+    combine row unwritten.
+
+    `numerics='trtllm'`: rounding placement of FlashInfer's trtllm-gen MoE (needs `fast_math=True`); the split-4
+    combine is not batch-invariant.
+    `topk_format='packed'`: int32 words `(expert id << 16) | bf16(weight)`, ids counted from `topk_first_expert`
+    (bits 16-29: the id, below 16384; bit 30 set: take the FP32 weight from `sym_buffer.topk_weights` instead;
+    a negative word is an empty slot).
+    `broadcast_y`: `y` is `sym_buffer.gathered_y[:num_ranks * num_tokens]`; every rank gets all ranks' rows, rank-major.
+    """
     weight_layout = _validate_weight_layout(weight_layout, shared_l1_weights, shared_l2_weights)
     if broadcast_y:
         # NOTES: an empty `y` has a null `data_ptr()`, so compare storage and offset
@@ -349,13 +372,19 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         raise ValueError("`topk_format='packed'` is only supported for one-rank `fp8xfp4` groups of routed experts")
     if topk_first_expert != 0 and topk_format != 'packed':
         raise ValueError("`topk_first_expert` requires `topk_format='packed'`")
-    if not 0 <= topk_first_expert < 16384:
-        raise ValueError(f'`topk_first_expert` must be in [0, 16384); got {topk_first_expert}')
+    if not 0 <= topk_first_expert < _NUM_PACKED_EXPERT_IDS:
+        raise ValueError(f'`topk_first_expert` must be in [0, {_NUM_PACKED_EXPERT_IDS}); got {topk_first_expert}')
+    if topk_format == 'packed' and topk_first_expert + sym_buffer.num_experts > _NUM_PACKED_EXPERT_IDS:
+        raise ValueError(f'packed expert ids must stay below {_NUM_PACKED_EXPERT_IDS}: `topk_first_expert` '
+                         f'{topk_first_expert} + {sym_buffer.num_experts} experts')
     if split4_combine_max_tokens != 0 and numerics != 'trtllm':
         raise ValueError("`split4_combine_max_tokens` requires `numerics='trtllm'`")
     if weight_layout == 'row_shuffled' and sym_buffer.mma_type != 'nvfp4xnvfp4' and not (
             sym_buffer.mma_type == 'fp8xfp4' and activation == 'situ'):
         raise ValueError('Row-shuffled (TRT-LLM) weights require NVFP4 MMA, or FP8xFP4 with the SiTU activation')
+    if weight_layout == 'row_shuffled' and sym_buffer.mma_type == 'fp8xfp4' and not _uses_sm107_packed_k64(l1_weights[0]):
+        raise ValueError('Row-shuffled FP8xFP4 weights need the SM107 packed K=64 MMA '
+                         '(CC 10.7, packed FP4 weights, `DG_MEGA_MOE_SM107_K64` not 0)')
     if weight_layout in ('gate_up_interleaved', 'up_gate_block16') and sym_buffer.mma_type not in ('nvfp4xnvfp4', 'fp8xfp8'):
         raise ValueError('Gate/up interleaved weights require NVFP4 or FP8xFP8 MMA')
     if use_x_scales and sym_buffer.mma_type != 'nvfp4xnvfp4':
@@ -374,6 +403,17 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
             f'recipe_a K granularity {recipe_a[1]} does not match the buffer layout gran_k {buffer_gran_k}'
         assert recipe_b is None or recipe_b[1] == buffer_gran_k, \
             f'recipe_b K granularity {recipe_b[1]} does not match the buffer layout gran_k {buffer_gran_k}'
+
+    if numerics == 'trtllm':
+        # Validated against trtllm-gen for routed experts, the fast SiTU and the local BF16 combine only
+        if not fast_math:
+            raise ValueError("`numerics='trtllm'` needs `fast_math=True` (trtllm-gen's fast tanh and reciprocal)")
+        if shared_l1_weights is not None or post_expert_norm or broadcast_y:
+            raise ValueError("`numerics='trtllm'` does not support shared experts, `post_expert_norm` or `broadcast_y`")
+        if _recipe_gran_k(recipe, recipe_a, sym_buffer.mma_type) == 128:
+            raise ValueError("`numerics='trtllm'` does not support blockwise-128 FP8 SFs")
+        if int(os.environ.get('DG_USE_FP8_COMBINE', '0')) != 0:
+            raise ValueError("`numerics='trtllm'` does not support `DG_USE_FP8_COMBINE`")
 
     (l1_weights_data, l1_weights_sf) = l1_weights
     (l2_weights_data, l2_weights_sf) = l2_weights
