@@ -383,7 +383,7 @@ struct MegaMoEScheduler {
         uint32_t lane_max_nb = 0u;
         // One-rank send counts: wait for this CTA's dispatch grid sync, after which every SM's count is in
         if (use_send_counts and is_scheduler_warp)
-            while (ptx::ld_volatile_shared(send_counts_ready) == 0u) {}
+            while (ptx::ld_acquire_cta_shared(send_counts_ready) == 0u) {}
 
         // Issue every expert's load before the first check, then re-poll only the incomplete ones
         // NOTES: each lane caches experts at indices (i * 32 + lane_idx); `pending_mask` holds one bit per `i`
@@ -522,7 +522,7 @@ struct MegaMoEScheduler {
         // Token masks: an expert's count is the population count of its mask
         if (use_token_masks) {
             if (is_scheduler_warp)
-                while (ptx::ld_volatile_shared(token_masks_ready) == 0u) {}
+                while (ptx::ld_acquire_cta_shared(token_masks_ready) == 0u) {}
             #pragma unroll
             for (uint32_t i = 0; i < kNumExpertsPerLane; ++ i) {
                 const uint32_t expert_idx = i * 32 + lane_idx;

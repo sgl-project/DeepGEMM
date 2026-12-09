@@ -827,7 +827,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); }
         );
         if (use_send_counts and thread_idx == 0)
-            ptx::st_shared(send_counts_ready, 1u);
+            ptx::st_release_cta_shared(send_counts_ready, 1u);
 
         // Write expert count
         if (sm_idx == 0) {
@@ -921,7 +921,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             }
             ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
             if (thread_idx == 0)
-                ptx::st_shared(token_masks_ready, 1u);
+                ptx::st_release_cta_shared(token_masks_ready, 1u);
         }
 
         // Wait token data arrival
@@ -1250,7 +1250,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         if (use_token_masks) {
             ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
             if (thread_idx == 0)
-                ptx::st_shared(pulls_done, 1u);
+                ptx::st_release_cta_shared(pulls_done, 1u);
         }
 
         // Clean workspace for the next usage, and also do cumulative stats
@@ -2134,7 +2134,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             scheduler.release_task_info();
             // NOTES: the one-rank token masks live in `smem_d` until this CTA's pulls are done
             if (use_token_masks)
-                while (ptx::ld_volatile_shared(pulls_done) == 0u) {}
+                while (ptx::ld_acquire_cta_shared(pulls_done) == 0u) {}
 
             // Compute offsets
             // NOTES: use shuffle here to let NVCC know warp divergence won't happen
