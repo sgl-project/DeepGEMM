@@ -109,17 +109,31 @@ def run_case(caches: tuple, name: str, next_n: int, context_lens: list, request_
             split_idx += 1
     assert covered == splits, f'{name}: slots cover {covered} of {splits} splits'
 
-    # The last claim of a launch resets the counter, and a slot's static flag is only a hint
-    flipped = meta.clone()
-    flipped.view(-1)[1:4 * num_sms:4] ^= -(1 << 31)
-    for schedule in (meta, meta, meta, flipped, flipped, meta):
-        logits = deep_gemm.fp8_paged_mqa_logits(q, homed, weights, lens, block_table, schedule, max_context_len)
+    def check(logits: torch.Tensor, schedule: torch.Tensor) -> None:
         torch.cuda.synchronize()
         assert schedule.view(-1)[4 * num_sms + 4:4 * num_sms + 6].tolist() == [0, 0], f'{name}: the claim counter was not reset'
         for i, n in enumerate(context_lens):
             num_computed = math.ceil(n / SPLIT_KV) * SPLIT_KV
             rows = slice(i * next_n, (i + 1) * next_n)
             assert_bitwise_equal(logits[rows, :num_computed], ref[rows, :num_computed])
+
+    # The last claim of a launch resets the counter; the slots' static flags are ignored, mixed or not,
+    # and the schedule flag picks either walk of the same slots
+    flipped, mixed, other_walk = meta.clone(), meta.clone(), meta.clone()
+    flipped.view(-1)[1:4 * num_sms:4] ^= -(1 << 31)
+    mixed.view(-1)[1:4 * num_sms:12] ^= -(1 << 31)
+    other_walk.view(-1)[4 * num_sms + 7] ^= STATIC_FLAG
+    for schedule in (meta, meta, meta, flipped, flipped, mixed, mixed, other_walk, other_walk, meta):
+        check(deep_gemm.fp8_paged_mqa_logits(q, homed, weights, lens, block_table, schedule, max_context_len), schedule)
+
+    # CUDA graph replays reuse the schedule
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        logits = deep_gemm.fp8_paged_mqa_logits(q, homed, weights, lens, block_table, meta, max_context_len)
+    for _ in range(3):
+        logits.fill_(float('nan'))
+        graph.replay()
+        check(logits, meta)
 
     # A localized schedule only goes with a homed cache
     try:
