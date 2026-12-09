@@ -1366,9 +1366,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             }
 
             // A 16-row MMA tile: each CTA reads only its 8 rows
-            // NOTES: only validated for kernels without shared experts
+            // NOTES: only validated for kernels without shared experts, and one swizzle atom along K
             const bool use_m8_acts = not kHasShared and not task_info.is_shared() and LOAD_BLOCK_M > 8 and
-                task_info.get_umma_aligned_valid_m() == 16;
+                BLOCK_K_BYTES == kSwizzleAMode and task_info.get_umma_aligned_valid_m() == 16;
             const auto tensor_map_a_m8_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_acts_m8 : &tensor_map_l2_acts_m8;
 
             L2KBlockDependency l2_k_block_dependency(workspace.get_l2_full_mask_ptr(ring_block_idx), pool_block_idx / kNumRingBlocks);
