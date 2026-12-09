@@ -507,7 +507,9 @@ struct MegaMoEScheduler {
         // `l1_first_whenever_fits` (opt-in per kernel) lifts the cap
         const bool is_l1_first = num_total_m_blocks <= kNumRingBlocks and
             (l1_first_whenever_fits or num_total_l1_waves <= min_l1_warmup_waves + kMaxL1FirstExtraWaves);
-        num_sched_l1_waves = is_l1_first ? num_total_l1_waves : cute::min(min_l1_warmup_waves, num_total_l1_waves);
+        // NOTES: L1-first fetches L1 tasks until its queue is drained, whatever the domains' SM counts
+        // (`checks_deps_in_call` relies on every L1 task being fetched before any L2 task waits)
+        num_sched_l1_waves = is_l1_first ? kNumSchedL1WavesDone - 1 : cute::min(min_l1_warmup_waves, num_total_l1_waves);
         checks_deps_in_call = kCheckDepsInScheduler and check_deps and is_l1_first;
     }
 
