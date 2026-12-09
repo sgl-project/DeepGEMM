@@ -461,6 +461,32 @@ struct SM100PagedMQALogitsScheduler : SM100IndicesStorage<kIsVarlen>, SM100Reque
         cur_request_num_kv_pages = 0;
     }
 
+    // A walk with nothing to visit, without reading the schedule
+    struct Empty {};
+    CUTLASS_DEVICE SM100PagedMQALogitsScheduler(const Empty&,
+                                                const uint32_t* context_lens,
+                                                const uint32_t* block_table,
+                                                const uint32_t& block_table_stride,
+                                                const uint32_t& num_q_tokens_total) {
+        this->context_lens = context_lens;
+        this->block_table = block_table;
+        this->block_table_stride = block_table_stride;
+        this->num_q_tokens_total = num_q_tokens_total;
+        if constexpr (kIsVarlen)
+            this->indices = nullptr;
+        if constexpr (kIsLocalized) {
+            this->request_domain_words = nullptr;
+            this->domain_idx = this->kAllDomains;
+        }
+        end_q_token_idx = end_kv_split_idx = 0;
+        cur_kv_split_base = cur_q_block_in_request = 0;
+        done = true;
+        cur_block_table_row = 0;
+        cur_q_block_token_base = 0;
+        cur_num_block_tokens = 1;
+        cur_request_num_kv_pages = 0;
+    }
+
     // First request at or after `q_token_idx` that this walk visits
     CUTLASS_DEVICE uint32_t get_next_request_q_token(uint32_t q_token_idx) const {
         if constexpr (kIsLocalized) {
@@ -572,19 +598,16 @@ struct SM100PagedMQALogitsClaimingScheduler : Inner {
     volatile int* ring;
     uint32_t num_acquired;
 
-    // NOTES: slot `i` owns the pair of metadata entries starting at `2 * i`; this CTA has read slot `cta_idx` already
-    CUTLASS_DEVICE SM100PagedMQALogitsClaimingScheduler(const uint32_t& cta_idx,
+    // NOTES: slot `i` owns the pair of metadata entries starting at `2 * i`; slots are only reached by claims
+    CUTLASS_DEVICE SM100PagedMQALogitsClaimingScheduler(const uint32_t&,
                                                         const uint32_t* context_lens,
                                                         const uint32_t* schedule_meta,
                                                         const uint32_t* block_table,
                                                         const uint32_t& block_table_stride,
                                                         const uint32_t& num_q_tokens_total,
                                                         volatile int* ring)
-        : Inner(cta_idx * 2, context_lens, schedule_meta, nullptr,
-                block_table, block_table_stride, num_q_tokens_total),
-          schedule_meta(schedule_meta), ring(ring), num_acquired(0) {
-        this->done = true;
-    }
+        : Inner(typename Inner::Empty{}, context_lens, block_table, block_table_stride, num_q_tokens_total),
+          schedule_meta(schedule_meta), ring(ring), num_acquired(0) {}
 
     // One claim on the two-ended counter (low word: domain 0's claims, high word: domain 1's)
     CUTLASS_DEVICE static int claim(const uint32_t* schedule_meta, const uint32_t& sm_domain_idx) {
@@ -614,6 +637,8 @@ struct SM100PagedMQALogitsClaimingScheduler : Inner {
                 break;
         }
         ring[idx % kNumSlotsPerRing] = slot_idx;
+        // Order the entry before the count that publishes it
+        __threadfence_block();
         ring[kNumSlotsPerRing] = static_cast<int>(idx + 1);
     }
 
@@ -635,6 +660,7 @@ struct SM100PagedMQALogitsClaimingScheduler : Inner {
             __syncwarp();
         } else {
             while (ring[kNumSlotsPerRing] <= static_cast<int>(idx)) {}
+            __threadfence_block();
         }
         return ring[idx % kNumSlotsPerRing];
     }

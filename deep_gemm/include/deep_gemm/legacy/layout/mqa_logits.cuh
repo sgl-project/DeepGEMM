@@ -69,10 +69,11 @@ struct MQALogitsSharedStorage {
 
 // Localized paged schedule: [slot (start, end) pairs: 4 * kNumSlots][tail sentinel: 4][claim counter: 2]
 //                           [num domain-0 slots][flags][request domain bits: ceil(num_requests / 32)]
+// NOTES: launches mutate the claim counter (back to 0 at the end of each), so one schedule must not be shared by concurrent launches
 struct PagedMQALogitsLocalizedSchedule {
-    // The schedule is the stock partition, with slot `i` for CTA `i`
+    // The schedule is the stock partition, with slot `i` for CTA `i`; the kernel branches on this word only
     static constexpr uint32_t kFlagStatic = 1u;
-    // Only a hint: any slot can be walked either way
+    // Mirrors `kFlagStatic` per slot, for inspection; the kernel ignores it
     static constexpr uint32_t kSlotFlagStatic = 1u << 31;
     static constexpr uint32_t kSlotFlagDomain = 1u << 30;
     // The slot holds requests of both domains (stock partition)

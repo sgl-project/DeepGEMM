@@ -717,6 +717,7 @@ static bool is_paged_kv_cache_localized(const torch::Tensor& fused_kv_cache) {
 }
 
 // Localized schedule for a homed KV cache; the stock schedule for any other KV cache, device, or SM count
+// NOTES: each launch claims through a counter in the schedule, so launches on different streams must not share one
 static torch::Tensor get_paged_mqa_logits_localized_metadata(const torch::Tensor& context_lens,
                                                              const torch::Tensor& block_table,
                                                              const torch::Tensor& fused_kv_cache,
@@ -731,6 +732,7 @@ static torch::Tensor get_paged_mqa_logits_localized_metadata(const torch::Tensor
     DG_HOST_ASSERT(context_lens.dim() == 2 and context_lens.scalar_type() == torch::kInt and context_lens.is_contiguous());
     const int batch_size = context_lens.size(0);
     const int next_n = context_lens.size(1);
+    DG_HOST_ASSERT(next_n >= 1);
     DG_HOST_ASSERT(block_table.dim() == 2 and block_table.size(0) == batch_size and block_table.stride(1) == 1);
     DG_HOST_ASSERT(block_table.scalar_type() == torch::kInt and block_table.device() == context_lens.device());
     const int min_splits = min_num_localized_splits.value_or(kMinNumPagedMQALogitsLocalizedSplits);

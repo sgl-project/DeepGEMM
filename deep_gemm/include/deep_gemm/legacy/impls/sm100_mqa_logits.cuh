@@ -78,6 +78,11 @@ CUTLASS_DEVICE WarpIdx get_mqa_math_warp_idx(const WarpIdx& warp_idx) {
     return warp_idx;
 }
 
+// Warp roles and TMEM stages the localized paged entry depends on
+template <uint32_t kNumMathWarpGroups>
+static constexpr uint32_t kMQALogitsKVLoaderWarpIdx = kNumMathWarpGroups * 4 + 1;
+static constexpr uint32_t kMQALogitsNumTmemStages = 3;
+
 // Shared device core parameterized by dtype and scheduler geometry/addressing
 template <uint32_t kNumHeads, uint32_t kHeadDim,
           bool kIsMXSF, bool kIsCompressedLogits, bool kCleanLogits,
@@ -109,6 +114,7 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
     const auto warp_idx = cutlass::canonical_warp_idx_sync();
     const auto lane_idx = ptx::get_lane_idx();
     constexpr uint32_t kSpecWarpStart = kNumMathWarpGroups * 4;
+    DG_STATIC_ASSERT(kMQALogitsKVLoaderWarpIdx<kNumMathWarpGroups> == kSpecWarpStart + 1, "Invalid KV loader warp index");
 
     const auto kNegInf = -cute::numeric_limits<logits_dtype_t>::infinity();
 
@@ -120,7 +126,7 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
         cute::prefetch_tma_descriptor(&tensor_map_sf_kv);
     }
 
-    static constexpr uint32_t kNumTmemStages = 3;
+    static constexpr uint32_t kNumTmemStages = kMQALogitsNumTmemStages;
     static constexpr uint32_t kNumUTCCPAlignedElems = 128;
     static constexpr uint32_t UMMA_M = 128;
     static constexpr uint32_t BLOCK_QH = BLOCK_Q * kNumHeads;
@@ -758,8 +764,9 @@ void sm100_paged_mqa_logits_localized(const uint32_t num_q_tokens_total,
                                                       kNumHeads, SPLIT_KV, PAGE_KV, kSplitsPerChunk, true>;
     using Layout = layout::PagedMQALogitsLocalizedSchedule;
 
-    // NOTES: read before the grid dependency, which may be the schedule's writer, has completed; the flag is only a hint
-    const bool is_static = (schedule_meta[blockIdx.x * 4 + 1] & Layout::kSlotFlagStatic) != 0;
+    // NOTES: the grid dependency may be the schedule's writer, and all CTAs must take the same path
+    cudaGridDependencySynchronize();
+    const bool is_static = (schedule_meta[Layout::get_flags_offset(gridDim.x)] & Layout::kFlagStatic) != 0;
 
     if (is_static) {
         const auto make_scheduler = [&](const uint32_t& cta_idx) {
@@ -778,13 +785,14 @@ void sm100_paged_mqa_logits_localized(const uint32_t num_q_tokens_total,
     }
 
     // The claimer (the KV loader warp) is at most the KV stages and the TMEM stages ahead of the last warp that follows it
-    constexpr uint32_t kNumSlotsPerRing = 32;
-    DG_STATIC_ASSERT(kNumKVStages + 8 <= kNumSlotsPerRing, "The slot ring is too short for the KV pipeline");
-    using scheduler_t = sched::SM100PagedMQALogitsClaimingScheduler<walk_t, kNumSlotsPerRing, kNumMathWarpGroups * 4 + 1>;
+    constexpr uint32_t kNumSlotsPerRing = 32, kNumRingSlackSlots = 5;
+    DG_STATIC_ASSERT(kNumKVStages + kMQALogitsNumTmemStages + kNumRingSlackSlots <= kNumSlotsPerRing,
+                     "The slot ring is too short for the KV pipeline");
+    using scheduler_t = sched::SM100PagedMQALogitsClaimingScheduler<walk_t, kNumSlotsPerRing,
+                                                                    kMQALogitsKVLoaderWarpIdx<kNumMathWarpGroups>>;
 
+    // NOTES: the first claim is made here; the core's `__syncthreads` publishes the ring before any warp reads it
     __shared__ volatile int slot_ring[scheduler_t::kNumRingWords];
-    // The first claim is made here, during the CTA's setup, so the schedule has to be complete
-    cudaGridDependencySynchronize();
     scheduler_t::init_ring(schedule_meta, slot_ring, sm_locality_domains[ptx::get_sm_idx()] != 0 ? 1u : 0u, num_q_tokens_total);
 
     const auto make_scheduler = [&](const uint32_t& cta_idx) {

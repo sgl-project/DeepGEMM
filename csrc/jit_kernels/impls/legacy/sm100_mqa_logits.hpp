@@ -420,8 +420,8 @@ static void sm100_paged_mqa_logits(const torch::Tensor& q,
     const int smem_size = get_mqa_logits_smem_size(
         num_heads, head_dim, is_mx_sf, qk_dtype, weights.scalar_type(),
         block_q, split_kv, num_q_stages, num_kv_stages, 3);
-    // NOTES: the localized entry keeps its slot ring in static shared memory
-    DG_HOST_ASSERT(smem_size + (is_localized ? 256 : 0) <= SM100ArchSpec::smem_capacity);
+    // NOTES: the localized entry's static slot ring (136 B) pads the dynamic shared memory to its swizzle alignment (up to 1024 B)
+    DG_HOST_ASSERT(smem_size + (is_localized ? 1024 : 0) <= SM100ArchSpec::smem_capacity);
 
     // Compile
     const auto kernel = is_localized ? jit->compile("legacy_sm100_paged_mqa_logits_localized", std::format(R"(
