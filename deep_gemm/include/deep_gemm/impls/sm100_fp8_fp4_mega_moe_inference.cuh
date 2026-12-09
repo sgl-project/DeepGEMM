@@ -214,7 +214,6 @@ template <
     uint32_t kNumSplit4CombineMaxTokens = 0,
     // Top-k inputs as packed words `(expert id << 16) | bf16(weight)` in the `topk_idx` region (one-rank groups)
     bool kPackedTopk = false,
-    uint32_t kPackedTopkFirstExpert = 0,
     bool kHasShared = (kNumSharedExperts > 0),
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
@@ -261,7 +260,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_shared_l2_weights_sf,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_l1_acts_m8,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_l2_acts_m8,
-                            const uint8_t* sm_locality_domains) {
+                            const uint8_t* sm_locality_domains,
+                            const int packed_topk_first_expert) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
     constexpr bool kUseShuffledWeights = kWeightLayout == MegaMoEWeightLayout::RowShuffled;
     constexpr bool kUseUpGateBlock16 = kWeightLayout == MegaMoEWeightLayout::UpGateBlock16;
@@ -626,7 +626,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     const auto read_topk_expert_idx = [&](const uint32_t& i) -> int {
         if constexpr (kPackedTopk) {
             const int id = packed_topk_ptr[i] >> 16;
-            const int expert_idx = (id & 0x3fff) - static_cast<int>(kPackedTopkFirstExpert);
+            const int expert_idx = (id & 0x3fff) - packed_topk_first_expert;
             return (id >= 0 and expert_idx >= 0 and expert_idx < static_cast<int>(kNumExpertsPerRank)) ? expert_idx : -1;
         } else {
             return static_cast<int>(buffer.input_topk_idx_buffer.template get_base_ptr<int64_t>()[i]);
@@ -691,7 +691,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     scheduler.num_call_tokens = num_tokens;
     scheduler.num_topk = kNumTopk;
     scheduler.packed_topk = kPackedTopk;
-    scheduler.packed_topk_first_expert = static_cast<int>(kPackedTopkFirstExpert);
+    scheduler.packed_topk_first_expert = packed_topk_first_expert;
     constexpr bool kSendCountsFlagFits = kNumSpareCountWords >= 1;
     const bool use_send_counts = kSendCountsFlagFits and (kNumRanks == 1) and not use_local_counts;
     // Set by this CTA's dispatch warps after the dispatch grid sync: every SM's send count is in
