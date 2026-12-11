@@ -3577,15 +3577,19 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         }
                     }
                 } else {
+                    const auto cast_uint4 = [&](const uint32_t& j) {
+                        uint4 casted;
+                        auto casted_bf16 = reinterpret_cast<nv_bfloat162*>(&casted);
+                        #pragma unroll
+                        for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l)
+                            casted_bf16[l] = __float22bfloat162_rn(reduced[j * kNumElemsPerUint4 + l]);
+                        return casted;
+                    };
                     if constexpr (kBroadcastY and kNumUint4PerLane <= 8) {
                         uint4 casted[kNumUint4PerLane];
                         #pragma unroll
-                        for (uint32_t j = 0; j < kNumUint4PerLane; ++ j) {
-                            auto casted_bf16 = reinterpret_cast<nv_bfloat162*>(&casted[j]);
-                            #pragma unroll
-                            for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l)
-                                casted_bf16[l] = __float22bfloat162_rn(reduced[j * kNumElemsPerUint4 + l]);
-                        }
+                        for (uint32_t j = 0; j < kNumUint4PerLane; ++ j)
+                            casted[j] = cast_uint4(j);
                         #pragma unroll
                         for (uint32_t r = 0; r < kNumRanks; ++ r) {
                             const uint32_t peer = (sym_buffer.rank_idx + r) % kNumRanks;
@@ -3595,14 +3599,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         }
                     } else {
                         #pragma unroll
-                        for (uint32_t j = 0; j < kNumUint4PerLane; ++ j) {
-                            uint4 casted;
-                            auto casted_bf16 = reinterpret_cast<nv_bfloat162*>(&casted);
-                            #pragma unroll
-                            for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l)
-                                casted_bf16[l] = __float22bfloat162_rn(reduced[j * kNumElemsPerUint4 + l]);
-                            store_bf16_uint4(j * 32 + lane_idx, casted);
-                        }
+                        for (uint32_t j = 0; j < kNumUint4PerLane; ++ j)
+                            store_bf16_uint4(j * 32 + lane_idx, cast_uint4(j));
                     }
                 }
                 __syncwarp();

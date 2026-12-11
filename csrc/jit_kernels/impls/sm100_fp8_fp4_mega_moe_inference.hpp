@@ -164,13 +164,25 @@ static void sm100_fp8_fp4_mega_moe(
     const int l1_shape_n = is_gated ? intermediate_hidden * 2 : intermediate_hidden;
 
     // Heuristics
-    const auto config = get_mega_moe_config(
-        num_ranks, num_experts, num_experts_per_rank,
-        num_max_tokens_per_rank, num_tokens, num_topk, hidden, intermediate_hidden,
-        num_ring_tokens, num_sf_ring_tokens,
-        mma_kind, global_num_tokens,
-        l1_weights.scalar_type() == kPackedFP4,
-        gran_k, num_shared_experts > 0, is_gated);
+    const auto config = get_mega_moe_config({
+        .num_ranks = num_ranks,
+        .num_experts = num_experts,
+        .num_experts_per_rank = num_experts_per_rank,
+        .num_max_tokens_per_rank = num_max_tokens_per_rank,
+        .num_tokens = num_tokens,
+        .num_topk = num_topk,
+        .hidden = hidden,
+        .intermediate_hidden = intermediate_hidden,
+        .num_ring_tokens = num_ring_tokens,
+        .num_sf_ring_tokens = num_sf_ring_tokens,
+        .mma_kind = mma_kind,
+        .global_num_tokens = global_num_tokens,
+        .fp4_weights = l1_weights.scalar_type() == kPackedFP4,
+        .gran_k = gran_k,
+        .has_shared = num_shared_experts > 0,
+        .is_gated = is_gated,
+        .use_fp8_combine = use_fp8_combine,
+    });
 
     if (use_shuffled_weights or use_interleaved_weights) {
         DG_HOST_ASSERT(num_shared_experts == 0);
