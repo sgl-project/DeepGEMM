@@ -1523,43 +1523,24 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     // TRT weights are 2D `[E * N, K]` rows (no shared experts); `localize_rows` homes row half `d` of each expert in domain `d`
                     const uint32_t expert_n_idx = task_info.local_expert_idx * shape_n + n_idx;
 
-                    // L1's row swap is handled in the epilogue; L2's shuffle in the descriptor.
-                    if (task_info.block_phase == sched::BlockPhase::Linear1) {
-                        if (cute::elect_one_sync()) {
-                            if (reuse_weights_in_l2) {
-                                tma::copy<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, false, kWeightEvictLast>(
-                                    tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], k_idx, expert_n_idx, 2);
-                            } else {
-                                tma::copy<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, false, kWeightEvictFirst>(
-                                    tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], k_idx, expert_n_idx, 2);
-                            }
-                        }
-                    } else {
-                        #pragma unroll
-                        for (uint32_t atom = 0; atom < BLOCK_K_BYTES / 128; ++ atom) {
-                            auto* tile = shared_storage.smem_b[stage_idx] + atom * LOAD_BLOCK_N * 128;
-                            auto* full = reinterpret_cast<uint64_t*>(&shared_storage.full_barriers[stage_idx]);
-                            if (cute::elect_one_sync()) {
-                                cute::SM100_TMA_2SM_LOAD_4D::copy(
-                                    tensor_map_b_ptr, full, weight_cache_hint, tile,
-                                    k_idx + atom * 128, 0, 0, expert_n_idx / 32);
-                            }
+                    // Rows land in GMEM order; L1's row swap and L2's 32-row shuffle are undone in the epilogue
+                    if (cute::elect_one_sync()) {
+                        if (reuse_weights_in_l2) {
+                            tma::copy<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, false, kWeightEvictLast>(
+                                tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], k_idx, expert_n_idx, 2);
+                        } else {
+                            tma::copy<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, false, kWeightEvictFirst>(
+                                tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], k_idx, expert_n_idx, 2);
                         }
                     }
                     __syncwarp();
                     if (cute::elect_one_sync()) {
-                        const bool is_l1 = task_info.block_phase == sched::BlockPhase::Linear1;
                         auto* full = reinterpret_cast<uint64_t*>(&shared_storage.full_barriers[stage_idx]);
                         const uint32_t sf_row_block = expert_n_idx / 128;
                         const uint32_t sf_k_chunk = k_block_idx * kNumSFWordsPerStage;
-                        if (is_l1)
-                            cute::SM100_TMA_2SM_LOAD_3D::copy(
-                                tensor_map_sfb_ptr, full, weight_cache_hint, shared_storage.smem_sfb[stage_idx],
-                                0, sf_k_chunk, sf_row_block);
-                        else
-                            cute::SM100_TMA_2SM_LOAD_5D::copy(
-                                tensor_map_sfb_ptr, full, weight_cache_hint, shared_storage.smem_sfb[stage_idx],
-                                0, 0, 0, sf_k_chunk, sf_row_block);
+                        cute::SM100_TMA_2SM_LOAD_3D::copy(
+                            tensor_map_sfb_ptr, full, weight_cache_hint, shared_storage.smem_sfb[stage_idx],
+                            0, sf_k_chunk, sf_row_block);
                         if (is_leader_cta)
                             shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(
                                 (sizeof(SharedStorage::smem_b[0]) + sizeof(SharedStorage::smem_sfb[0])) * 2);
@@ -1704,6 +1685,16 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 cute::UMMA::Major::K, cute::UMMA::Major::K
             >();
             auto sf_desc = mma::sm100::make_sf_desc(nullptr);
+            // SF descriptors differ only in the start address (`lo`, 16-byte units): build the bases once and
+            // advance them by stage and word offsets instead of rebuilding each descriptor from a pointer
+            const uint32_t sfa_desc_lo = mma::sm100::make_sf_desc(shared_storage.smem_sfa[0]).lo;
+            const uint32_t sfb_desc_lo = mma::sm100::make_sf_desc(shared_storage.smem_sfb[0]).lo;
+            auto sfa_lo = [&](const uint32_t stg, const uint32_t word_off) {
+                return sfa_desc_lo + stg * (sizeof(SharedStorage::smem_sfa[0]) >> 4u) + word_off / 4u;
+            };
+            auto sfb_lo = [&](const uint32_t stg, const uint32_t word_off) {
+                return sfb_desc_lo + stg * (sizeof(SharedStorage::smem_sfb[0]) >> 4u) + word_off / 4u;
+            };
 
             DG_STATIC_ASSERT(sizeof(weight_dtype_t) == sizeof(shared_b_dtype_t), "Weight SMEM descriptors must use identical addressing");
             DG_STATIC_ASSERT(kNumStages <= 32, "Too many stages");
@@ -1736,8 +1727,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
             // Persistently schedule over blocks
             uint32_t current_iter_idx = 0;
+            // SF slot indices, kept in `[0, num_slots)` so taking a slot needs no modulo
             [[maybe_unused]] uint32_t sf_slot_counter = 0;
             [[maybe_unused]] uint32_t sf_ring_slot_counter = 0;
+            [[maybe_unused]] auto take_slot = [](uint32_t& counter, const uint32_t& num_slots) {
+                const uint32_t slot = counter;
+                counter = (slot + 1u == num_slots) ? 0u : slot + 1u;
+                return slot;
+            };
             task_info_t task_info;
             while (scheduler.get_next_task(task_info)) {
                 const bool is_split_k = kSplitSharedK and task_info.is_shared();
@@ -1777,7 +1774,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     const uint32_t sfa_chunk_stride = (umma_n > 128u) ? 8u : 4u;
 
                     auto next_k96_slot = [&](uint32_t& slot_sfa, uint32_t& slot_sfb) {
-                        const uint32_t slot = (sf_ring_slot_counter++) % kMainloopPlan.num_ring_slots;
+                        const uint32_t slot = take_slot(sf_ring_slot_counter, kMainloopPlan.num_ring_slots);
                         slot_sfa = tmem_base + kTmemStartColOfSFA + slot * kMainloopPlan.cols_per_ring_slot;
                         slot_sfb = slot_sfa + 3u * kNumSFATmemCols;
                     };
@@ -1791,32 +1788,32 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         #pragma unroll
                         for (uint32_t i = 0; i < SF_BLOCK_M / kNumUTCCPAlignedElems; ++ i) {
                             if (i == 0u or i * kNumUTCCPAlignedElems < task_info.valid_m) {
-                                auto smem_ptr = shared_storage.smem_sfa[stg] + sf_chunk * SF_BLOCK_M + i * kNumUTCCPAlignedElems;
-                                mma::sm100::replace_smem_desc_addr(sf_desc, smem_ptr);
-                                cute_utccp_t::copy(sf_desc, sfa_dst + i * 4u);
+                                sf_desc.lo = sfa_lo(stg, sf_chunk * SF_BLOCK_M + i * kNumUTCCPAlignedElems);
+                                if (cute::elect_one_sync()) cute_utccp_t::copy(sf_desc, sfa_dst + i * 4u);
                             }
                         }
                         #pragma unroll
                         for (uint32_t i = 0; i < SF_BLOCK_N / kNumUTCCPAlignedElems; ++ i) {
-                            auto smem_ptr = shared_storage.smem_sfb[stg] +
+                            sf_desc.lo = sfb_lo(stg,
                                 ((kUseShuffledWeights or kUseInterleavedWeights)
                                     ? i * (kNumSFWordsPerStage * kNumUTCCPAlignedElems) + sf_chunk * kNumUTCCPAlignedElems
-                                    : sf_chunk * SF_BLOCK_N + i * kNumUTCCPAlignedElems);
-                            mma::sm100::replace_smem_desc_addr(sf_desc, smem_ptr);
-                            cute_utccp_t::copy(sf_desc, sfb_dst + i * 4u);
+                                    : sf_chunk * SF_BLOCK_N + i * kNumUTCCPAlignedElems));
+                            if (cute::elect_one_sync()) cute_utccp_t::copy(sf_desc, sfb_dst + i * 4u);
                         }
                     };
 
-                    auto issue_k96_mma = [&](const uint32_t a_cur, const uint32_t a_nxt,
-                                             const uint32_t b_cur, const uint32_t b_nxt,
+                    // `lo` = current stage start (bits 0..15) | next stage start (bits 16..31, LBO mode 1);
+                    // the K offset (< 8 units) never carries out of the start address field
+                    auto k96_lo = [](const uint32_t cur, const uint32_t nxt) { return cur | (nxt << 16u); };
+                    auto issue_k96_mma = [&](const uint32_t a_lo, const uint32_t b_lo,
                                              const uint32_t k_off_16b,
                                              const uint32_t sfa_col, const uint32_t sfb_col,
                                              const uint32_t sf_id, const bool acc) {
-                        a_desc_k96.lo = (a_cur + k_off_16b) | (a_nxt << 16u);
-                        b_desc_k96.lo = (b_cur + k_off_16b) | (b_nxt << 16u);
+                        a_desc_k96.lo = a_lo + k_off_16b;
+                        b_desc_k96.lo = b_lo + k_off_16b;
                         const uint64_t runtime_idesc =
                             mma::sm100::make_runtime_instr_desc_with_sf_id(instr_desc_k96, sf_id, sf_id);
-                        ptx::SM100_MMA_MXF4NVF4_2x1SM_SS::fma(
+                        if (cute::elect_one_sync()) ptx::SM100_MMA_MXF4NVF4_2x1SM_SS::fma(
                             b_desc_k96, a_desc_k96, tmem_base + accum_stage_idx * UMMA_N,
                             acc, runtime_idesc, sfb_col, sfa_col);
                     };
@@ -1838,71 +1835,65 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         const uint32_t b1 = b_desc_lo + s1 * (sizeof(SharedStorage::smem_b[0]) >> 4u);
                         const uint32_t a2 = a_desc_lo + s2 * (sizeof(SharedStorage::smem_a[0]) >> 4u);
                         const uint32_t b2 = b_desc_lo + s2 * (sizeof(SharedStorage::smem_b[0]) >> 4u);
+                        const uint32_t a00 = k96_lo(a0, a0), a01 = k96_lo(a0, a1), a11 = k96_lo(a1, a1), a12 = k96_lo(a1, a2), a22 = k96_lo(a2, a2);
+                        const uint32_t b00 = k96_lo(b0, b0), b01 = k96_lo(b0, b1), b11 = k96_lo(b1, b1), b12 = k96_lo(b1, b2), b22 = k96_lo(b2, b2);
+
+                        // The 4 SF ring slots of this group, taken in pair order by every lane ahead of the waits
+                        uint32_t sfa_b, sfb_b, p1_sfa_b, p1_sfb_b, p2_sfa_b, p2_sfb_b, p3_sfa_b, p3_sfb_b;
+                        next_k96_slot(sfa_b, sfb_b);
+                        next_k96_slot(p1_sfa_b, p1_sfb_b);
+                        next_k96_slot(p2_sfa_b, p2_sfb_b);
+                        next_k96_slot(p3_sfa_b, p3_sfb_b);
 
                         // Pair 0 (K = 0..191): MMA 0 (s0+0B), MMA 1 (s0+48B)
                         shared_storage.full_barriers[s0].wait(p0);
                         ptx::tcgen05_after_thread_sync();
-                        if (cute::elect_one_sync()) {
-                            uint32_t sfa_b, sfb_b;
-                            next_k96_slot(sfa_b, sfb_b);
-                            utccp_sf_chunk(s0, 0u, sfa_b, sfb_b, 0u);
-                            utccp_sf_chunk(s0, 1u, sfa_b, sfb_b, 1u);
-                            utccp_sf_chunk(s0, 2u, sfa_b, sfb_b, 2u);
-                            issue_k96_mma(a0, a0, b0, b0, 0u, sfa_b, sfb_b, 0u, k_block_idx > 0u);
-                            issue_k96_mma(a0, a0, b0, b0, 3u, sfa_b + sfa_chunk_stride, sfb_b + 4u, 2u, true);
-                        }
+                        utccp_sf_chunk(s0, 0u, sfa_b, sfb_b, 0u);
+                        utccp_sf_chunk(s0, 1u, sfa_b, sfb_b, 1u);
+                        utccp_sf_chunk(s0, 2u, sfa_b, sfb_b, 2u);
+                        issue_k96_mma(a00, b00, 0u, sfa_b, sfb_b, 0u, k_block_idx > 0u);
+                        issue_k96_mma(a00, b00, 3u, sfa_b + sfa_chunk_stride, sfb_b + 4u, 2u, true);
                         __syncwarp();
 
                         // Pair 1 (K = 192..383): wait s1, MMA 2 (s0+96B -> s1+0B), release s0
                         shared_storage.full_barriers[s1].wait(p1);
                         ptx::tcgen05_after_thread_sync();
-                        uint32_t p1_sfa_b = 0u, p1_sfb_b = 0u;
-                        if (cute::elect_one_sync()) {
-                            next_k96_slot(p1_sfa_b, p1_sfb_b);
-                            utccp_sf_chunk(s0, 3u, p1_sfa_b, p1_sfb_b, 0u);
-                            utccp_sf_chunk(s1, 0u, p1_sfa_b, p1_sfb_b, 1u);
-                            utccp_sf_chunk(s1, 1u, p1_sfa_b, p1_sfb_b, 2u);
-                            issue_k96_mma(a0, a1, b0, b1, 6u, p1_sfa_b, p1_sfb_b, 0u, true);
-                        }
+                        utccp_sf_chunk(s0, 3u, p1_sfa_b, p1_sfb_b, 0u);
+                        utccp_sf_chunk(s1, 0u, p1_sfa_b, p1_sfb_b, 1u);
+                        utccp_sf_chunk(s1, 1u, p1_sfa_b, p1_sfb_b, 2u);
+                        issue_k96_mma(a01, b01, 6u, p1_sfa_b, p1_sfb_b, 0u, true);
                         __syncwarp();
                         empty_barrier_arrive_stage(s0, false);
 
                         // MMA 3 (s1+16B) + Pair 2 head: UTCCP (s1,2..3) & MMA 4 (s1+64B) before waiting on s2
-                        uint32_t p2_sfa_b = 0u, p2_sfb_b = 0u;
-                        if (cute::elect_one_sync()) {
-                            issue_k96_mma(a1, a1, b1, b1, 1u, p1_sfa_b + sfa_chunk_stride, p1_sfb_b + 4u, 2u, true);
-                            next_k96_slot(p2_sfa_b, p2_sfb_b);
-                            utccp_sf_chunk(s1, 2u, p2_sfa_b, p2_sfb_b, 0u);
-                            utccp_sf_chunk(s1, 3u, p2_sfa_b, p2_sfb_b, 1u);
-                            issue_k96_mma(a1, a1, b1, b1, 4u, p2_sfa_b, p2_sfb_b, 0u, true);
-                        }
+                        issue_k96_mma(a11, b11, 1u, p1_sfa_b + sfa_chunk_stride, p1_sfb_b + 4u, 2u, true);
+                        utccp_sf_chunk(s1, 2u, p2_sfa_b, p2_sfb_b, 0u);
+                        utccp_sf_chunk(s1, 3u, p2_sfa_b, p2_sfb_b, 1u);
+                        issue_k96_mma(a11, b11, 4u, p2_sfa_b, p2_sfb_b, 0u, true);
                         __syncwarp();
 
                         // Pair 2 tail (K = 480..575): wait s2, UTCCP (s2,0), MMA 5 (s1+112B -> s2+0B), release s1
                         shared_storage.full_barriers[s2].wait(p2);
                         ptx::tcgen05_after_thread_sync();
-                        if (cute::elect_one_sync()) {
-                            utccp_sf_chunk(s2, 0u, p2_sfa_b, p2_sfb_b, 2u);
-                            issue_k96_mma(a1, a2, b1, b2, 7u, p2_sfa_b + sfa_chunk_stride, p2_sfb_b + 4u, 2u, true);
-                        }
+                        utccp_sf_chunk(s2, 0u, p2_sfa_b, p2_sfb_b, 2u);
+                        issue_k96_mma(a12, b12, 7u, p2_sfa_b + sfa_chunk_stride, p2_sfb_b + 4u, 2u, true);
                         __syncwarp();
                         empty_barrier_arrive_stage(s1, false);
 
                         // Pair 3 (K = 576..767): UTCCP (s2,1..3), MMA 6 (s2+32B), MMA 7 (s2+80B), release s2
-                        if (cute::elect_one_sync()) {
-                            uint32_t sfa_b, sfb_b;
-                            next_k96_slot(sfa_b, sfb_b);
-                            utccp_sf_chunk(s2, 1u, sfa_b, sfb_b, 0u);
-                            utccp_sf_chunk(s2, 2u, sfa_b, sfb_b, 1u);
-                            utccp_sf_chunk(s2, 3u, sfa_b, sfb_b, 2u);
-                            issue_k96_mma(a2, a2, b2, b2, 2u, sfa_b, sfb_b, 0u, true);
-                            issue_k96_mma(a2, a2, b2, b2, 5u, sfa_b + sfa_chunk_stride, sfb_b + 4u, 2u, true);
-                        }
+                        utccp_sf_chunk(s2, 1u, p3_sfa_b, p3_sfb_b, 0u);
+                        utccp_sf_chunk(s2, 2u, p3_sfa_b, p3_sfb_b, 1u);
+                        utccp_sf_chunk(s2, 3u, p3_sfa_b, p3_sfb_b, 2u);
+                        issue_k96_mma(a22, b22, 2u, p3_sfa_b, p3_sfb_b, 0u, true);
+                        issue_k96_mma(a22, b22, 5u, p3_sfa_b + sfa_chunk_stride, p3_sfb_b + 4u, 2u, true);
                         __syncwarp();
                         empty_barrier_arrive_stage(s2, k_block_idx + 2u == num_k_blocks - 1u);
                     }
                     // Start K=64 tail on the next unused K=96 SF slot to avoid WAR hazard with Pair 3
-                    sf_slot_counter = (sf_ring_slot_counter % kMainloopPlan.num_ring_slots) * 3u;
+                    // `take_slot` does not wrap a counter that starts out of range: each ring slot must hold 3 base slots
+                    DG_STATIC_ASSERT(kMainloopPlan.num_base_sf_slots == 3u * kMainloopPlan.num_ring_slots,
+                                     "The K=64 tail maps each K=96 ring slot to 3 base SF slots");
+                    sf_slot_counter = sf_ring_slot_counter * 3u;
                 } else if constexpr (kMainloop == MegaMoEMainloop::SM107K128) {
                     // SM107 K=128 FP4 mainloop: 2 MMAs per BLOCK_K=256 stage (no cross-stage grouping, no `Default` tail).
                     // {k_size_upper_=bit3, k_size_lower_=bit31} = {1, 0} selects dense K=128.
@@ -1919,50 +1910,46 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
                         const uint32_t a_desc_base_lo = a_desc_lo + stage_idx * sizeof(SharedStorage::smem_a[0]) / 16u;
                         const uint32_t b_desc_base_lo = b_desc_lo + stage_idx * sizeof(SharedStorage::smem_b[0]) / 16u;
-                        if (cute::elect_one_sync()) {
+                        #pragma unroll
+                        for (uint32_t k_sub = 0u; k_sub < 2u; ++ k_sub) {
+                            const uint32_t slot = take_slot(sf_ring_slot_counter, kMainloopPlan.num_ring_slots);
+                            const uint32_t slot_sfa = tmem_base + kTmemStartColOfSFA + slot * kMainloopPlan.cols_per_ring_slot;
+                            const uint32_t slot_sfb = slot_sfa + kMainloopPlan.k128_chunks_per_mma * kNumSFATmemCols;
+                            using cute_utccp_t = cute::SM100_UTCCP_4x32dp128bit_2cta;
                             #pragma unroll
-                            for (uint32_t k_sub = 0u; k_sub < 2u; ++ k_sub) {
-                                const uint32_t slot = (sf_ring_slot_counter++) % kMainloopPlan.num_ring_slots;
-                                const uint32_t slot_sfa = tmem_base + kTmemStartColOfSFA + slot * kMainloopPlan.cols_per_ring_slot;
-                                const uint32_t slot_sfb = slot_sfa + kMainloopPlan.k128_chunks_per_mma * kNumSFATmemCols;
-                                using cute_utccp_t = cute::SM100_UTCCP_4x32dp128bit_2cta;
+                            for (uint32_t c = 0u; c < kMainloopPlan.k128_chunks_per_mma; ++ c) {
+                                const uint32_t sf_chunk = k_sub * kMainloopPlan.k128_chunks_per_mma + c;
+                                const uint32_t sfa_dst = slot_sfa + c * sfa_chunk_stride;
+                                const uint32_t sfb_dst = slot_sfb + c * 4u;
                                 #pragma unroll
-                                for (uint32_t c = 0u; c < kMainloopPlan.k128_chunks_per_mma; ++ c) {
-                                    const uint32_t sf_chunk = k_sub * kMainloopPlan.k128_chunks_per_mma + c;
-                                    const uint32_t sfa_dst = slot_sfa + c * sfa_chunk_stride;
-                                    const uint32_t sfb_dst = slot_sfb + c * 4u;
-                                    #pragma unroll
-                                    for (uint32_t i = 0u; i < SF_BLOCK_M / kNumUTCCPAlignedElems; ++ i) {
-                                        if (i == 0u or i * kNumUTCCPAlignedElems < task_info.valid_m) {
-                                            auto smem_ptr = shared_storage.smem_sfa[stage_idx] + sf_chunk * SF_BLOCK_M + i * kNumUTCCPAlignedElems;
-                                            mma::sm100::replace_smem_desc_addr(sf_desc, smem_ptr);
-                                            cute_utccp_t::copy(sf_desc, sfa_dst + i * 4u);
-                                        }
-                                    }
-                                    #pragma unroll
-                                    for (uint32_t i = 0u; i < SF_BLOCK_N / kNumUTCCPAlignedElems; ++ i) {
-                                        auto smem_ptr = shared_storage.smem_sfb[stage_idx] +
-                                            ((kUseShuffledWeights or kUseInterleavedWeights)
-                                                ? i * (kNumSFWordsPerStage * kNumUTCCPAlignedElems) + sf_chunk * kNumUTCCPAlignedElems
-                                                : sf_chunk * SF_BLOCK_N + i * kNumUTCCPAlignedElems);
-                                        mma::sm100::replace_smem_desc_addr(sf_desc, smem_ptr);
-                                        cute_utccp_t::copy(sf_desc, sfb_dst + i * 4u);
+                                for (uint32_t i = 0u; i < SF_BLOCK_M / kNumUTCCPAlignedElems; ++ i) {
+                                    if (i == 0u or i * kNumUTCCPAlignedElems < task_info.valid_m) {
+                                        sf_desc.lo = sfa_lo(stage_idx, sf_chunk * SF_BLOCK_M + i * kNumUTCCPAlignedElems);
+                                        if (cute::elect_one_sync()) cute_utccp_t::copy(sf_desc, sfa_dst + i * 4u);
                                     }
                                 }
-                                // 128 FP4 elements = 64 bytes = 4 x 16B units inside the 128B swizzle atom
-                                a_desc.lo = a_desc_base_lo + k_sub * 4u;
-                                b_desc.lo = b_desc_base_lo + k_sub * 4u;
-                                if constexpr (kIsNVFP4) {
-                                    ptx::SM100_MMA_MXF4NVF4_2x1SM_SS::fma(
-                                        b_desc, a_desc, tmem_base + accum_stage_idx * UMMA_N,
-                                        k_block_idx > 0u or k_sub > 0u, runtime_idesc_k128,
-                                        slot_sfb, slot_sfa);
-                                } else {
-                                    ptx::SM100_MMA_MXF4NVF4_BLOCK32_2x1SM_SS::fma(
-                                        b_desc, a_desc, tmem_base + accum_stage_idx * UMMA_N,
-                                        k_block_idx > 0u or k_sub > 0u, runtime_idesc_k128,
-                                        slot_sfb, slot_sfa);
+                                #pragma unroll
+                                for (uint32_t i = 0u; i < SF_BLOCK_N / kNumUTCCPAlignedElems; ++ i) {
+                                    sf_desc.lo = sfb_lo(stage_idx,
+                                        ((kUseShuffledWeights or kUseInterleavedWeights)
+                                            ? i * (kNumSFWordsPerStage * kNumUTCCPAlignedElems) + sf_chunk * kNumUTCCPAlignedElems
+                                            : sf_chunk * SF_BLOCK_N + i * kNumUTCCPAlignedElems));
+                                    if (cute::elect_one_sync()) cute_utccp_t::copy(sf_desc, sfb_dst + i * 4u);
                                 }
+                            }
+                            // 128 FP4 elements = 64 bytes = 4 x 16B units inside the 128B swizzle atom
+                            a_desc.lo = a_desc_base_lo + k_sub * 4u;
+                            b_desc.lo = b_desc_base_lo + k_sub * 4u;
+                            if constexpr (kIsNVFP4) {
+                                if (cute::elect_one_sync()) ptx::SM100_MMA_MXF4NVF4_2x1SM_SS::fma(
+                                    b_desc, a_desc, tmem_base + accum_stage_idx * UMMA_N,
+                                    k_block_idx > 0u or k_sub > 0u, runtime_idesc_k128,
+                                    slot_sfb, slot_sfa);
+                            } else {
+                                if (cute::elect_one_sync()) ptx::SM100_MMA_MXF4NVF4_BLOCK32_2x1SM_SS::fma(
+                                    b_desc, a_desc, tmem_base + accum_stage_idx * UMMA_N,
+                                    k_block_idx > 0u or k_sub > 0u, runtime_idesc_k128,
+                                    slot_sfb, slot_sfa);
                             }
                         }
                         __syncwarp();
@@ -1982,94 +1969,90 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
                         const uint32_t a_desc_base_lo = a_desc_lo + stage_idx * sizeof(SharedStorage::smem_a[0]) / 16;
                         const uint32_t b_desc_base_lo = b_desc_lo + stage_idx * sizeof(SharedStorage::smem_b[0]) / 16;
-                        if (cute::elect_one_sync()) {
-                            #pragma unroll
-                            for (uint32_t sf_chunk_idx = 0; sf_chunk_idx < kNumSFWordsPerStage; ++ sf_chunk_idx) {
-                                const uint32_t sf_slot = (kMainloopPlan.num_base_sf_slots > 1u) ? ((sf_slot_counter++) % kMainloopPlan.num_base_sf_slots) : 0u;
-                                const uint32_t sfa_tmem_col = tmem_base + kTmemStartColOfSFA + sf_slot * kNumSFColsPerSlot;
-                                const uint32_t sfb_tmem_col = sfa_tmem_col + kNumSFATmemCols;
+                        #pragma unroll
+                        for (uint32_t sf_chunk_idx = 0; sf_chunk_idx < kNumSFWordsPerStage; ++ sf_chunk_idx) {
+                            const uint32_t sf_slot = (kMainloopPlan.num_base_sf_slots > 1u) ? take_slot(sf_slot_counter, kMainloopPlan.num_base_sf_slots) : 0u;
+                            const uint32_t sfa_tmem_col = tmem_base + kTmemStartColOfSFA + sf_slot * kNumSFColsPerSlot;
+                            const uint32_t sfb_tmem_col = sfa_tmem_col + kNumSFATmemCols;
 
-                                // UTCCP copy SFA and SFB to TMEM
-                                using cute_utccp_t = cute::SM100_UTCCP_4x32dp128bit_2cta;
-                                // Blockwise-128 reuses the word UTCCP'd by the group's first K block, activations and weights alike
-                                if ((k_block_idx % kNumSFStagesPerLoad) == 0) {
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < SF_BLOCK_M / kNumUTCCPAlignedElems; ++ i) {
-                                        if (i == 0u or i * kNumUTCCPAlignedElems < task_info.valid_m) {
-                                            auto smem_ptr = shared_storage.smem_sfa[stage_idx] + sf_chunk_idx * SF_BLOCK_M + i * kNumUTCCPAlignedElems;
-                                            mma::sm100::replace_smem_desc_addr(sf_desc, smem_ptr);
-                                            cute_utccp_t::copy(sf_desc, sfa_tmem_col + i * 4);
-                                        }
-                                    }
-                                    #pragma unroll
-                                    for (uint32_t i = 0; i < SF_BLOCK_N / kNumUTCCPAlignedElems; ++ i) {
-                                        auto smem_ptr = shared_storage.smem_sfb[stage_idx] +
-                                            ((kUseShuffledWeights or kUseInterleavedWeights)
-                                                ? i * (kNumSFWordsPerStage * kNumUTCCPAlignedElems) + sf_chunk_idx * kNumUTCCPAlignedElems
-                                                : sf_chunk_idx * SF_BLOCK_N + i * kNumUTCCPAlignedElems);
-                                        mma::sm100::replace_smem_desc_addr(sf_desc, smem_ptr);
-                                        cute_utccp_t::copy(sf_desc, sfb_tmem_col + i * 4);
+                            // UTCCP copy SFA and SFB to TMEM
+                            using cute_utccp_t = cute::SM100_UTCCP_4x32dp128bit_2cta;
+                            // Blockwise-128 reuses the word UTCCP'd by the group's first K block, activations and weights alike
+                            if ((k_block_idx % kNumSFStagesPerLoad) == 0) {
+                                #pragma unroll
+                                for (uint32_t i = 0; i < SF_BLOCK_M / kNumUTCCPAlignedElems; ++ i) {
+                                    if (i == 0u or i * kNumUTCCPAlignedElems < task_info.valid_m) {
+                                        sf_desc.lo = sfa_lo(stage_idx, sf_chunk_idx * SF_BLOCK_M + i * kNumUTCCPAlignedElems);
+                                        if (cute::elect_one_sync()) cute_utccp_t::copy(sf_desc, sfa_tmem_col + i * 4);
                                     }
                                 }
+                                #pragma unroll
+                                for (uint32_t i = 0; i < SF_BLOCK_N / kNumUTCCPAlignedElems; ++ i) {
+                                    sf_desc.lo = sfb_lo(stage_idx,
+                                        ((kUseShuffledWeights or kUseInterleavedWeights)
+                                            ? i * (kNumSFWordsPerStage * kNumUTCCPAlignedElems) + sf_chunk_idx * kNumUTCCPAlignedElems
+                                            : sf_chunk_idx * SF_BLOCK_N + i * kNumUTCCPAlignedElems));
+                                    if (cute::elect_one_sync()) cute_utccp_t::copy(sf_desc, sfb_tmem_col + i * 4);
+                                }
+                            }
 
-                                // Issue UMMA
-                                if constexpr (kPackedFP4Weights) {
-                                    // Routed: two K=64 UMMAs, each 64 A bytes in the 128-byte A atom and 32 packed B bytes
-                                    // in the 64-byte B atom. Split shared: one K=64 UMMA over the 64-byte A and B rows,
-                                    // with the two SFs of its half of the SF word
-                                    auto task_a_desc = is_split_k ? k64_a_desc : a_desc;
-                                    const uint32_t task_a_desc_base_lo = (is_split_k ? k64_a_desc_lo : a_desc_lo) +
-                                        stage_idx * sizeof(SharedStorage::smem_a[0]) / 16;
-                                    const uint32_t task_b_desc_base_lo = k64_b_desc_lo + stage_idx * sizeof(SharedStorage::smem_b[0]) / 16;
-                                    #pragma unroll
-                                    for (uint32_t k = 0; k < kNumMMAsPerSFChunk; ++ k) {
-                                        if (is_split_k and k > 0)
-                                            break;
-                                        const uint32_t mma_idx = sf_chunk_idx * kNumMMAsPerSFChunk + k;
-                                        const uint32_t sf_id = is_split_k ? (k_block_idx % (BLOCK_K / SHARED_BLOCK_K)) * (SHARED_BLOCK_K / kGranK) :
-                                                                            k * (UMMA_K / kGranK);
-                                        const auto runtime_instr_desc =
-                                            mma::sm100::make_runtime_instr_desc_with_sf_id(instr_desc, sf_id, sf_id);
-                                        // NOTES: K-major, so the in-atom K offset is in bytes
-                                        task_a_desc.lo = task_a_desc_base_lo + mma_idx * UMMA_A_K_BYTES / 16;
-                                        k64_b_desc.lo = task_b_desc_base_lo + mma_idx * UMMA_B_K_BYTES / 16;
-                                        ptx::SM100_MMA_MXF8F6F4_2x1SM_SS::fma(
-                                            k64_b_desc, task_a_desc, tmem_base + accum_stage_idx * UMMA_N,
+                            // Issue UMMA
+                            if constexpr (kPackedFP4Weights) {
+                                // Routed: two K=64 UMMAs, each 64 A bytes in the 128-byte A atom and 32 packed B bytes
+                                // in the 64-byte B atom. Split shared: one K=64 UMMA over the 64-byte A and B rows,
+                                // with the two SFs of its half of the SF word
+                                auto task_a_desc = is_split_k ? k64_a_desc : a_desc;
+                                const uint32_t task_a_desc_base_lo = (is_split_k ? k64_a_desc_lo : a_desc_lo) +
+                                    stage_idx * sizeof(SharedStorage::smem_a[0]) / 16;
+                                const uint32_t task_b_desc_base_lo = k64_b_desc_lo + stage_idx * sizeof(SharedStorage::smem_b[0]) / 16;
+                                #pragma unroll
+                                for (uint32_t k = 0; k < kNumMMAsPerSFChunk; ++ k) {
+                                    if (is_split_k and k > 0)
+                                        break;
+                                    const uint32_t mma_idx = sf_chunk_idx * kNumMMAsPerSFChunk + k;
+                                    const uint32_t sf_id = is_split_k ? (k_block_idx % (BLOCK_K / SHARED_BLOCK_K)) * (SHARED_BLOCK_K / kGranK) :
+                                                                        k * (UMMA_K / kGranK);
+                                    const auto runtime_instr_desc =
+                                        mma::sm100::make_runtime_instr_desc_with_sf_id(instr_desc, sf_id, sf_id);
+                                    // NOTES: K-major, so the in-atom K offset is in bytes
+                                    task_a_desc.lo = task_a_desc_base_lo + mma_idx * UMMA_A_K_BYTES / 16;
+                                    k64_b_desc.lo = task_b_desc_base_lo + mma_idx * UMMA_B_K_BYTES / 16;
+                                    if (cute::elect_one_sync()) ptx::SM100_MMA_MXF8F6F4_2x1SM_SS::fma(
+                                        k64_b_desc, task_a_desc, tmem_base + accum_stage_idx * UMMA_N,
+                                        k_block_idx > 0 or mma_idx > 0, runtime_instr_desc,
+                                        sfb_tmem_col, sfa_tmem_col);
+                                }
+                            } else {
+                                #pragma unroll
+                                for (uint32_t k = 0; k < kNumMMAsPerSFChunk; ++ k) {
+                                    const uint32_t mma_idx = sf_chunk_idx * kNumMMAsPerSFChunk + k;
+                                    const uint32_t atom_byte_offset = (mma_idx * UMMA_K_BYTES / UMMA_BLOCK_K_BYTES) * UMMA_BLOCK_K_BYTES;
+                                    const uint32_t in_atom_byte_idx = mma_idx * UMMA_K_BYTES - atom_byte_offset;
+                                    // Weights and activations share one SF granularity, so the same `sf_id`; blockwise-128
+                                    // instead picks one of the word's four per-128 bytes. A/B are swapped on `fma` (A=weight, B=act).
+                                    const uint32_t sf_id = kGranK == get_sf_gran_k(kMmaKind) ?
+                                        (kIsMXFP4 ? k * 2 : k) : (k_block_idx % kNumSFStagesPerLoad);
+                                    const auto runtime_instr_desc =
+                                        mma::sm100::make_runtime_instr_desc_with_sf_id(instr_desc, sf_id, sf_id);
+                                    a_desc.lo = mma::sm100::advance_umma_desc_lo<
+                                        cute::UMMA::Major::K, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t>(a_desc_base_lo, atom_byte_offset * LOAD_BLOCK_M, in_atom_byte_idx);
+                                    b_desc.lo = mma::sm100::advance_umma_desc_lo<
+                                        cute::UMMA::Major::K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t>(b_desc_base_lo, atom_byte_offset * LOAD_BLOCK_N, in_atom_byte_idx);
+                                    if constexpr (kIsNVFP4) {
+                                        if (cute::elect_one_sync()) ptx::SM100_MMA_MXF4NVF4_2x1SM_SS::fma(
+                                            b_desc, a_desc, tmem_base + accum_stage_idx * UMMA_N,
                                             k_block_idx > 0 or mma_idx > 0, runtime_instr_desc,
                                             sfb_tmem_col, sfa_tmem_col);
-                                    }
-                                } else {
-                                    #pragma unroll
-                                    for (uint32_t k = 0; k < kNumMMAsPerSFChunk; ++ k) {
-                                        const uint32_t mma_idx = sf_chunk_idx * kNumMMAsPerSFChunk + k;
-                                        const uint32_t atom_byte_offset = (mma_idx * UMMA_K_BYTES / UMMA_BLOCK_K_BYTES) * UMMA_BLOCK_K_BYTES;
-                                        const uint32_t in_atom_byte_idx = mma_idx * UMMA_K_BYTES - atom_byte_offset;
-                                        // Weights and activations share one SF granularity, so the same `sf_id`; blockwise-128
-                                        // instead picks one of the word's four per-128 bytes. A/B are swapped on `fma` (A=weight, B=act).
-                                        const uint32_t sf_id = kGranK == get_sf_gran_k(kMmaKind) ?
-                                            (kIsMXFP4 ? k * 2 : k) : (k_block_idx % kNumSFStagesPerLoad);
-                                        const auto runtime_instr_desc =
-                                            mma::sm100::make_runtime_instr_desc_with_sf_id(instr_desc, sf_id, sf_id);
-                                        a_desc.lo = mma::sm100::advance_umma_desc_lo<
-                                            cute::UMMA::Major::K, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t>(a_desc_base_lo, atom_byte_offset * LOAD_BLOCK_M, in_atom_byte_idx);
-                                        b_desc.lo = mma::sm100::advance_umma_desc_lo<
-                                            cute::UMMA::Major::K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t>(b_desc_base_lo, atom_byte_offset * LOAD_BLOCK_N, in_atom_byte_idx);
-                                        if constexpr (kIsNVFP4) {
-                                            ptx::SM100_MMA_MXF4NVF4_2x1SM_SS::fma(
-                                                b_desc, a_desc, tmem_base + accum_stage_idx * UMMA_N,
-                                                k_block_idx > 0 or mma_idx > 0, runtime_instr_desc,
-                                                sfb_tmem_col, sfa_tmem_col);
-                                        } else if constexpr (kIsMXFP4) {
-                                            ptx::SM100_MMA_MXF4_2x1SM_SS::fma(
-                                                b_desc, a_desc, tmem_base + accum_stage_idx * UMMA_N,
-                                                k_block_idx > 0 or mma_idx > 0, runtime_instr_desc,
-                                                sfb_tmem_col, sfa_tmem_col);
-                                        } else {
-                                            ptx::SM100_MMA_MXF8F6F4_2x1SM_SS::fma(
-                                                b_desc, a_desc, tmem_base + accum_stage_idx * UMMA_N,
-                                                k_block_idx > 0 or mma_idx > 0, runtime_instr_desc,
-                                                sfb_tmem_col, sfa_tmem_col);
-                                        }
+                                    } else if constexpr (kIsMXFP4) {
+                                        if (cute::elect_one_sync()) ptx::SM100_MMA_MXF4_2x1SM_SS::fma(
+                                            b_desc, a_desc, tmem_base + accum_stage_idx * UMMA_N,
+                                            k_block_idx > 0 or mma_idx > 0, runtime_instr_desc,
+                                            sfb_tmem_col, sfa_tmem_col);
+                                    } else {
+                                        if (cute::elect_one_sync()) ptx::SM100_MMA_MXF8F6F4_2x1SM_SS::fma(
+                                            b_desc, a_desc, tmem_base + accum_stage_idx * UMMA_N,
+                                            k_block_idx > 0 or mma_idx > 0, runtime_instr_desc,
+                                            sfb_tmem_col, sfa_tmem_col);
                                     }
                                 }
                             }
@@ -2082,7 +2065,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     }
                     if constexpr (kMainloop == MegaMoEMainloop::SM103UltraK96) {
                         if (has_k64_tail)
-                            sf_ring_slot_counter = math::ceil_div(sf_slot_counter, 3u);
+                            sf_ring_slot_counter = math::ceil_div(sf_slot_counter, 3u) % kMainloopPlan.num_ring_slots;
                     }
                 }
             }
@@ -2444,7 +2427,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     // Wait shared memory release from previous TMA store
                     // And fence `shared_storage.amax_reduction`
                     const uint32_t tma_stage_idx = s % kNumTMAStoreStages;
-                    ptx::tma_store_wait<kNumTMAStoreStages - 1>();
+                    ptx::tma_store_wait_read<kNumTMAStoreStages - 1>();
                     ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
 
                     // Blockwise-128 quantizes the L2 activations over a 128-element K group spanning both CTAs
@@ -2676,6 +2659,26 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     expert_gains[2] = {g1.x, g1.y}, expert_gains[3] = {g1.z, g1.w};
                 }
 
+                // Up to 4 atoms per store block, read the source metadata one store block ahead (wider ones would spill)
+                constexpr bool kSrcMetadataAhead = kNumAtomsPerStore <= 4;
+                // Source metadata of this warp's rows (2 per atom) of store block `s`; only the read-ahead path keeps a
+                // per-task base pointer live across the store loop
+                const auto* block_src_metadata = workspace.get_token_src_metadata_ptr(pool_m_idx);
+                const auto load_src_metadata = [&](const uint32_t& s, layout::TokenSrcMetadata (&metadata)[kNumAtomsPerStore]) {
+                    #pragma unroll
+                    for (uint32_t j = 0; j < kNumAtomsPerStore; ++ j) {
+                        const uint32_t m_idx_in_block = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M_L2 + j * ATOM_M + warp_idx_in_wg * 2 + lane_idx / 16;
+                        if (m_idx_in_block < valid_m)
+                            metadata[j] = task_info.is_shared() ?
+                                layout::TokenSrcMetadata(sym_buffer.rank_idx, pool_m_idx + m_idx_in_block, kNumTopk) :
+                                kSrcMetadataAhead ? block_src_metadata[m_idx_in_block] :
+                                                    *workspace.get_token_src_metadata_ptr(pool_m_idx + m_idx_in_block);
+                    }
+                };
+                layout::TokenSrcMetadata next_src_metadata[kNumAtomsPerStore];
+                if (kSrcMetadataAhead and num_valid_store_blocks > 0)
+                    load_src_metadata(0, next_src_metadata);
+
                 // L2 BF16 epilogue: write GEMM output to remote combine buffer via NVLink
                 #pragma unroll
                 for (uint32_t s = 0; s < kNumStoreBlocks; ++ s) {
@@ -2684,15 +2687,16 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     wait_and_prefetch_next(s, num_valid_store_blocks, raw_values);
                     auto& store_block_raw_values = raw_values[s % (kNumPrefetchStages + 1)];
 
-                    // Read the source metadata of this warp's rows (2 per atom) before the shared memory stores to overlap the latency
+                    // This store block's source metadata (read one store block ahead if enabled, then the next one's is issued)
                     layout::TokenSrcMetadata cached_src_metadata[kNumAtomsPerStore];
-                    #pragma unroll
-                    for (uint32_t j = 0; j < kNumAtomsPerStore; ++ j) {
-                        const uint32_t m_idx_in_block = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M_L2 + j * ATOM_M + warp_idx_in_wg * 2 + lane_idx / 16;
-                        if (m_idx_in_block < valid_m)
-                            cached_src_metadata[j] = task_info.is_shared() ?
-                                layout::TokenSrcMetadata(sym_buffer.rank_idx, pool_m_idx + m_idx_in_block, kNumTopk) :
-                                *workspace.get_token_src_metadata_ptr(pool_m_idx + m_idx_in_block);
+                    if constexpr (kSrcMetadataAhead) {
+                        #pragma unroll
+                        for (uint32_t j = 0; j < kNumAtomsPerStore; ++ j)
+                            cached_src_metadata[j] = next_src_metadata[j];
+                        if (s + 1 < num_valid_store_blocks)
+                            load_src_metadata(s + 1, next_src_metadata);
+                    } else {
+                        load_src_metadata(s, cached_src_metadata);
                     }
                     __syncwarp();
 
@@ -2713,20 +2717,25 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         // Store into shared memory
                         // NOTES: each lane provides its own address for stmatrix; 2 warps share a BF16 swizzle atom
                         auto& values = store_block_raw_values[i];
-                        uint32_t row = lane_idx % 8;
-                        uint32_t col = (epilogue_warp_idx % 2) * 4 + lane_idx / 8;
-                        const auto smem_ptr = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l2[epilogue_wg_idx]) +
-                            (warp_idx_in_wg / 2) * STORE_BLOCK_M_L2 * kSwizzleCDMode +
-                            i * ATOM_M * kSwizzleCDMode +
-                            row * (kNumBankGroupBytes * 8) +
-                            (col ^ row) * kNumBankGroupBytes;
-                        ptx::SM90_U32x4_STSM_T<uint32_t>::copy(
-                            math::cast_into_bf16_and_pack(values[0], values[1]),
-                            math::cast_into_bf16_and_pack(values[2], values[3]),
-                            math::cast_into_bf16_and_pack(values[4], values[5]),
-                            math::cast_into_bf16_and_pack(values[6], values[7]),
-                            smem_ptr
-                        );
+                        const auto smem_atom = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l2[epilogue_wg_idx]) +
+                            (warp_idx_in_wg / 2) * STORE_BLOCK_M_L2 * kSwizzleCDMode + i * ATOM_M * kSwizzleCDMode;
+                        const uint32_t col = (epilogue_warp_idx % 2) * 4 + lane_idx / 8;
+                        // 128B-swizzled row address
+                        const auto smem_row = [&](const uint32_t& row) { return smem_atom + row * kSwizzleCDMode + (col ^ row) * kNumBankGroupBytes; };
+                        if constexpr (kUseShuffledWeights) {
+                            // TRT rows: GMEM row `8 * i1 + i2` of each 32 is channel `4 * i2 + i1`, so this lane holds 4 consecutive channels per token
+                            #pragma unroll
+                            for (uint32_t t = 0; t < 2; ++ t) {
+                                ptx::st_shared(smem_row(lane_idx % 4 * 2 + t) + lane_idx / 4 % 2 * 8,
+                                               math::cast_into_bf16_and_pack(values[t], values[2 + t]),
+                                               math::cast_into_bf16_and_pack(values[4 + t], values[6 + t]));
+                            }
+                        } else {
+                            ptx::SM90_U32x4_STSM_T<uint32_t>::copy(
+                                math::cast_into_bf16_and_pack(values[0], values[1]), math::cast_into_bf16_and_pack(values[2], values[3]),
+                                math::cast_into_bf16_and_pack(values[4], values[5]), math::cast_into_bf16_and_pack(values[6], values[7]),
+                                smem_row(lane_idx % 8));
+                        }
                     }
 
                     // Wait shared memory ready
