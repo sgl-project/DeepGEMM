@@ -188,8 +188,13 @@ def test_mn_major_min_mn_stride() -> None:
                         sf = sf.transpose(-1, -2).contiguous().transpose(-1, -2)
                         check(sf, get_mn_major_tma_aligned_tensor(sf, min_mn_stride=min_mn_stride), mn_stride)
 
-    # Caller-laid 8-float rows with whole rows in storage come back unchanged
     sf_k = 56
+
+    # An input that is already MN-major and TMA-aligned comes back as is, whatever `min_mn_stride` asks
+    sf = torch.randn((sf_k, 4), device='cuda').T[:3]
+    assert get_mn_major_tma_aligned_tensor(sf, min_mn_stride=8).data_ptr() == sf.data_ptr()
+
+    # Caller-laid 8-float rows with whole rows in storage come back unchanged
     sf = torch.full((sf_k, 8), float('nan'), device='cuda').T[:4]
     sf[:] = torch.randn((4, sf_k), device='cuda')
     assert get_mn_major_tma_aligned_tensor(sf, min_mn_stride=8).data_ptr() == sf.data_ptr()

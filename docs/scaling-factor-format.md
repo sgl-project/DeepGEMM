@@ -74,7 +74,7 @@ deep_gemm.transform_sf_into_required_layout(
     is_sfa=None,               # bool: REQUIRED with a 3-tuple recipe; FORBIDDEN with a 2-tuple
     disable_ue8m0_cast=False,
     psum_layout=None,          # torch.Tensor: only for SFA under the PSUM layout (skips gap rows)
-    min_mn_stride=0,           # int: SM90 FP32 per-token SFs only; MN rows at least this wide, rounded up to 4
+    min_mn_stride=0,           # int: SM90 FP32 per-token SFs only; a copy gets MN rows at least this wide (rounded up to 4)
 ) -> torch.Tensor
 ```
 

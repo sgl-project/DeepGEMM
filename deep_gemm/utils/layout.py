@@ -57,7 +57,8 @@ try:
     _get_C().preprocess_sf  # probe availability
 
     def get_mn_major_tma_aligned_tensor(sf: torch.Tensor, min_mn_stride: int = 0) -> torch.Tensor:
-        """Transpose FP32 scaling factors into MN-major TMA-aligned layout, with MN rows of at least `min_mn_stride`."""
+        """Transpose FP32 scaling factors into MN-major TMA-aligned layout. A copy gets MN rows of at least
+        `min_mn_stride` (rounded up to 4); an input that is already MN-major and TMA-aligned is returned as is."""
         return _get_C().get_mn_major_tma_aligned_tensor(sf, min_mn_stride)
 
     def get_mn_major_tma_aligned_packed_ue8m0_tensor(sf: torch.Tensor, psum_layout: Optional[torch.Tensor] = None) -> torch.Tensor:
