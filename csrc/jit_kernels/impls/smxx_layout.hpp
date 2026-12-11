@@ -59,11 +59,15 @@ static std::tuple<int, int, int, int, int, torch::Tensor> preprocess_sf(const to
 }
 
 // `min_mn_stride` lets a caller ask for wider MN rows than TMA alignment needs: SM90 FP8 GEMMs load 16-byte activation
-// scale rows (M <= 4) much slower than 32-byte ones. A layout that is already TMA-aligned is returned unchanged, and so
-// is one with rows of at least `min_mn_stride` whose storage holds them. Padding written here is zero; padding a caller
-// laid out may hold anything, which only reaches output rows past `mn` that are never stored.
+// scale rows (M <= 4) much slower than 32-byte ones. It rounds up to TMA alignment. A layout that is already TMA-aligned
+// is returned unchanged, and so is one whose rows hold `mn` and `min_mn_stride` and whose storage holds every row.
+// Padding written here is zero; padding a caller laid out may hold anything, which only reaches output rows past `mn`
+// that are never stored.
 static torch::Tensor get_mn_major_tma_aligned_tensor(const torch::Tensor& sf, const int& min_mn_stride = 0) {
     const auto [dim, num_sf_batches, mn, sf_k, tma_aligned_mn, batched_sf] = preprocess_sf(sf);
+    DG_HOST_ASSERT(min_mn_stride >= 0);
+    // Rows are never narrower than TMA alignment, and a wider minimum rounds up to it
+    const auto mn_stride_floor = std::max(tma_aligned_mn, get_tma_aligned_size(min_mn_stride, static_cast<int>(sf.element_size())));
 
     // The last kernel already gives a column-major TMA aligned layout
     if ((batched_sf.stride(0) == tma_aligned_mn * sf_k or dim == 2) and batched_sf.stride(1) == 1 and batched_sf.stride(2) == tma_aligned_mn)
@@ -75,14 +79,14 @@ static torch::Tensor get_mn_major_tma_aligned_tensor(const torch::Tensor& sf, co
         const auto mn_stride = batched_sf.stride(2);
         const auto num_tma_aligned_elems = static_cast<int64_t>(16 / sf.element_size());
         const auto needed_bytes = (batched_sf.storage_offset() + num_sf_batches * sf_k * mn_stride) * static_cast<int64_t>(sf.element_size());
-        if (mn_stride >= min_mn_stride and mn_stride % num_tma_aligned_elems == 0 and batched_sf.stride(1) == 1 and
+        if (mn_stride >= mn_stride_floor and mn_stride % num_tma_aligned_elems == 0 and batched_sf.stride(1) == 1 and
             (dim == 2 or batched_sf.stride(0) == mn_stride * sf_k) and
             static_cast<int64_t>(batched_sf.storage().nbytes()) >= needed_bytes)
             return (dim == 2) ? batched_sf.squeeze(0) : batched_sf;
     }
 
     // Allocate whole padded rows (`empty_strided` would end at the last real element), so loads of the padding stay in bounds
-    const auto mn_stride = std::max(tma_aligned_mn, min_mn_stride);
+    const auto mn_stride = mn_stride_floor;
     const auto out = torch::empty({num_sf_batches, sf_k, mn_stride}, batched_sf.options()).transpose(1, 2).narrow(1, 0, mn);
 
     if (not batched_sf.is_contiguous()) {
