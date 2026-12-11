@@ -12,6 +12,7 @@ public:
     struct Args {
         int group_size;
         bool use_pdl;
+        bool copy_topk;
 
         const void* x;
         const void* topk_idx;
@@ -38,10 +39,10 @@ using namespace deep_gemm;
 
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&sm90_mega_moe_pre_dispatch_kernel<
-        {}, {}
+        {}, {}, {}
     >);
 }}
-)", args.group_size, args.use_pdl ? "true" : "false");
+)", args.group_size, args.use_pdl, args.copy_topk);
     }
 
     static void launch(const std::shared_ptr<deep_jit::cuda::Kernel>& kernel, const Args& args) {
@@ -67,7 +68,14 @@ static void sm90_mega_moe_pre_dispatch(
     DG_HOST_ASSERT(group_size == 128);
     DG_HOST_ASSERT(x.scalar_type() == torch::kBFloat16);
     DG_HOST_ASSERT(x.is_contiguous());
-    DG_HOST_ASSERT(topk_idx.scalar_type() == torch::kInt32);
+    const bool copy_topk = topk_idx.scalar_type() == torch::kInt32;
+    if (not copy_topk) {
+        // A gate may write directly to the first num_tokens rows of both routing buffers.
+        DG_HOST_ASSERT(topk_idx.scalar_type() == torch::kInt64 and
+                       topk_idx.const_data_ptr() == buf_topk_idx.const_data_ptr() and
+                       topk_weights.const_data_ptr() == buf_topk_weights.const_data_ptr() and
+                       routed_scaling_factor == 1.0f);
+    }
     DG_HOST_ASSERT(topk_weights.scalar_type() == torch::kFloat);
     DG_HOST_ASSERT(topk_idx.is_contiguous() && topk_weights.is_contiguous());
     DG_HOST_ASSERT(x.dim() == 2 && topk_idx.dim() == 2 && topk_weights.dim() == 2);
@@ -114,9 +122,10 @@ static void sm90_mega_moe_pre_dispatch(
     SM90MegaMoEPreDispatchRuntime::Args args = {
         .group_size = group_size,
         .use_pdl = use_pdl,
+        .copy_topk = copy_topk,
         .x = x.const_data_ptr(),
-        .topk_idx = topk_idx.const_data_ptr(),
-        .topk_weights = topk_weights.const_data_ptr(),
+        .topk_idx = copy_topk ? topk_idx.const_data_ptr() : nullptr,
+        .topk_weights = copy_topk ? topk_weights.const_data_ptr() : nullptr,
         .buf_x = buf_x.data_ptr(),
         .buf_x_sf = buf_x_sf.data_ptr(),
         .buf_topk_idx = buf_topk_idx.data_ptr(),

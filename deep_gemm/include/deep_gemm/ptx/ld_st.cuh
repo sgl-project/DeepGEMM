@@ -561,5 +561,19 @@ CUTLASS_DEVICE void prefetch_l1(void *ptr) {
     asm volatile("prefetch.global.L1 [%0];" :: "l"(ptr));
 }
 
+CUTLASS_DEVICE float ld_global(const float* ptr) {
+    float ret;
+    asm volatile("ld.weak.global.f32 %0, [%1];" : "=f"(ret) : "l"(ptr) : "memory");
+    return ret;
+}
+
+CUTLASS_DEVICE float4 ld_global(const float4* ptr) {
+    float4 ret;
+    asm volatile("ld.weak.global.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(ret.x), "=f"(ret.y), "=f"(ret.z), "=f"(ret.w)
+                 : "l"(ptr) : "memory");
+    return ret;
+}
+
 } // namespace deep_gemm::ptx
 #endif
