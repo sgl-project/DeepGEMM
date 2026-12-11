@@ -363,6 +363,12 @@ sm100_bf16_mega_moe_impl(void* y,
             }
         };
 
+        // Count the launched CTA pairs per locality domain, which the scheduler reads to size its L1 warmup
+        if constexpr (kNumLocalityDomains > 1) {
+            if (is_leader_cta and thread_idx == 0)
+                ptx::red_add(workspace.get_sched_cluster_count_ptr() + sm_locality_domains[ptx::get_sm_idx()], 1u);
+        }
+
         // Count experts' tokens
         read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
            atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
@@ -622,6 +628,7 @@ sm100_bf16_mega_moe_impl(void* y,
                 for (uint32_t i = 0; i < kNumDeviceLocalityDomains; ++ i) {
                     workspace.get_l1_task_count_ptr()[i] = workspace.get_l2_task_count_ptr()[i] = 0;
                     workspace.get_shared_l1_task_count_ptr()[i] = workspace.get_shared_l2_task_count_ptr()[i] = 0;
+                    workspace.get_sched_cluster_count_ptr()[i] = 0;
                 }
             }
             __syncwarp();

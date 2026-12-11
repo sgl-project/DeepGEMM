@@ -91,6 +91,7 @@ struct alignas(128) MegaMoESignals {
     uint32_t l2_task_count[kNumDeviceLocalityDomains];
     uint32_t shared_l1_task_count[kNumDeviceLocalityDomains];
     uint32_t shared_l2_task_count[kNumDeviceLocalityDomains];
+    uint32_t sched_cluster_count[kNumDeviceLocalityDomains];
 
     // Combine readiness: each launch subtracts one per peer and the peer adds one back once its L2 writes into
     // this rank are done, so a peer is ready at zero and graph replays need no reset
@@ -231,6 +232,11 @@ struct Workspace {
     CUTLASS_DEVICE
     uint32_t* get_shared_l2_task_count_ptr() const {
         return signals->shared_l2_task_count;
+    }
+
+    CUTLASS_DEVICE
+    uint32_t* get_sched_cluster_count_ptr() const {
+        return signals->sched_cluster_count;
     }
 
     CUTLASS_DEVICE
