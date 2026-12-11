@@ -1,5 +1,6 @@
 import torch
 import random
+import deep_gemm
 from deep_gemm.testing import bench_kineto, count_bytes, get_arch_major
 from deep_gemm.utils import (
     align, ceil_div, ceil_to_ue8m0,
@@ -161,10 +162,64 @@ def test_k_grouped_psum_sf_layout_kernels() -> None:
     print()
 
 
+def test_mn_major_min_mn_stride() -> None:
+    print('Testing MN-major SF layout with `min_mn_stride`:')
+
+    def check(sf, out, mn_stride):
+        # Values, the row stride, and zeroed padding rows up to `mn_stride`
+        assert torch.equal(sf, out)
+        assert out.stride()[-2:] == (1, mn_stride), f'{out.stride()=}, {mn_stride=}'
+        num_groups, sf_k = 1 if sf.dim() == 2 else sf.size(0), sf.size(-1)
+        rows = out.as_strided((num_groups, sf_k, mn_stride), (sf_k * mn_stride, mn_stride, 1))
+        assert torch.count_nonzero(rows[..., sf.size(-2):]) == 0
+
+    for num_groups in (1, 2):
+        for mn in (1, 3, 4, 5, 10):
+            for sf_k in (1, 7, 56):
+                for min_mn_stride in (0, 5, 6, 8, 16):
+                    shape = (mn, sf_k) if num_groups == 1 else (num_groups, mn, sf_k)
+                    # A non-multiple of 4 rounds up to TMA alignment (16 bytes)
+                    mn_stride = max(align(mn, 4), align(min_mn_stride, 4))
+                    # K-major input takes the transpose kernel
+                    sf = torch.randn(shape, dtype=torch.float, device='cuda')
+                    check(sf, get_mn_major_tma_aligned_tensor(sf, min_mn_stride=min_mn_stride), mn_stride)
+                    # Unaligned MN-major input takes the PyTorch copy
+                    if mn % 4:
+                        sf = sf.transpose(-1, -2).contiguous().transpose(-1, -2)
+                        check(sf, get_mn_major_tma_aligned_tensor(sf, min_mn_stride=min_mn_stride), mn_stride)
+
+    sf_k = 56
+
+    # An input that is already MN-major and TMA-aligned comes back as is, whatever `min_mn_stride` asks
+    sf = torch.randn((sf_k, 4), device='cuda').T[:3]
+    assert get_mn_major_tma_aligned_tensor(sf, min_mn_stride=8).data_ptr() == sf.data_ptr()
+
+    # Caller-laid 8-float rows with whole rows in storage come back unchanged
+    sf = torch.full((sf_k, 8), float('nan'), device='cuda').T[:4]
+    sf[:] = torch.randn((4, sf_k), device='cuda')
+    assert get_mn_major_tma_aligned_tensor(sf, min_mn_stride=8).data_ptr() == sf.data_ptr()
+
+    # Rows narrower than `mn` overlap, so they are copied into rows that hold `mn`
+    storage = torch.randn(sf_k * 8 + 8, device='cuda')
+    sf = storage.as_strided((10, sf_k), (1, 8))
+    out = get_mn_major_tma_aligned_tensor(sf, min_mn_stride=8)
+    assert out.data_ptr() != sf.data_ptr()
+    check(sf, out, 12)
+
+    # The scale transform takes the same argument on SM90 per-token FP32 scales
+    if get_arch_major() == 9:
+        x = torch.randn((3, 7168), dtype=torch.bfloat16, device='cuda')
+        _, fp32_sf = per_token_cast_to_fp8(x, use_ue8m0=False, gran_k=128)
+        check(fp32_sf, deep_gemm.transform_sf_into_required_layout(fp32_sf, 3, 7168, (1, 128), min_mn_stride=8), 8)
+    print(' > Passed')
+    print()
+
+
 if __name__ == '__main__':
     torch.manual_seed(1)
     random.seed(1)
 
     test_sf_layout_kernels()
+    test_mn_major_min_mn_stride()
     test_k_grouped_sf_layout_kernels()
     test_k_grouped_psum_sf_layout_kernels()

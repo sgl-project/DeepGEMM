@@ -161,8 +161,8 @@ std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t> dg_preprocess_sf(const T
     return {dim, ng, mn_pp, sf_k_pp, tma_mn};
 }
 
-Tensor dg_get_mn_major_tma_aligned_tensor(const Tensor& sf) {
-    return get_mn_major_tma_aligned_tensor(sf);
+Tensor dg_get_mn_major_tma_aligned_tensor(const Tensor& sf, int64_t min_mn_stride) {
+    return get_mn_major_tma_aligned_tensor(sf, static_cast<int>(min_mn_stride));
 }
 
 Tensor dg_get_mn_major_tma_aligned_packed_ue8m0_tensor(const Tensor& sf, const OptTensor& psum_layout) {
@@ -182,16 +182,18 @@ Tensor dg_transform_sf_into_required_layout(
         const Tensor& sf, int64_t mn, int64_t k,
         int64_t recipe_a, int64_t recipe_b, std::optional<int64_t> recipe_c,
         std::optional<int64_t> num_groups, std::optional<bool> is_sfa,
-        bool disable_ue8m0_cast, const OptTensor& psum_layout) {
+        bool disable_ue8m0_cast, const OptTensor& psum_layout, int64_t min_mn_stride) {
     const auto ng = to_optional_int(num_groups);
     if (recipe_c.has_value()) {
         const auto recipe = std::make_tuple(static_cast<int>(recipe_a), static_cast<int>(recipe_b), static_cast<int>(recipe_c.value()));
         return layout::transform_sf_into_required_layout(
-            sf, static_cast<int>(mn), static_cast<int>(k), recipe, ng, is_sfa, disable_ue8m0_cast, psum_layout);
+            sf, static_cast<int>(mn), static_cast<int>(k), recipe, ng, is_sfa, disable_ue8m0_cast, psum_layout,
+            static_cast<int>(min_mn_stride));
     }
     const auto recipe = std::make_tuple(static_cast<int>(recipe_a), static_cast<int>(recipe_b));
     return layout::transform_sf_into_required_layout(
-        sf, static_cast<int>(mn), static_cast<int>(k), recipe, ng, is_sfa, disable_ue8m0_cast, psum_layout);
+        sf, static_cast<int>(mn), static_cast<int>(k), recipe, ng, is_sfa, disable_ue8m0_cast, psum_layout,
+        static_cast<int>(min_mn_stride));
 }
 
 // ---------------------------------------------------------------------------
@@ -870,12 +872,12 @@ TORCH_LIBRARY(deep_gemm, m) {
 
     // Layout
     m.def("preprocess_sf(Tensor sf) -> (int, int, int, int, int)");
-    m.def("get_mn_major_tma_aligned_tensor(Tensor sf) -> Tensor");
+    m.def("get_mn_major_tma_aligned_tensor(Tensor sf, int min_mn_stride=0) -> Tensor");
     m.def("get_mn_major_tma_aligned_packed_ue8m0_tensor(Tensor sf, Tensor? psum_layout) -> Tensor");
     m.def("get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor(Tensor sf, Tensor grouped_layout, int[]? ks, "
           "int gran_k, int k_alignment, bool use_psum_layout, bool use_padded_sf_layout) -> Tensor");
     m.def("transform_sf_into_required_layout(Tensor sf, int mn, int k, int recipe_a, int recipe_b, int? recipe_c, "
-          "int? num_groups, bool? is_sfa, bool disable_ue8m0_cast, Tensor? psum_layout) -> Tensor");
+          "int? num_groups, bool? is_sfa, bool disable_ue8m0_cast, Tensor? psum_layout, int min_mn_stride=0) -> Tensor");
 
     // GEMMs
     m.def("cublaslt_gemm_nt" DG_CUBLASLT_GEMM_SCHEMA);

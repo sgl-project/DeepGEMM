@@ -10,7 +10,7 @@ namespace deep_gemm {
 template <uint32_t kNumThreads, uint32_t BLOCK_MN, uint32_t SF_K, uint32_t BLOCK_SF_K,
           uint32_t PADDED_SF_K = SF_K + (1 - (SF_K % 2))>
 CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 4)
-void transpose_fp32(const float* sf, float* out, const uint32_t mn) {
+void transpose_fp32(const float* sf, float* out, const uint32_t mn, const uint32_t out_mn_stride) {
     typedef typename utils::Vectorized<sizeof(float) * SF_K>::vec_t in_vec_t;
     constexpr static uint32_t kNumElemsPerVec = sizeof(in_vec_t) / sizeof(float);
     constexpr static uint32_t kSmemSFK = SF_K < BLOCK_SF_K ? PADDED_SF_K : BLOCK_SF_K + 1;
@@ -18,18 +18,16 @@ void transpose_fp32(const float* sf, float* out, const uint32_t mn) {
 
     // Shapes and strides
     extern __shared__ float smem_buffer[];
-    constexpr auto kNumTMAAlignedElems = static_cast<uint32_t>(16 / sizeof(float));
     const auto num_mn_blocks = math::ceil_div(mn, BLOCK_MN);
     const auto block_mn_idx = SF_K < BLOCK_SF_K ? blockIdx.x : blockIdx.x % num_mn_blocks;
     const auto block_sf_k_idx = SF_K < BLOCK_SF_K ? 0u : blockIdx.x / num_mn_blocks;
     const auto block_sf_k_start = block_sf_k_idx * BLOCK_SF_K;
     const auto in_block_mn = min(BLOCK_MN, mn - block_mn_idx * BLOCK_MN);
     const auto in_block_sf_k = SF_K < BLOCK_SF_K ? SF_K : min(BLOCK_SF_K, SF_K - block_sf_k_start);
-    const auto tma_aligned_mn = math::align<uint32_t>(mn, kNumTMAAlignedElems);
 
     // Shift into the block
     sf = sf + static_cast<uint64_t>(blockIdx.y) * mn * SF_K;
-    out = out + static_cast<uint64_t>(blockIdx.y) * tma_aligned_mn * SF_K;
+    out = out + static_cast<uint64_t>(blockIdx.y) * out_mn_stride * SF_K;
     const auto local_sf = sf + static_cast<uint64_t>(block_mn_idx) * BLOCK_MN * SF_K + block_sf_k_start;
 
     // Wait for primary kernel completion
@@ -61,13 +59,15 @@ void transpose_fp32(const float* sf, float* out, const uint32_t mn) {
     }
     __syncthreads();
 
-    // Store
+    // Store, the last MN block also writes zeros into the padding up to `out_mn_stride`
+    const auto out_block_mn = block_mn_idx == num_mn_blocks - 1 ? out_mn_stride - block_mn_idx * BLOCK_MN : in_block_mn;
     #pragma unroll
-    for (uint32_t i = threadIdx.x; i < in_block_mn * in_block_sf_k; i += kNumThreads) {
-        const auto& sf_k_idx = i / in_block_mn, mn_idx = i % in_block_mn;
+    for (uint32_t i = threadIdx.x; i < out_block_mn * in_block_sf_k; i += kNumThreads) {
+        const auto& sf_k_idx = i / out_block_mn, mn_idx = i % out_block_mn;
         const auto& global_mn_idx = block_mn_idx * BLOCK_MN + mn_idx;
         const auto& global_sf_k_idx = block_sf_k_start + sf_k_idx;
-        out[global_sf_k_idx * tma_aligned_mn + global_mn_idx] = ptx::ld_shared(smem_buffer + mn_idx * kSmemSFK + sf_k_idx);
+        out[global_sf_k_idx * out_mn_stride + global_mn_idx] =
+            mn_idx < in_block_mn ? ptx::ld_shared(smem_buffer + mn_idx * kSmemSFK + sf_k_idx) : 0.0f;
     }
 }
 

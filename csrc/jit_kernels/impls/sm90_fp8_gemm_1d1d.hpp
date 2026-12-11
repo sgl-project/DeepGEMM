@@ -111,7 +111,8 @@ static void sm90_fp8_gemm_1d1d(const torch::Tensor& a, const torch::Tensor& sfa,
                                               config.layout.block_k, k, 1,
                                               config.storage_config.swizzle_b_mode);
     const auto tensor_map_sfa = make_tma_sf_desc(cute::UMMA::Major::MN, sfa, m, k,
-                                                 config.layout.block_m, config.layout.block_k, 1, 0);
+                                                 config.layout.block_m, config.layout.block_k, 1, 0, 0, false, 1,
+                                                 static_cast<int>(sfa.stride(-1)));
     const auto tensor_map_sfb = make_tma_sf_desc(cute::UMMA::Major::MN, sfb, n, k,
                                                  config.layout.block_n, config.layout.block_k, 1, 0);
     const auto tensor_map_cd = make_tma_cd_desc(d, m, n,

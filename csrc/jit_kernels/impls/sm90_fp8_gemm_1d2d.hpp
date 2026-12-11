@@ -127,8 +127,12 @@ static void sm90_fp8_gemm_1d2d(const torch::Tensor& a, const torch::Tensor& sfa,
                                                config.storage_config.store_block_n,
                                                static_cast<int>(d.stride(-2)), 1,
                                                config.storage_config.swizzle_cd_mode);
-    const auto tensor_map_sfa = make_tma_sf_desc(cute::UMMA::Major::MN, sfa, m, k,
-                                                 config.layout.block_m, sf_granularity, 1, 0, 0, false, config.layout.block_k / sf_granularity);
+    // TMA loads SFA rows with a 16-byte extent (M <= 4) much slower than wider ones, so when the scales come with
+    // zeroed padding rows (`get_mn_major_tma_aligned_tensor` with `min_mn_stride`), the extent covers them
+    const int sfa_mn = m <= 4 and sfa.stride(-1) >= 8 ? 8 : m;
+    const auto tensor_map_sfa = make_tma_sf_desc(cute::UMMA::Major::MN, sfa, sfa_mn, k,
+                                                 config.layout.block_m, sf_granularity, 1, 0, 0, false, config.layout.block_k / sf_granularity,
+                                                 static_cast<int>(sfa.stride(-1)));
 
     // Compile and launch
     SM90FP8Gemm1D2DRuntime::compile_and_launch("sm90_fp8_gemm_1d2d", {
