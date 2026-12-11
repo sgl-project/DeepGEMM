@@ -1883,6 +1883,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         empty_barrier_arrive_stage(s2, k_block_idx + 2u == num_k_blocks - 1u);
                     }
                     // Start K=64 tail on the next unused K=96 SF slot to avoid WAR hazard with Pair 3
+                    // `take_slot` does not wrap a counter that starts out of range: each ring slot must hold 3 base slots
+                    DG_STATIC_ASSERT(kMainloopPlan.num_base_sf_slots == 3u * kMainloopPlan.num_ring_slots,
+                                     "The K=64 tail maps each K=96 ring slot to 3 base SF slots");
                     sf_slot_counter = sf_ring_slot_counter * 3u;
                 } else if constexpr (kMainloop == MegaMoEMainloop::SM107K128) {
                     // SM107 K=128 FP4 mainloop: 2 MMAs per BLOCK_K=256 stage (no cross-stage grouping, no `Default` tail).
@@ -2649,7 +2652,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     expert_gains[2] = {g1.x, g1.y}, expert_gains[3] = {g1.z, g1.w};
                 }
 
-                // Source metadata of this warp's rows (2 per atom) of store block `s`, from a per-task base pointer
+                // Up to 4 atoms per store block, read the source metadata one store block ahead (wider ones would spill)
+                constexpr bool kSrcMetadataAhead = kNumAtomsPerStore <= 4;
+                // Source metadata of this warp's rows (2 per atom) of store block `s`; only the read-ahead path keeps a
+                // per-task base pointer live across the store loop
                 const auto* block_src_metadata = workspace.get_token_src_metadata_ptr(pool_m_idx);
                 const auto load_src_metadata = [&](const uint32_t& s, layout::TokenSrcMetadata (&metadata)[kNumAtomsPerStore]) {
                     #pragma unroll
@@ -2658,11 +2664,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         if (m_idx_in_block < valid_m)
                             metadata[j] = task_info.is_shared() ?
                                 layout::TokenSrcMetadata(sym_buffer.rank_idx, pool_m_idx + m_idx_in_block, kNumTopk) :
-                                block_src_metadata[m_idx_in_block];
+                                kSrcMetadataAhead ? block_src_metadata[m_idx_in_block] :
+                                                    *workspace.get_token_src_metadata_ptr(pool_m_idx + m_idx_in_block);
                     }
                 };
-                // Up to 4 atoms per store block, read the source metadata one store block ahead (wider ones would spill)
-                constexpr bool kSrcMetadataAhead = kNumAtomsPerStore <= 4;
                 layout::TokenSrcMetadata next_src_metadata[kNumAtomsPerStore];
                 if (kSrcMetadataAhead and num_valid_store_blocks > 0)
                     load_src_metadata(0, next_src_metadata);
