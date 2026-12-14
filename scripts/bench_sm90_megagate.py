@@ -142,7 +142,8 @@ def validate_staging(actual, reference, x, weight, bias, image_bias, image_mask,
         # Keep the API-test ranking and existing staging-weight tolerances.
         rows = (~same).nonzero().flatten()
         scores = torch.nn.functional.softplus(x[rows].double() @ weight.double().T).sqrt()
-        ranking = scores + torch.where(image_mask[rows, None], image_bias, bias).double()
+        ranking_bias = bias if image_bias is None else torch.where(image_mask[rows, None], image_bias, bias)
+        ranking = scores + ranking_bias.double()
         topk = ids.shape[1]
         top_values = ranking.topk(topk, dim=1).values
         for selected_ids, selected_weights in ((ids[rows], weights[rows]),
@@ -195,7 +196,8 @@ def sm90_megamoe_handoff(mega_moe, moe, x, input_ids, capacity, breakdown=False)
         deep_gemm.bf16_mega_gate(
             x, moe.gate.weight, topk, False, 0, moe.routed_scaling_factor, 0, "sqrtsoftplus",
             bias=moe.gate.e_score_correction_bias, image_bias=moe.gate.e_score_correction_bias_vl,
-            image_token_mask=mask, out=outputs, **kwargs,
+            image_token_mask=mask if moe.gate.e_score_correction_bias_vl is not None else None,
+            out=outputs, **kwargs,
         )
 
     def mega_gate():
@@ -361,6 +363,8 @@ def revision(path):
 
 
 def tensor_sha256(tensor):
+    if tensor is None:
+        return None
     raw = tensor.detach().contiguous().view(torch.uint8).cpu().numpy().tobytes()
     return hashlib.sha256(raw).hexdigest()
 
@@ -373,6 +377,8 @@ def main():
     parser.add_argument("--hidden", type=int, default=5120)
     parser.add_argument("--experts", type=int, default=384)
     parser.add_argument("--topk", type=int, default=6)
+    parser.add_argument("--route-mode", choices=("vision", "text"), default="vision",
+                        help="Use the target vision router or the draft text-only router")
     parser.add_argument("--repetitions", type=int, default=32)
     parser.add_argument("--rounds", type=int, default=24)
     parser.add_argument("--warmup-seconds", type=float, default=5,
@@ -455,13 +461,15 @@ def main():
     torch.set_default_dtype(torch.bfloat16)
     try:
         with torch.device("cuda"):
-            gate = MoEGate(config, quant_config=None, is_deepseek_v4=True, vl_correction_bias=True)
+            gate = MoEGate(config, quant_config=None, is_deepseek_v4=True,
+                           vl_correction_bias=args.route_mode == "vision")
     finally:
         torch.set_default_dtype(original_dtype)
     gate.weight.normal_()
     bias = gate.e_score_correction_bias
     bias.normal_(std=0.1)
-    gate.e_score_correction_bias_vl.normal_(std=0.12)
+    if gate.e_score_correction_bias_vl is not None:
+        gate.e_score_correction_bias_vl.normal_(std=0.12)
     scale = 1.5
     topk = TopK(args.topk, layer_id=0, scoring_func="sqrtsoftplus", renormalize=True,
                 correction_bias=bias, sqrtsoftplus_log1p=True, output_format=TopKOutputFormat.STANDARD,
@@ -479,7 +487,8 @@ def main():
                                sglang_revision=revision(sources[0].parent),
                                sglang_sha256={str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources},
                                hidden=args.hidden, experts=args.experts, topk=args.topk, seed=20261124,
-                               sglang_baseline="single-rank _run_mega_routed fallback + vision_topk + SM90 pre-dispatch",
+                               sglang_baseline=f"single-rank _run_mega_routed fallback + {args.route_mode} router + SM90 pre-dispatch",
+                               route_mode=args.route_mode,
                                handoff="megamoe-sm90", handoff_capacity=None if args.per_shape_capacity else capacity,
                                routed_scaling_factor=scale,
                                sglang_router_logits_dtype="float32",
@@ -537,7 +546,8 @@ def main():
                 parser.error(f"--kernel-profile-cta outside grid [0, {grid}) for {tokens} tokens")
         x = (torch.randn(tokens, args.hidden, device="cuda") / math.sqrt(args.hidden)).bfloat16()
         input_ids = torch.full((tokens,), 3, device="cuda", dtype=torch.int64)
-        input_ids[1::2] = config.image_token_id
+        if args.route_mode == "vision":
+            input_ids[1::2] = config.image_token_id
         with (
             get_exec().moe.override(ep_dispatch_algorithm=None),
             sm90_megamoe_handoff(mega_moe, moe, x, input_ids, case_capacity,
@@ -553,7 +563,8 @@ def main():
                 runs = dict(sglang=sglang_gate, mega=mega_gate)
             elif args.scope == "both":
                 runs = dict(runs, mega_gate=mega_gate, sglang_gate=sglang_gate)
-            entry = dict(tokens=tokens, image_tokens=tokens // 2, validation=validation, config=launch,
+            entry = dict(tokens=tokens, image_tokens=tokens // 2 if args.route_mode == "vision" else 0,
+                         validation=validation, config=launch,
                          row_expert_set_agreement=validation["mega"]["row_expert_set_agreement"],
                          handoff_capacity=case_capacity,
                          x_sha256=tensor_sha256(x), input_ids_sha256=tensor_sha256(input_ids))

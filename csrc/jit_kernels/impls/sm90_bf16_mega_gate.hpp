@@ -34,38 +34,44 @@ static SM90BF16MegaGateConfig get_sm90_bf16_mega_gate_config(
     const int aligned_experts = align(num_routed_experts, kAlignment);
     const bool is_v41_flash_gate = hidden == 5120 and num_routed_experts == 384;
     const bool deterministic = heuristics_runtime->get_deterministic_algorithms();
-    // num_sms is the caller's SM budget, not the smaller value reported for a launch.
-    const bool persistent = is_v41_flash_gate and not deterministic and num_sms >= 128;
     constexpr int kMinTokenTile = layout::mega_gate::kNumMinBlockTokens;
+    using Registers = layout::mega_gate::Sm90RegisterBudget;
+    constexpr int kWarpgroupThreads = Registers::kWarpgroupThreads;
+    constexpr int kDecodeRouterGroups =
+        (Registers::kRegistersPerSm / kWarpgroupThreads - Registers::kMma - Registers::kTma) / Registers::kRouter;
+    constexpr int kDecodeThreads = (2 + kDecodeRouterGroups) * kWarpgroupThreads;
+    const auto select_split_k = [&](const int expert_groups, const int max_splits) {
+        int selected = 1;
+        for (int split = 1; split <= max_splits; split *= 2) {
+            const int producers = expert_groups * split;
+            if (hidden % (kBlockK * split) == 0 and producers <= num_sms and
+                producers < static_cast<int>(layout::mega_gate::kSm90NumMaxLogicalCtas))
+                selected = split;
+        }
+        return selected;
+    };
+    const int decode_expert_groups = aligned_experts / kMmaM;
+    int decode_splits = select_split_k(decode_expert_groups, 8);
+    int max_decode_tile = kMinTokenTile;
+    while (max_decode_tile * 2 <= static_cast<int>(Registers::kMaxMmaN) and
+           max_decode_tile + Registers::kMmaOperandRegisters <= Registers::entry(kDecodeThreads) and
+           max_decode_tile <= static_cast<int>(Registers::kMma))
+        max_decode_tile *= 2;
+    const int decode_workers = std::max(1, num_sms / (decode_expert_groups * decode_splits));
+    int decode_tile = align(ceil_div(num_tokens, decode_workers), kMinTokenTile);
+    // Admit aligned small projections by their register, K-partition and SM
+    // budgets. Draft expert counts need the same swapped pipeline as target routing.
+    const bool can_persist = not deterministic and num_sms >= 128 and
+        hidden % (2 * kBlockK) == 0 and num_routed_experts == aligned_experts and
+        decode_expert_groups * decode_splits <= num_sms and
+        decode_expert_groups * decode_splits < static_cast<int>(layout::mega_gate::kSm90NumMaxLogicalCtas);
+    bool swap_operands = can_persist and decode_tile <= max_decode_tile;
+    // Keep the existing prefill family; other shapes enter only when every
+    // swapped token tile fits one worker iteration.
+    const bool persistent = can_persist and (is_v41_flash_gate or swap_operands);
     int block_tokens, block_experts, num_threads, num_ctas;
     int num_split_k = 1, cluster_ctas = 1, stages_per_merge = 1;
-    bool swap_operands = false;
     if (persistent) {
-        using Registers = layout::mega_gate::Sm90RegisterBudget;
-        constexpr int kWarpgroupThreads = Registers::kWarpgroupThreads; // 128
-        constexpr int kDecodeRouterGroups =
-            (Registers::kRegistersPerSm / kWarpgroupThreads - Registers::kMma - Registers::kTma) / Registers::kRouter; // 2
-        constexpr int kDecodeThreads = (2 + kDecodeRouterGroups) * kWarpgroupThreads; // 512
-        const auto select_split_k = [&](const int expert_groups, const int max_splits) {
-            int selected = 1;
-            for (int split = 1; split <= max_splits; split *= 2) {
-                const int producers = expert_groups * split;
-                if (hidden % (kBlockK * split) == 0 and producers <= num_sms and
-                    producers < static_cast<int>(layout::mega_gate::kSm90NumMaxLogicalCtas))
-                    selected = split;
-            }
-            return selected;
-        };
-        int decode_splits = select_split_k(aligned_experts / kMmaM, 8);
-        int max_decode_tile = kMinTokenTile;
-        while (max_decode_tile * 2 <= static_cast<int>(Registers::kMaxMmaN) and
-               max_decode_tile + Registers::kMmaOperandRegisters <= Registers::entry(kDecodeThreads) and
-               max_decode_tile <= static_cast<int>(Registers::kMma))
-            max_decode_tile *= 2;
-        const int decode_workers = num_sms / (aligned_experts / kMmaM * decode_splits);
-        int decode_tile = align(ceil_div(num_tokens, decode_workers), kMinTokenTile);
-        // Keep swapped experts on M64 and fit all token tiles in one worker iteration.
-        swap_operands = decode_tile <= max_decode_tile;
         if (swap_operands) {
             // Trade worker count for a shorter K reduction only while the
             // enlarged swapped tile still fits the register and SM budgets.

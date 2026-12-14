@@ -10,8 +10,7 @@ def available():
     return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
 
 
-def fixture(tokens, shared=False, topk=6):
-    hidden, experts = 5120, 384
+def fixture(tokens, shared=False, topk=6, *, hidden=5120, experts=384):
     capacity = math.ceil(max(1, tokens) / 128) * 128 + 128
     x = (torch.randn(tokens, hidden, device="cuda") / math.sqrt(hidden)).bfloat16()
     w = torch.randn(experts, hidden, device="cuda", dtype=torch.bfloat16)
@@ -219,6 +218,44 @@ def test_sm90_gate_pre_dispatch_pdl():
         deep_gemm.set_pdl(previous)
 
 
+@torch.no_grad()
+def test_sm90_gate_draft_pre_dispatch_graphs():
+    if not available() or deep_gemm.get_num_sms() < 128:
+        return
+    torch.manual_seed(920)
+    for hidden, experts, topk, counts in (
+        (5120, 128, 3, (16, 32, 64, 75, 80, 128)),
+        (4096, 256, 8, (80,)),
+        (5120, 512, 4, (80,)),
+    ):
+        for tokens in counts:
+            config = deep_gemm.get_bf16_mega_gate_config(tokens, hidden, experts, topk)
+            assert config["persistent"] and config["swap_operands"]
+            assert config["num_ctas"] <= deep_gemm.get_num_sms()
+            args, kwargs, buffers = fixture(tokens, topk=topk, hidden=hidden, experts=experts)
+            kwargs.update(image_bias=None, image_token_mask=None)
+            actual, expected = buffers(), buffers()
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                run(args, kwargs, actual, True)
+            stream.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                run(args, kwargs, actual, True)
+                run(args, kwargs, actual, True)
+            for valid in (tokens, tokens // 2, 0):
+                args[0].normal_().mul_(1 / math.sqrt(hidden))
+                kwargs["mask"].copy_(torch.arange(tokens, device="cuda") < valid)
+                args[0][~kwargs["mask"]] = float("nan")
+                stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(stream):
+                    graph.replay()
+                stream.synchronize()
+                run(args, kwargs, expected, False)
+                check(actual, expected, tokens, args, kwargs)
+
+
 if __name__ == "__main__":
     test_sm90_gate_pre_dispatch()
     test_sm90_gate_pre_dispatch_graphs()
@@ -226,4 +263,5 @@ if __name__ == "__main__":
     test_sm90_gate_pre_dispatch_quantization_bits()
     test_sm90_gate_pre_dispatch_scoring()
     test_sm90_gate_pre_dispatch_pdl()
+    test_sm90_gate_draft_pre_dispatch_graphs()
     print("SM90 pre-dispatch contract and graph checks passed", flush=True)
