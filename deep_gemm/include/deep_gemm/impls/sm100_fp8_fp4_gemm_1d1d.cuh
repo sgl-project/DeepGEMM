@@ -35,7 +35,7 @@ template <cute::UMMA::Major kMajorA, cute::UMMA::Major kMajorB,
           GemmType kGemmType, bool kWithAccumulation,
           typename a_dtype_t, typename b_dtype_t, typename cd_dtype_t,
           typename epilogue_operator_t, bool kUsePaddedSFLayout = true,
-          uint32_t kNum1DBlocksPerGroup = 0>
+          uint32_t kNum1DBlocksPerGroup = 0, bool kEvictFirstD = false>
 CUTLASS_GLOBAL void __launch_bounds__(kNumNonEpilogueThreads + kNumEpilogueThreads, 1)
 sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
                              uint32_t shape_m, uint32_t shape_n, uint32_t shape_k,
@@ -560,7 +560,7 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
                     BLOCK_M, BLOCK_N, STORE_BLOCK_M, STORE_BLOCK_N,
                     kSwizzleCDMode, kNumTMAStoreStages, kNumUMMAStoreThreads,
                     kNumOverlappedTmemCols,
-                    kGemmType, kWithAccumulation>
+                    kGemmType, kWithAccumulation, kEvictFirstD>
                 (smem, tma_stage_idx, tmem_base_addr,
                  base_m_idx, base_n_idx, scheduler.current_group_idx,
                  is_empty_group,
@@ -576,7 +576,7 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
                     BLOCK_M, BLOCK_N, STORE_BLOCK_M, STORE_BLOCK_N,
                     kSwizzleCDMode, kNumTMAStoreStages, kNumUMMAStoreThreads,
                     kNumOverlappedTmemCols,
-                    kGemmType, kWithAccumulation>
+                    kGemmType, kWithAccumulation, kEvictFirstD>
                 (smem, tma_stage_idx, tmem_base_addr,
                  base_m_idx, base_n_idx, scheduler.current_group_idx,
                  is_empty_group,

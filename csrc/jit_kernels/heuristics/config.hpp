@@ -102,6 +102,7 @@ struct Layout {
     int block_m, block_n, block_k;
     int cluster_m, cluster_n;
     int num_1d_blocks_per_group = 0;  // Zero selects the scheduler's default raster order.
+    bool evict_first_d = false;       // Stream write-only D stores with EVICT_FIRST when D exceeds L2.
 
     int get_cluster_size() const {
         return cluster_m * cluster_n;
@@ -113,6 +114,8 @@ struct Layout {
            << ", cluster_m=" << layout.cluster_m << ", cluster_n=" << layout.cluster_n;
         if (layout.num_1d_blocks_per_group)
             os << ", num_1d_blocks_per_group=" << layout.num_1d_blocks_per_group;
+        if (layout.evict_first_d)
+            os << ", evict_first_d=1";
         os << ")";
         return os;
     }
@@ -195,6 +198,7 @@ struct LayoutInfo {
     int64_t num_cycles;
     Layout layout;
     int num_effective_m_blocks = 0;
+    int64_t padded_area = 0;
 
     friend std::ostream& operator << (std::ostream& os, const LayoutInfo& config) {
         os << "LayoutInfo("
