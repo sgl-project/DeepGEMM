@@ -203,20 +203,28 @@ struct SM100ArchSpec {
                              candidates.end());
         }
 
-        // For B300 MXFP8 QKV, the 256x128 tile ties 128x256 on wave count.
-        // Multicast A with a short raster group wins at sustained power on 148 SMs.
-        const bool prefer_qkv = desc.m == 4096 and desc.n == 33024 and desc.k == 7168 and
+        // B300 MXFP8 QKV: both tile orientations tie on waves. At M=8192
+        // multicast B over a wider group; the smaller shapes favor multicast A.
+        const bool prefer_qkv = (desc.m == 2048 or desc.m == 4096 or desc.m == 8192) and
+            desc.n == 33024 and desc.k == 7168 and
             desc.gemm_type == GemmType::Normal and desc.kernel_type == KernelType::Kernel1D1D and
             desc.a_dtype == torch::kFloat8_e4m3fn and desc.b_dtype == torch::kFloat8_e4m3fn and
             desc.cd_dtype == torch::kBFloat16 and not desc.with_accumulation and desc.max_gran_k == 32 and
             desc.major_a == cute::UMMA::Major::K and desc.major_b == cute::UMMA::Major::K and
             desc.num_sms == 148 and desc.tc_util == 100 and jit->device.get_num_sms() == 148 and
-            jit->device.get_arch_pair() == std::make_pair(10, 3) and
-            128 % heuristics_runtime->get_block_n_multiple_of() == 0;
+            jit->device.get_arch_pair() == std::make_pair(10, 3);
         if (prefer_qkv) {
             for (auto layout : candidates) {
-                if (layout.swap_ab and layout.block_m == 256 and layout.block_n == 128 and layout.cluster_n == 2) {
-                    layout.num_1d_blocks_per_group = 2;
+                if (desc.m == 8192 and not layout.swap_ab and layout.cluster_m == 2 and
+                    layout.block_m == 128 and layout.block_n == 256 and
+                    128 % heuristics_runtime->get_block_m_multiple_of() == 0) {
+                    layout.num_1d_blocks_per_group = 32;
+                    return {layout};
+                }
+                if (desc.m != 8192 and layout.swap_ab and layout.cluster_n == 2 and
+                    layout.block_m == 256 and layout.block_n == 128 and
+                    128 % heuristics_runtime->get_block_n_multiple_of() == 0) {
+                    layout.num_1d_blocks_per_group = desc.m == 2048 ? 8 : 2;
                     return {layout};
                 }
             }
