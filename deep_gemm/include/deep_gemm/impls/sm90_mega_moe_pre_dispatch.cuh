@@ -9,7 +9,7 @@
 
 namespace deep_gemm {
 
-template <uint32_t kGroupSize, bool kUsePDL>
+template <uint32_t kGroupSize, bool kUsePDL, bool kCopyTopk>
 __launch_bounds__(1024, 2)
 __global__ void sm90_mega_moe_pre_dispatch_kernel(
     const __nv_bfloat16* __restrict__ x,
@@ -81,10 +81,12 @@ __global__ void sm90_mega_moe_pre_dispatch_kernel(
             buf_x_sf[off] = raw_scale;
         }
 
-        if (tid < top_k) {
-            const uint32_t off = token_id * top_k + tid;
-            buf_topk_idx[off] = static_cast<int64_t>(topk_idx[off]);
-            buf_topk_weights[off] = topk_weights[off] * routed_scaling_factor;
+        if constexpr (kCopyTopk) {
+            if (tid < top_k) {
+                const uint32_t off = token_id * top_k + tid;
+                buf_topk_idx[off] = static_cast<int64_t>(topk_idx[off]);
+                buf_topk_weights[off] = topk_weights[off] * routed_scaling_factor;
+            }
         }
     } else {
         const uint32_t copy_bid = bid - num_tokens;

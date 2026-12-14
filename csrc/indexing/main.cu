@@ -31,6 +31,7 @@
 #include <deep_gemm/impls/sm100_bf16_mega_moe_inference.cuh>
 #include <deep_gemm/impls/sm100_bf16_mega_gate.cuh>
 #include <deep_gemm/impls/sm100_mega_mhc_inference.cuh>
+#include <deep_gemm/impls/sm90_bf16_mega_gate.cuh>
 
 using namespace deep_gemm;
 
