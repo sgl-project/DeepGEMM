@@ -719,14 +719,21 @@ void dg_mega_mhc(const Tensor& x, const Tensor& residual, const OptTensor& shift
                  const Tensor& new_post_mix, const Tensor& new_comb_res_mix,
                  const OptTensor& y_bf16, const OptTensor& y_fp8, const OptTensor& y_gemm_sf,
                  const OptTensor& y_routed_sf, const OptTensor& y_shared_sf, int64_t shared_sf_block_m) {
-    DG_HOST_ASSERT(shifted_prev_mix.has_value() and new_prev_mix.has_value() and "Mega mHC supports Shifted mode only");
     mega_mhc::mega_mhc(
-        x, residual, shifted_prev_mix.value(), post_mix, comb_res_mix, fn, mix_scales, mix_bases,
+        x, residual, shifted_prev_mix, post_mix, comb_res_mix, fn, mix_scales, mix_bases,
         static_cast<int>(hc_mult), static_cast<float>(hc_norm_eps), static_cast<float>(hc_pre_eps),
         static_cast<float>(hc_post_scale), static_cast<float>(sinkhorn_eps), static_cast<int>(num_sinkhorn_iters),
         rmsnorm_weight, static_cast<float>(rmsnorm_eps), static_cast<float>(rmsnorm_scale),
-        new_residual, new_prev_mix.value(), new_post_mix, new_comb_res_mix,
+        new_residual, new_prev_mix, new_post_mix, new_comb_res_mix,
         y_bf16, y_fp8, y_gemm_sf, y_routed_sf, y_shared_sf, static_cast<int>(shared_sf_block_m));
+}
+
+c10::Dict<std::string, int64_t> dg_get_bf16_mega_gate_config(int64_t tokens, int64_t hidden,
+                                                          int64_t experts, int64_t topk) {
+    c10::Dict<std::string, int64_t> result;
+    for (const auto& [key, value] : mega_gate::get_bf16_mega_gate_config(tokens, hidden, experts, topk))
+        result.insert(key, value);
+    return result;
 }
 
 std::tuple<Tensor, Tensor> dg_bf16_mega_gate(const Tensor& x, const Tensor& weight, int64_t num_topk,
@@ -738,16 +745,21 @@ std::tuple<Tensor, Tensor> dg_bf16_mega_gate(const Tensor& x, const Tensor& weig
                                              const OptTensor& fix_routing_mask, const OptTensor& to_physical_map,
                                              const OptTensor& logical_count, const OptTensor& unmapped_topk_idx,
                                              const OptTensor& force_random,
-                                             const OptTensor& out_idx, const OptTensor& out_weights) {
+                                             const OptTensor& out_idx, const OptTensor& out_weights,
+                                             const OptTensor& pre_dispatch_x, const OptTensor& pre_dispatch_sf) {
     DG_HOST_ASSERT(out_idx.has_value() == out_weights.has_value());
     std::optional<std::tuple<Tensor, Tensor>> out;
     if (out_idx.has_value())
         out = std::make_tuple(out_idx.value(), out_weights.value());
+    DG_HOST_ASSERT(pre_dispatch_x.has_value() == pre_dispatch_sf.has_value());
+    std::optional<std::tuple<Tensor, Tensor>> pre_dispatch;
+    if (pre_dispatch_x.has_value())
+        pre_dispatch = std::make_tuple(*pre_dispatch_x, *pre_dispatch_sf);
     return mega_gate::bf16_mega_gate(
         x, weight, static_cast<int>(num_topk), use_shared_as_routed, static_cast<int>(num_shared_experts),
         static_cast<float>(routed_scaling_factor), static_cast<int>(ep_rank), scoring_func,
         mask, bias, image_bias, image_token_mask, fix_routing_mask, to_physical_map,
-        logical_count, unmapped_topk_idx, force_random, out);
+        logical_count, unmapped_topk_idx, force_random, out, pre_dispatch);
 }
 
 }  // namespace
@@ -828,6 +840,7 @@ void dg_sm90_mxfp4_mega_moe(
 #define DG_SM90_SYMM_BUFFER_ARGS "int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, bool use_fp8_dispatch, str activation"
 
 TORCH_LIBRARY(deep_gemm, m) {
+    m.def("get_bf16_mega_gate_config(int num_tokens, int hidden, int num_routed_experts, int num_topk) -> Dict(str, int)", &dg_get_bf16_mega_gate_config);
     // Runtime and config (catch-all: no tensor arguments to dispatch on)
     m.def("init(str library_root_path, str cuda_home) -> ()", &dg_init);
     m.def("shutdown() -> ()", &dg_shutdown);
@@ -1011,7 +1024,7 @@ TORCH_LIBRARY(deep_gemm, m) {
     m.def("bf16_mega_gate(Tensor x, Tensor weight, int num_topk, bool use_shared_as_routed, int num_shared_experts, "
           "float routed_scaling_factor, int ep_rank, str scoring_func, Tensor? mask, Tensor? bias, Tensor? image_bias, "
           "Tensor? image_token_mask, Tensor? fix_routing_mask, Tensor? to_physical_map, Tensor? logical_count, "
-          "Tensor(a!)? unmapped_topk_idx, Tensor? force_random, Tensor(b!)? out_idx, Tensor(c!)? out_weights) -> (Tensor, Tensor)");
+          "Tensor(a!)? unmapped_topk_idx, Tensor? force_random, Tensor(b!)? out_idx, Tensor(c!)? out_weights, Tensor(d!)? pre_dispatch_x, Tensor(e!)? pre_dispatch_sf) -> (Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(deep_gemm, CUDA, m) {

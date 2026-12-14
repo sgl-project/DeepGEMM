@@ -1,8 +1,8 @@
 #pragma once
-#include <deep_gemm/layout/mega_mhc.cuh>
+#include <deep_gemm/layout/sm90_mega_mhc_common.cuh>
 
 namespace deep_gemm::layout::sm90_mega_mhc {
-using namespace deep_gemm::layout::mega_mhc;
+using namespace deep_gemm::layout::sm90_mega_mhc_common;
 // Three IO stages leave space for the four-stage shared A ring on Hopper.
 static constexpr uint32_t kNumIOStages = 3;
 struct SharedStorage {
@@ -23,8 +23,12 @@ struct SharedStorage {
     // Post workers own independent partials reduced before the Mix/Norm barrier arrivals.
     alignas(kSwizzleMode) float hc_norm_sqr_sums[2][BLOCK_M];
     alignas(kSwizzleMode) float x1_sqr_sums[2][BLOCK_M];
-    // Cooperative decode Mix reduces four warp partials through this scratch.
-    alignas(kSwizzleMode) float mix_scratch[kNumWarpsPerWG][32];
+    // Normal workers and shifted decode Mix are mutually exclusive. The larger
+    // view fits the padding before A, keeping the total shared allocation fixed.
+    union {
+        alignas(kSwizzleMode) float normal_scratch[BLOCK_M];
+        alignas(kSwizzleMode) float mix_scratch[kNumWarpsPerWG][32];
+    };
 
     // Four TF32 A atoms, each in a WGMMA-compatible 32-byte swizzle.
     alignas(1024) float a[kNumAStages][kNumRoutes][BLOCK_M * 8];
@@ -49,9 +53,9 @@ struct SharedStorage {
     alignas(Barrier) Barrier full_stats_barrier;
     alignas(Barrier) Barrier empty_stats_barrier;
 
-    // Gate each split's Mix arrival on all WG3 warps.
+    // Gate each split's Mix arrival on all WG3 warps and, in Normal, the output-store worker.
     alignas(Barrier) Barrier mix_arrival_barrier;
-    // WG5 and retired Post workers share the Norm task queue.
+    // Shifted Norm and fused Normal workers share this mutually exclusive task queue.
     alignas(uint32_t) uint32_t next_norm_task_ticket;
 };
 
