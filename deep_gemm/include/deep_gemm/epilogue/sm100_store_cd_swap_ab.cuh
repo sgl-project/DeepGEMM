@@ -7,6 +7,7 @@
 #include <deep_gemm/epilogue/operators.cuh>
 #include <deep_gemm/ptx/ld_st.cuh>
 #include <deep_gemm/ptx/tcgen05.cuh>
+#include <deep_gemm/ptx/tma.cuh>
 
 namespace deep_gemm::epilogue {
 
@@ -17,6 +18,7 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N,
           uint32_t kNumUMMAStoreThreads,
           uint32_t kNumOverlappedTmemCols,
           GemmType kGemmType, bool kWithAccumulation,
+          bool kEvictFirstD = false,
           typename epilogue_operator_t,
           typename smem_t>
 CUTLASS_DEVICE void
@@ -206,9 +208,13 @@ sm100_store_cd_swap_ab(smem_t& smem, uint32_t& tma_stage_idx,
                                                            cute::SM90_TMA_REDUCE_ADD_3D, cute::SM90_TMA_STORE_3D>;
                     cute_tma_t::copy(&tensor_map_cd, smem_ptr, n_idx, m_idx, batch_idx);
                 } else {
-                    using cute_tma_t = cute::conditional_t<kWithAccumulation and not epilogue_operator_t::kWithBias,
-                                                           cute::SM90_TMA_REDUCE_ADD_2D, cute::SM90_TMA_STORE_2D>;
-                    cute_tma_t::copy(&tensor_map_cd, smem_ptr, n_idx, m_idx);
+                    if constexpr (kEvictFirstD and not (kWithAccumulation and not epilogue_operator_t::kWithBias)) {
+                        ptx::tma_store_2d(&tensor_map_cd, smem_ptr, n_idx, m_idx, cute::TMA::CacheHintSm100::EVICT_FIRST);
+                    } else {
+                        using cute_tma_t = cute::conditional_t<kWithAccumulation and not epilogue_operator_t::kWithBias,
+                                                               cute::SM90_TMA_REDUCE_ADD_2D, cute::SM90_TMA_STORE_2D>;
+                        cute_tma_t::copy(&tensor_map_cd, smem_ptr, n_idx, m_idx);
+                    }
                 }
             }
             cute::tma_store_arrive();

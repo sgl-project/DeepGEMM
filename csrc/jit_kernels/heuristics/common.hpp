@@ -28,6 +28,8 @@ static GemmConfig get_best_config(const GemmDesc& desc) {
         if (ArchSpec::compare(candidate_info, layout_info))
             layout = layout_candidates[i], layout_info = candidate_info;
     }
+    if constexpr (requires { ArchSpec::tune_layout(desc, layout); })
+        ArchSpec::tune_layout(desc, layout);
 
     // Infer other configs
     const auto storage_config = ArchSpec::get_storage_config(desc, layout);
