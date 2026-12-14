@@ -101,6 +101,7 @@ struct Layout {
     int swap_ab;
     int block_m, block_n, block_k;
     int cluster_m, cluster_n;
+    int num_1d_blocks_per_group = 0;  // Zero selects the scheduler's default raster order.
 
     int get_cluster_size() const {
         return cluster_m * cluster_n;
@@ -109,7 +110,10 @@ struct Layout {
     friend std::ostream& operator << (std::ostream& os, const Layout& layout) {
         os << "Layout(swap_ab=" << layout.swap_ab
            << ", block_m=" << layout.block_m << ", block_n=" << layout.block_n << ", block_k=" << layout.block_k
-           << ", cluster_m=" << layout.cluster_m << ", cluster_n=" << layout.cluster_n << ")";
+           << ", cluster_m=" << layout.cluster_m << ", cluster_n=" << layout.cluster_n;
+        if (layout.num_1d_blocks_per_group)
+            os << ", num_1d_blocks_per_group=" << layout.num_1d_blocks_per_group;
+        os << ")";
         return os;
     }
 };

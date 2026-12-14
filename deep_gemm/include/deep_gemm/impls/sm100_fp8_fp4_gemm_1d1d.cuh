@@ -34,7 +34,8 @@ template <cute::UMMA::Major kMajorA, cute::UMMA::Major kMajorB,
           bool kSwapAB, bool kEnsureZeroPadding,
           GemmType kGemmType, bool kWithAccumulation,
           typename a_dtype_t, typename b_dtype_t, typename cd_dtype_t,
-          typename epilogue_operator_t, bool kUsePaddedSFLayout = true>
+          typename epilogue_operator_t, bool kUsePaddedSFLayout = true,
+          uint32_t kNum1DBlocksPerGroup = 0>
 CUTLASS_GLOBAL void __launch_bounds__(kNumNonEpilogueThreads + kNumEpilogueThreads, 1)
 sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
                              uint32_t shape_m, uint32_t shape_n, uint32_t shape_k,
@@ -204,8 +205,10 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
 
     // Block scheduler
     uint32_t m_block_idx, n_block_idx;
+    constexpr auto blocks_per_group = kNum1DBlocksPerGroup != 0 ? kNum1DBlocksPerGroup :
+        sched::get_num_1d_blocks_per_group<kGemmType, BLOCK_M, BLOCK_N, kNumSMs, kIsMulticastOnA>();
     auto scheduler = sched::Scheduler<kGemmType, BLOCK_M, BLOCK_N, kNumGroups, kNumMulticast, kIsMulticastOnA, kNumSMs, kEnsureZeroPadding, kKAlignment, kGranKA * 4,
-        sched::get_num_1d_blocks_per_group<kGemmType, BLOCK_M, BLOCK_N, kNumSMs, kIsMulticastOnA>(), 1, kUsePaddedSFLayout, kWithAccumulation>(
+        blocks_per_group, 1, kUsePaddedSFLayout, kWithAccumulation>(
         shape_m, shape_n, shape_k, grouped_layout);
     typename epilogue::operators::OperatorForBlock<epilogue_operator_t, BLOCK_N>::type epilogue_operator(epilogue_args);
 
