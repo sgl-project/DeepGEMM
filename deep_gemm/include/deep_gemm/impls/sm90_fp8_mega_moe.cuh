@@ -1522,6 +1522,34 @@ sm90_fp8_mega_moe_impl(void* y,
                                       const uint32_t& num_k_blocks,
                                       const uint32_t& m_block_idx, const uint32_t& n_block_idx) {
             const uint32_t valid_m = scheduler.template get_valid_m<false>();
+            const uint32_t epilogue_wg_m_idx = epilogue_wg_idx / kWarpgroupSplitN;
+            const uint32_t row_base = epilogue_wg_m_idx * WG_BLOCK_M;
+
+            const auto finish_empty_warpgroup = [&]() {
+                if (block_phase == sched::BlockPhase::Linear1) {
+                    if constexpr (kL2ArrivalNeedsFullSync)
+                        sync_tile_math();
+                } else {
+                    if constexpr (kL2EpilogueRequiresFullSync)
+                        sync_tile_math();
+                }
+                trace_math(44, 1);   // EPILOGUE_END (aux 1: no valid rows, epilogue skipped)
+            };
+
+            // Only an independent M slice can skip MMA. Keep the full event sequence when tracing.
+            if constexpr (kWarpgroupSplitM > 1 and not kSplitNSharesSF and not kTrace) {
+                if (__builtin_expect(row_base >= valid_m, 0)) {
+                    // Consume every K stage and release it to all producers, including multicast peers.
+                    #pragma unroll 1
+                    for (uint32_t kb = 0; kb < num_k_blocks; advance_pipeline(kb)) {
+                        full_barriers[stage_idx]->wait(phase);
+                        release_empty_stage(stage_idx);
+                    }
+                    finish_empty_warpgroup();
+                    return;
+                }
+            }
+
             const uint32_t pool_block_idx = scheduler.get_current_pool_block_offset() + m_block_idx;
             const uint32_t ring_block_idx = get_ring_block_idx(pool_block_idx);
             const uint32_t m_idx = pool_block_idx * BLOCK_M;            // Full-pool offset for metadata
@@ -1535,11 +1563,9 @@ sm90_fp8_mega_moe_impl(void* y,
                            (static_cast<uint64_t>(trace_tile) << 40));
             if constexpr (kTrace)
                 ++ trace_tile;
-            const uint32_t epilogue_wg_m_idx = epilogue_wg_idx / kWarpgroupSplitN;
             const uint32_t epilogue_wg_n_idx = epilogue_wg_idx - epilogue_wg_m_idx * kWarpgroupSplitN;
             const uint32_t wg_n_offset = epilogue_wg_n_idx * WG_BLOCK_N;
             const uint32_t wg_l1_out_n_offset = epilogue_wg_n_idx * WG_L1_OUT_BLOCK_N;
-            const uint32_t row_base = epilogue_wg_m_idx * WG_BLOCK_M;
             const uint32_t row_offset_r0 = row_base + r_0;
             const uint32_t row_offset_r1 = row_base + r_1;
             // 128-column weight-SF block of the warpgroup's first column (L1: gate/up block pair; L2: lo block)
@@ -2165,16 +2191,9 @@ sm90_fp8_mega_moe_impl(void* y,
                     sf_peek();
             }
 
-            // Skip epilogue when block is past valid M (still must release via empty)
+            // The trace and N-split paths still run the full mainloop.
             if (row_base >= valid_m) {
-                if (block_phase == sched::BlockPhase::Linear1) {
-                    if constexpr (kL2ArrivalNeedsFullSync)
-                        sync_tile_math();
-                } else {
-                    if constexpr (kL2EpilogueRequiresFullSync)
-                        sync_tile_math();
-                }
-                trace_math(44, 1);   // EPILOGUE_END (aux 1: no valid rows, epilogue skipped)
+                finish_empty_warpgroup();
                 return;
             }
 
