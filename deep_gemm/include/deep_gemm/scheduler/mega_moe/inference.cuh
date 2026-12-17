@@ -88,6 +88,58 @@ enum class BlockPhase : uint32_t {
     SharedLinear2 = 4
 };
 
+CUTLASS_HOST_DEVICE constexpr uint32_t vertical_claims(uint32_t rows) {
+    return (rows + 1u) / 2u;
+}
+
+CUTLASS_HOST_DEVICE constexpr uint32_t vertical_row(uint32_t claim, uint32_t rows) {
+    return claim * 2u + uint32_t(claim * 2u + 1u < rows);
+}
+
+CUTLASS_HOST_DEVICE constexpr uint32_t packed_extent(uint32_t rows) {
+    return (rows << 16) | vertical_claims(rows);
+}
+
+struct PairedTile {
+    uint32_t row, column, pool, claim_end;
+};
+
+template <uint32_t LocalN>
+CUTLASS_HOST_DEVICE constexpr PairedTile paired_tile(uint32_t start, uint32_t rows, uint32_t linear,
+                                                      uint32_t column, uint32_t domain) {
+    const uint32_t base = start & 0xffffu;
+    uint32_t claim = linear - base;
+    uint32_t claim_end = linear + 1u;
+    if ((claim | 1u) < vertical_claims(rows)) {
+        const auto ticket = (claim & 1u) * LocalN + column;
+        claim_end = base + (claim | 1u) + 1u;
+        claim = (claim & ~1u) + (ticket & 1u);
+        column = ticket >> 1;
+    }
+    const auto row = vertical_row(claim, rows);
+    return {row, domain * LocalN + column, (start >> 16) + row, claim_end};
+}
+
+CUTLASS_HOST_DEVICE constexpr int paired_epilogue_stages(int block_m) {
+    return block_m == 64 ? 4 : 3;
+}
+
+CUTLASS_HOST_DEVICE constexpr int paired_barrier_bytes(int block_m) {
+    return (paired_epilogue_stages(block_m) - 2) * 2 * sizeof(uint64_t);
+}
+
+CUTLASS_HOST_DEVICE constexpr uint32_t paired_warmup_waves(uint32_t required, uint32_t total) {
+    return cute::max(required, math::constexpr_ceil_div(2u * total, 3u));
+}
+
+CUTLASS_HOST_DEVICE constexpr uint32_t paired_startup_experts(uint32_t clusters, uint32_t columns) {
+    return math::constexpr_ceil_div(4u * clusters, columns);
+}
+
+CUTLASS_HOST_DEVICE constexpr bool paired_startup_candidate(uint32_t tokens) {
+    return tokens > 0 and tokens <= 16;
+}
+
 template <bool kHasSharedExperts>
 struct alignas(16) TaskInfo {
     BlockPhase block_phase;
@@ -133,6 +185,20 @@ struct alignas(16) TaskInfo {
 
     CUTLASS_DEVICE uint32_t is_shared() const {
         return kHasSharedExperts ? (block_phase > BlockPhase::Linear2) : false;
+    }
+
+    CUTLASS_HOST_DEVICE bool shares_weight() const {
+        return (m_block_idx & 1u) != 0;
+    }
+
+    CUTLASS_HOST_DEVICE TaskInfo first_in_pair(uint32_t block_m) const {
+        auto first = *this;
+        if (shares_weight()) {
+            -- first.m_block_idx;
+            -- first.pool_block_idx;
+            first.valid_m = block_m;
+        }
+        return first;
     }
 };
 
@@ -224,6 +290,7 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t kNumSharedExperts = 0,
           bool kEnableLPTSwizzle = false,
           bool kL1Lead = false,
+          bool kPairTasks = false,
           uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExpertsPerRank, 32u),
           uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N,
           uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N,
@@ -231,7 +298,9 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t kNumL2Clusters = kNumL2BlockNs / 2>
 struct MegaMoEScheduler {
     static constexpr bool kHasShared = kNumSharedExperts > 0;
-    static constexpr uint32_t kSwizzleGroupM = (kEnableLPTSwizzle and not kHasShared) ? 4u : 1u;
+    static constexpr uint32_t kSwizzleGroupM = kPairTasks ? 2u : (kEnableLPTSwizzle and not kHasShared) ? 4u : 1u;
+    static_assert(not kPairTasks or (kEnableLPTSwizzle and not kHasShared and not kL1Lead and
+                                    kNumExpertsPerLane <= 2 and kNumRingBlocks < 65536u));
     // The L1 lead coverage assumes one M block per L2 chunk
     DG_STATIC_ASSERT(not (kL1Lead and kEnableLPTSwizzle), "The L1 lead needs the linear expert order");
     static constexpr uint32_t SHARED_L1_SHAPE_N = L1_SHAPE_N * kNumSharedExperts;
@@ -270,6 +339,8 @@ struct MegaMoEScheduler {
     // Layout: slot (i * 32 + lane_idx) holds its token count and physical local_expert_idx.
     uint32_t stored_num_tokens_per_expert[kNumExpertsPerLane] = {};
     uint32_t stored_expert_id[kNumExpertsPerLane] = {};
+    uint32_t paired_ends[kNumExpertsPerLane] = {};
+    uint32_t paired_split = 0;
     uint32_t num_total_m_blocks = 0;
 
     // Per-scheduler warmup waves; all CTA-pair schedulers together form one global wave.
@@ -386,8 +457,24 @@ struct MegaMoEScheduler {
         // balanced loads. One ballot per occupied bucket and register half: each slot takes the k-th set bit of the
         // ballot that covers it, which keeps the code small (all dispatch warps inline it).
         if constexpr (kEnableLPTSwizzle and not kHasShared and kNumExpertsPerRank <= 64u and kNumExpertsPerRank > 1u) {
-            const uint32_t max_m_blocks = __reduce_max_sync(0xffffffffu, lane_max_nb);
+            uint32_t max_m_blocks = __reduce_max_sync(0xffffffffu, lane_max_nb);
             if (max_m_blocks >= 3u) {
+                if constexpr (kPairTasks) {
+                    constexpr auto limit = paired_startup_experts(kNumSMs / 2, kNumL1Clusters);
+                    constexpr auto priority = kNumRingBlocks + 1u;
+                    uint32_t preceding = 0;
+                    #pragma unroll
+                    for (uint32_t part = 0; part < kNumExpertsPerLane; ++ part) {
+                        const bool candidate = paired_startup_candidate(raw_tokens[part]);
+                        const auto mask = __ballot_sync(0xffffffffu, candidate);
+                        const auto position = preceding + __popc(mask & ((1u << lane_idx) - 1u));
+                        if (candidate and position < limit)
+                            num_m_blocks[part] = priority;
+                        preceding += __popc(mask);
+                    }
+                    if (preceding != 0)
+                        max_m_blocks = priority;
+                }
                 // Position of the k-th (0-based) set bit: binary search on the popcount of the mask's low bits
                 const auto get_kth_set_bit = [](const uint32_t& mask, const uint32_t& k) {
                     uint32_t pos = 0;
@@ -440,7 +527,8 @@ struct MegaMoEScheduler {
             }
         }
 
-        num_total_m_blocks = get_num_total_pool_blocks();
+        if constexpr (not kPairTasks)
+            num_total_m_blocks = get_num_total_pool_blocks();
     }
 
     // CTA pairs in this scheduler's locality domain, counted by every leader CTA during dispatch. The launched SMs
@@ -468,14 +556,27 @@ struct MegaMoEScheduler {
     }
 
     CUTLASS_DEVICE void init_l1_schedule() {
+        if constexpr (kPairTasks) {
+            uint32_t prefix = 0;
+            #pragma unroll
+            for (uint32_t part = 0; part < kNumExpertsPerLane; ++ part) {
+                const auto rows = math::ceil_div(stored_num_tokens_per_expert[part], BLOCK_M);
+                paired_ends[part] = prefix + math::warp_inclusive_sum(packed_extent(rows), ptx::get_lane_idx());
+                prefix = ptx::exchange(paired_ends[part], 31);
+                if (part == 0)
+                    paired_split = prefix & 0xffffu;
+            }
+            num_total_m_blocks = prefix & 0xffffu;
+        }
         // Each domain claims L1 tasks from its own queue, one per CTA pair and wave. Size the waves by this domain's
         // CTA pairs: with the even-split count, the smaller domain's L2 claims can catch up with its unclaimed L1
         // tasks, and every scheduler then waits in `get_next_task` with none left to claim them.
         const uint32_t num_wave_clusters = get_num_domain_clusters() * kNumLocalityDomains;
         const uint32_t num_total_l1_tasks = num_total_m_blocks * kNumL1Clusters;
         const uint32_t num_total_l1_waves = math::ceil_div(num_total_l1_tasks, num_wave_clusters);
-        const uint32_t min_l1_warmup_waves = get_num_l1_warmup_waves(
+        const uint32_t required_waves = get_num_l1_warmup_waves(
             num_total_m_blocks, num_wave_clusters, kNumL1Clusters, kNumL2Clusters, static_cast<int>(kSwizzleGroupM));
+        const uint32_t min_l1_warmup_waves = kPairTasks ? paired_warmup_waves(required_waves, num_total_l1_waves) : required_waves;
 
         // Issue every L1 task before the first L2 task when little L1 work is left after the warmup waves:
         // at most one extra L1 wave, or `kMaxDecodeL1FirstExtraWaves` with decode tiles (`BLOCK_M <= 64`).
@@ -509,6 +610,21 @@ struct MegaMoEScheduler {
                                            const uint32_t& shape_k,
                                            uint32_t* out_chunk_end_block = nullptr) const {
         constexpr uint32_t kNumLocalClusters = kNumClusters / kNumLocalityDomains;
+        if constexpr (kPairTasks) {
+            const auto part = uint32_t(kNumExpertsPerLane == 2 and linear_m_block >= paired_split);
+            const auto end = paired_ends[part];
+            const auto mask = __ballot_sync(0xffffffffu, linear_m_block < (end & 0xffffu));
+            const uint32_t owner = __ffs(mask) - 1;
+            const auto tokens = ptx::exchange(stored_num_tokens_per_expert[part], owner);
+            const auto expert = ptx::exchange(stored_expert_id[part], owner);
+            const auto rows = math::ceil_div(tokens, BLOCK_M);
+            const auto start = ptx::exchange(end, owner) - packed_extent(rows);
+            const auto tile = paired_tile<kNumLocalClusters>(start, rows, linear_m_block, local_n_cluster_idx, domain_idx);
+            if (out_chunk_end_block != nullptr)
+                *out_chunk_end_block = tile.claim_end;
+            return task_info_t(block_phase, expert, tile.row, tile.column, tile.pool,
+                               cute::min(tokens - tile.row * BLOCK_M, BLOCK_M), shape_n, shape_k, rows);
+        }
         const uint32_t lane_idx = ptx::get_lane_idx();
         const uint32_t base_n_cluster = domain_idx * kNumLocalClusters + local_n_cluster_idx;
 
@@ -588,7 +704,7 @@ struct MegaMoEScheduler {
                                           uint32_t& m_block_idx, uint32_t& local_n_cluster_idx, uint32_t& domain_idx) const {
         if (get_next_task_idx<kNumClusters>(task_count_ptr, sm_locality_domain_idx, num_m_blocks, m_block_idx, local_n_cluster_idx, domain_idx))
             return true;
-        return kNumLocalityDomains > 1 and num_m_blocks * kNumClusters >= kNumMinStealWaves * (kNumSMs / 2) and
+        return kNumLocalityDomains > 1 and (kPairTasks or num_m_blocks * kNumClusters >= kNumMinStealWaves * (kNumSMs / 2)) and
                get_next_task_idx<kNumClusters>(task_count_ptr, sm_locality_domain_idx ^ 1, num_m_blocks, m_block_idx, local_n_cluster_idx, domain_idx);
     }
 
@@ -658,8 +774,20 @@ struct MegaMoEScheduler {
                 // Wait until all required L1 tasks are fetched from all scheduling queues
                 const auto num_required_l1_tasks = chunk_end_block * (kNumL1Clusters / kNumLocalityDomains);
                 #pragma unroll
-                for (uint32_t i = 0; i < kNumLocalityDomains; ++ i)
-                    while (ptx::ld_volatile(workspace.get_l1_task_count_ptr() + i) < num_required_l1_tasks) {}
+                for (uint32_t i = 0; i < kNumLocalityDomains; ++ i) {
+                    const auto counts = workspace.get_l1_task_count_ptr();
+                    if constexpr (kPairTasks) {
+                        while (__any_sync(0xffffffff, ptx::ld_volatile(counts + i) < num_required_l1_tasks)) {
+                            if (not get_next_task_idx<kNumL1Clusters>(counts, i, num_total_m_blocks, m_block_idx, local_n_cluster_idx, domain_idx))
+                                break;
+                            publish_task(create_task<kNumL1Clusters>(BlockPhase::Linear1, m_block_idx, local_n_cluster_idx,
+                                                                    domain_idx, L1_SHAPE_N, L1_SHAPE_K), ptx::get_lane_idx());
+                            task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
+                        }
+                    } else {
+                        while (ptx::ld_volatile(counts + i) < num_required_l1_tasks) {}
+                    }
+                }
                 return task_info;
             }
         }

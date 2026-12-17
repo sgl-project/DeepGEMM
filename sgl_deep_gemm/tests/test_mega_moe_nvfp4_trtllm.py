@@ -5,10 +5,15 @@
 #       python3 sgl_deep_gemm/tests/test_mega_moe_nvfp4_trtllm.py --bench 60
 
 import argparse
+import os
+import re
 import sys
+import tempfile
+from pathlib import Path
+from typing import Tuple
+
 import torch
 import torch.distributed as dist
-from typing import Tuple
 
 import deep_gemm
 from deep_gemm.utils import per_token_cast_to_nvfp4, transform_ue4m3_sf_into_required_layout
@@ -73,6 +78,10 @@ def layout_of(arm: str) -> str:
 
 
 def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
+    if args.check_pairs:
+        cache = tempfile.TemporaryDirectory()
+        os.environ['DG_JIT_CACHE_DIR'] = cache.name
+        os.environ['DG_MEGA_MOE_PAIR_TASKS'] = '0'
     rank_idx, num_ranks, group = init_dist(local_rank, num_local_ranks)
     assert num_ranks == 1, 'one rank stands in for one EP rank of a larger MoE'
     torch.manual_seed(0)
@@ -84,6 +93,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
     x_packed, x_sf = per_token_cast_to_nvfp4(x, gran_k=GRAN_K, use_packed_ue4m3=True)
     scores = torch.randn((num_tokens, num_global_experts), dtype=torch.float, device='cuda')
+    if args.check_pairs:
+        scores[:num_tokens // 2, 0] += 20
     topk_weights, topk_idx = torch.topk(scores, num_topk, dim=-1, largest=True, sorted=False)
     # Simulate one rank's expert slice.
     topk_idx = torch.where(topk_idx < num_experts, topk_idx, torch.full_like(topk_idx, -1)).long()
@@ -154,6 +165,29 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         'trtllm layout differs from megamoe layout: '
         f'max |delta| {(y_trt.float() - y_mm.float()).abs().max().item():.3e}')
     dist_print(' > trtllm weights + scales == megamoe layout, bitwise', once_in_node=True)
+    if args.check_pairs:
+        assert torch.cuda.get_device_capability() == (10, 3)
+        block_m = deep_gemm.get_block_m_for_mega_moe(
+            1, num_experts, buffer.num_max_tokens_per_rank, num_tokens, num_topk, buffer.mma_type)
+        assert block_m in (64, 128)
+        counts = torch.bincount(topk_idx[topk_idx >= 0], minlength=num_experts)
+        blocks = (counts + block_m - 1) // block_m
+        assert (blocks >= 2).any() and (blocks % 2 == 1).any(), 'need both shared weights and unpaired tails'
+
+        def jit_sources():
+            return {path.read_text() for path in Path(cache.name).glob('cache/sm100_fp8_fp4_mega_moe.*/kernel.cu')}
+
+        single_sources = jit_sources()
+        os.environ['DG_MEGA_MOE_PAIR_TASKS'] = '1'
+        for _ in range(5):
+            paired = run(arms['trtllm'], 'trtllm')
+            assert torch.equal(paired.view(torch.int16), y_trt.view(torch.int16))
+        new_sources = jit_sources() - single_sources
+        assert len(new_sources) == 1, 'expected a new paired JIT specialization'
+        single, changes = re.subn(r', true(\s*>\);)', r', false\1', new_sources.pop())
+        assert changes == 1 and single in single_sources, 'pairing must be the only template change'
+        os.environ['DG_MEGA_MOE_PAIR_TASKS'] = '0'
+        dist_print(f' > BM{block_m} paired and single tasks match bitwise', once_in_node=True)
     if 'trtllm-local' in arms:
         assert torch.equal(run(arms['trtllm-local'], 'trtllm'), y_mm), 'row-localized trtllm weights differ from megamoe layout'
         localized = [t is not plain for local, trt in zip(arms['trtllm-local'], arms['trtllm']) for t, plain in zip(local, trt)]
@@ -169,11 +203,15 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
     if args.bench:
         order = [(name, layout_of(name), w) for name, w in arms.items()]
+        if args.check_pairs:
+            order.insert(2, ('trtllm-paired', 'trtllm', arms['trtllm']))
         if args.aa:
             # A/A control for allocation-placement effects.
             order.append(('megamoe#2', 'megamoe',
                           ((mm_l1.clone(), mm_l1_sf.clone()), (mm_l2.clone(), mm_l2_sf.clone()))))
         for label, layout, weights in order:
+            if args.check_pairs:
+                os.environ['DG_MEGA_MOE_PAIR_TASKS'] = '1' if label == 'trtllm-paired' else '0'
             for _ in range(5):
                 run(weights, layout)
             start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
@@ -200,14 +238,17 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     dist_print('OK', once_in_node=True)
     buffer.destroy()
     dist.destroy_process_group()
+    if args.check_pairs:
+        os.environ['DG_MEGA_MOE_PAIR_TASKS'] = '0'
+        cache.cleanup()
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--num-max-tokens-per-rank', type=int, default=8192)
-    parser.add_argument('--num-tokens', type=int, default=2048)
-    parser.add_argument('--hidden', type=int, default=4096)
-    parser.add_argument('--intermediate-hidden', type=int, default=4096)
+    parser.add_argument('--num-tokens', type=int)
+    parser.add_argument('--hidden', type=int)
+    parser.add_argument('--intermediate-hidden', type=int)
     parser.add_argument('--num-experts', type=int, default=64, help='local experts on this rank')
     parser.add_argument('--num-global-experts', type=int, default=256)
     parser.add_argument('--num-topk', type=int, default=8)
@@ -216,7 +257,16 @@ if __name__ == '__main__':
                         help='also bench a second canonical clone as an A/A control')
     parser.add_argument('--bench', type=int, default=0,
                         help='time the mega kernel N times per weight layout')
+    parser.add_argument('--check-pairs', action='store_true', help='check SM103 paired scheduling against single tasks')
     args = parser.parse_args()
+    if args.num_tokens is None:
+        args.num_tokens = 704 if args.check_pairs else 2048
+    if args.hidden is None:
+        args.hidden = 7168 if args.check_pairs else 4096
+    if args.intermediate_hidden is None:
+        args.intermediate_hidden = 5120 if args.check_pairs else 4096
+    if args.check_pairs and (args.hidden, args.intermediate_hidden) != (7168, 5120):
+        parser.error('pairing requires --hidden 7168 --intermediate-hidden 5120')
     assert args.num_tokens <= args.num_max_tokens_per_rank
     torch.multiprocessing.spawn(test, args=(1, args), nprocs=1)
     sys.exit(0)

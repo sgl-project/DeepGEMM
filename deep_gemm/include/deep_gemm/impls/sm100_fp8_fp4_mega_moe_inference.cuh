@@ -12,6 +12,7 @@
 #include <deep_gemm/layout/mega_moe_inference.cuh>
 #include <deep_gemm/mma/sm100.cuh>
 #include <deep_gemm/scheduler/mega_moe/inference.cuh>
+#include <deep_gemm/scheduler/mega_moe/fixed_windows.cuh>
 #include <deep_gemm/ptx/math.cuh>
 #include <deep_gemm/ptx/tcgen05.cuh>
 #include <deep_gemm/ptx/tma.cuh>
@@ -227,6 +228,7 @@ template <
     bool kIsOutputMXFP8 = false,
     // Non-blocking L1 -> L2 readiness release (`get_mega_moe_config`)
     bool kUseAsyncL2Release = false,
+    bool kPairTasks = false,
     bool kHasShared = (kNumSharedExperts > 0),
     bool kIsGated = is_gated_activation(kActivation),
     uint32_t L1_SHAPE_N = kIsGated ? kIntermediateHidden * 2 : kIntermediateHidden,
@@ -490,10 +492,18 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint64_t kActsCacheHint = static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_LAST);
 
     // Epilogue configs
-    constexpr uint32_t kNumEpilogueStages = 2;
+    static_assert(not kPairTasks or (kIsNVFP4 and kMainloop == MegaMoEMainloop::SM103UltraK96 and kUseShuffledWeights and
+        kHidden == 7168 and kIntermediateHidden == 5120 and L1_SHAPE_K == kHidden and L2_SHAPE_K == kIntermediateHidden and
+        BLOCK_K == 256 and kNumSFStagesPerLoad == 1 and L1_SHAPE_N / BLOCK_N > 64 and
+        kRingCoversFullPool and kUseSimtPull and not kUseL1Lead and not kHasShared and kIsGated and
+        kNumEpilogueWarpgroups == 2 and kNumDispatchThreads == 128 and kNumExpertsPerRank <= 64 and
+        STORE_BLOCK_M_L1 == BLOCK_M / 4 and STORE_BLOCK_M_L2 == BLOCK_M / 4 and
+        ((BLOCK_M == 64 and kNumStages == 9) or (BLOCK_M == 128 and kNumStages == 7))));
+    constexpr uint32_t kNumEpilogueStages = kPairTasks ? sched::paired_epilogue_stages(BLOCK_M) : 2;
     constexpr uint32_t kNumTMAStoreStages = 2;
     // Prefetch so the TMEM stage is released earlier, keeping the epilogue off the critical path
-    constexpr uint32_t kNumEpiPrefetchStages = BLOCK_M == 240 ? 1 : 0;
+    constexpr bool kDrainAccumulator = kPairTasks and BLOCK_M == 128;
+    constexpr uint32_t kNumEpiPrefetchStages = BLOCK_M == 240 or kDrainAccumulator ? 1 : 0;
     constexpr uint32_t ATOM_M = 8;
     // Blockwise-128 L2 activations merge the amax across the whole cluster, one 16-byte slot per
     // (warpgroup, store-block parity, atom, lane)
@@ -564,6 +574,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         kMainloop, kMmaKind,
         kNumAccumTmemCols, kNumSFATmemCols, kNumSFBTmemCols,
         kNumStages, kSwizzleAMode, kSwizzleBMode>();
+    constexpr bool kRunBaseLoop = kMainloopPlan.run_base_loop;
+    static_assert(not kPairTasks or (kMainloopPlan.num_ring_slots == 4 and kRunBaseLoop));
     constexpr uint32_t kNumTmemCols = kMainloopPlan.alloc_tmem_cols;
     using Allocator = cute::conditional_t<kMainloopPlan.use_exclusive_tmem, ptx::Allocator2SmExclusive, ptx::Allocator2Sm>;
     constexpr uint32_t kTmemStartColOfSFA = kNumAccumTmemCols;
@@ -640,7 +652,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         kNumRingBlocks, kNumLocalityDomains,
         kNumSharedExperts,
         /*kEnableLPTSwizzle=*/not kHasShared and not kUseL1Lead,
-        /*kL1Lead=*/kUseL1Lead>(
+        /*kL1Lead=*/kUseL1Lead, kPairTasks>(
             workspace,
             shared_storage.task_info_full_barriers,
             shared_storage.task_info_empty_barriers,
@@ -648,13 +660,25 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     );
 
     // MMA pipeline and TMA phases
-    uint32_t stage_idx = 0, phase = 0;
-    auto advance_pipeline = [&](uint32_t& k_block_idx) {
+    struct SingleTaskCursor {
+        uint32_t phase = 0, slot = 0;
+    };
+    struct Pipeline : cute::conditional_t<kPairTasks, sched::FixedWindows<kNumStages>, SingleTaskCursor> {
+        uint32_t sf_ring_slot = 0;
+    } windows;
+    auto& stage_idx = windows.slot;
+    auto& phase = windows.phase;
+    const auto advance_stage = [&]() {
+        if constexpr (kPairTasks) {
+            windows.advance();
+        } else {
+            stage_idx = stage_idx == kNumStages - 1 ? 0 : stage_idx + 1;
+            phase ^= stage_idx == 0;
+        }
+    };
+    const auto advance_pipeline = [&](uint32_t& k_block_idx) {
         ++ k_block_idx;
-
-        // Flip phases only if reach the next first stage
-        stage_idx = stage_idx == kNumStages - 1 ? 0 : stage_idx + 1;
-        phase ^= stage_idx == 0;
+        advance_stage();
     };
 
     // Intra-SM Barrier indices
@@ -684,10 +708,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     // Keep the diagnostic stack address or wide SIMT-pull token slices (>4 KiB) in registers without spilling.
     constexpr bool kUseMoreDispatchRegisters =
         (kUseReLU2 and kBroadcastY) or (kUseSimtPull and kNumHiddenTokenBytes > 4096u);
-    constexpr uint32_t kNumDispatchRegisters = kUseMoreDispatchRegisters ? (BLOCK_M >= 192 ? 112 : 128) :
+    constexpr uint32_t kNumDispatchRegisters = kPairTasks ? (BLOCK_M == 64 ? 112 : 104) :
+                                             kUseMoreDispatchRegisters ? (BLOCK_M >= 192 ? 112 : 128) :
                                              (kUseMoreEpilogueRegisters and not kUseSimtPull) ? 48 : 96;
-    constexpr uint32_t kNumNonEpilogueRegisters = kUseMoreEpilogueRegisters ? 40 : 72;
-    constexpr uint32_t kNumEpilogueRegisters = kUseMoreDispatchRegisters ?
+    constexpr uint32_t kNumNonEpilogueRegisters = kPairTasks ? (BLOCK_M == 64 ? 56 : 80) : (kUseMoreEpilogueRegisters ? 40 : 72);
+    constexpr uint32_t kNumEpilogueRegisters = kPairTasks ? (BLOCK_M == 64 ? 168 : 160) : kUseMoreDispatchRegisters ?
                                              (kUseMoreEpilogueRegisters ? 168 : 152) + (BLOCK_M >= 192 ? 8 : 0) :
                                              kUseMoreEpilogueRegisters ? (kUseSimtPull ? 184 : 208) : 168;
     DG_STATIC_ASSERT(kNumDispatchRegisters * kNumDispatchThreads +
@@ -1379,6 +1404,52 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         // GEMM TMA load warp for tokens with SFA
         task_info_t task_info;
         while (scheduler.get_next_task(task_info)) {
+            if constexpr (kPairTasks) {
+                const bool linear1 = task_info.block_phase == sched::BlockPhase::Linear1;
+                const bool pair = task_info.shares_weight();
+                const uint32_t last = task_info.pool_block_idx;
+                const uint32_t rows = task_info.get_umma_aligned_valid_m() / 2;
+                const auto full_map = linear1 ? &tensor_map_l1_acts : &tensor_map_l2_acts;
+                const auto last_map = rows == LOAD_BLOCK_M ? full_map :
+                    &partial_act_maps.maps[static_cast<uint32_t>(task_info.block_phase) - 1]
+                                          [rows / layout::MegaMoEPartialActMaps::kRowStep - 1];
+                const auto scale_map = linear1 ? &tensor_map_l1_acts_sf : &tensor_map_l2_acts_sf;
+                windows.visit(linear1, pair, [&](uint32_t begin, uint32_t end, bool replay, bool) {
+                    const bool first = pair and not replay;
+                    const uint32_t pool = last - uint32_t(first);
+                    const auto map = first ? full_map : last_map;
+                    const uint32_t height = first ? LOAD_BLOCK_M : rows;
+                    const uint32_t offset = pool * BLOCK_M + (is_leader_cta ? 0u : height);
+                    if (begin == 0) {
+                        if (linear1) {
+                            const auto count = workspace.get_l1_full_count_ptr(pool);
+                            while (ptx::ld_acq(count) != BLOCK_M) {}
+                            asm volatile("fence.proxy.async.global;" ::: "memory");
+                        } else {
+                            L2KBlockDependency dependency(workspace.get_l2_full_mask_ptr(pool), 0);
+                            dependency.wait(0);
+                        }
+                    }
+                    #pragma unroll 1
+                    for (uint32_t block = begin; block < end; ++ block, windows.advance()) {
+                        const auto slot = windows.slot;
+                        shared_storage.empty_barriers[slot].wait(windows.phase ^ 1);
+                        if (cute::elect_one_sync()) {
+                            auto* ready = &shared_storage.full_barriers[slot];
+                            tma::copy<BLOCK_K_BYTES, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t, false, kActsCacheHint>(
+                                map, ready, shared_storage.smem_a[slot], block * BLOCK_K_BYTES, offset, 2);
+                            tma::copy<SF_BLOCK_M, 1, 0>(scale_map, ready, shared_storage.smem_sfa[slot],
+                                pool * SF_BLOCK_M, block * kNumSFWordsPerStage, 2);
+                            if (is_leader_cta)
+                                ready->arrive_and_expect_tx(2 * (height * BLOCK_K_BYTES + sizeof(SharedStorage::smem_sfa[0])));
+                            else
+                                ready->arrive(0u);
+                        }
+                        __syncwarp();
+                    }
+                });
+                continue;
+            }
             auto tensor_map_a_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_acts :
                                     task_info.block_phase == sched::BlockPhase::Linear2 ? &tensor_map_l2_acts :
                                     task_info.block_phase == sched::BlockPhase::SharedLinear1 ? &tensor_map_shared_l1_acts :
@@ -1483,6 +1554,40 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         // GEMM TMA load warp for weights with SF
         task_info_t task_info;
         while (scheduler.get_next_task(task_info)) {
+            if constexpr (kPairTasks) {
+                const bool linear1 = task_info.block_phase == sched::BlockPhase::Linear1;
+                const auto map = linear1 ? &tensor_map_l1_weights : &tensor_map_l2_weights;
+                const auto scales = linear1 ? &tensor_map_l1_weights_sf : &tensor_map_l2_weights_sf;
+                const auto row = task_info.local_expert_idx * task_info.shape_n +
+                                 (task_info.n_cluster_idx * 2 + uint32_t(not is_leader_cta)) * BLOCK_N;
+                const auto hint = static_cast<uint64_t>(task_info.num_m_blocks > 2 ?
+                    cute::TMA::CacheHintSm100::EVICT_LAST : cute::TMA::CacheHintSm100::EVICT_FIRST);
+                windows.visit(linear1, task_info.shares_weight(), [&](uint32_t begin, uint32_t end, bool replay, bool) {
+                    #pragma unroll 1
+                    for (uint32_t block = begin; block < end; ++ block, windows.advance()) {
+                        const auto slot = windows.slot;
+                        shared_storage.empty_barriers[slot].wait(windows.phase ^ 1);
+                        if (cute::elect_one_sync()) {
+                            auto* ready = &shared_storage.full_barriers[slot];
+                            if (replay) {
+                                ready->arrive(0u);
+                            } else {
+                                auto* barrier = reinterpret_cast<uint64_t*>(ready);
+                                cute::SM100_TMA_2SM_LOAD_2D::copy(map, barrier, hint,
+                                    shared_storage.smem_b[slot], block * BLOCK_K_BYTES, row);
+                                cute::SM100_TMA_2SM_LOAD_3D::copy(scales, barrier, hint,
+                                    shared_storage.smem_sfb[slot], 0, block * kNumSFWordsPerStage, row / BLOCK_N);
+                                if (is_leader_cta)
+                                    ready->arrive_and_expect_tx(2 * (sizeof(SharedStorage::smem_b[0]) + sizeof(SharedStorage::smem_sfb[0])));
+                                else
+                                    ready->arrive(0u);
+                            }
+                        }
+                        __syncwarp();
+                    }
+                });
+                continue;
+            }
             const auto tensor_map_b_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_weights :
                                           task_info.block_phase == sched::BlockPhase::Linear2 ? &tensor_map_l2_weights :
                                           task_info.block_phase == sched::BlockPhase::SharedLinear1 ? &tensor_map_shared_l1_weights :
@@ -1702,10 +1807,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             auto b_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_N, UMMA_BLOCK_K_BYTES, kSwizzleBMode>(shared_storage.smem_b[0], 0, 0);
             const uint32_t a_desc_lo = a_desc.lo;
             const uint32_t b_desc_lo = b_desc.lo;
-            auto a_desc_k96 = a_desc;
-            auto b_desc_k96 = b_desc;
-            a_desc_k96.lbo_mode_ = 1u;
-            b_desc_k96.lbo_mode_ = 1u;
 
             // The K=64 path: every weight tile (packed FP4 routed or split FP8 shared) and the split shared A tiles
             // are 64-byte rows with 64B swizzle; routed A tiles keep the descriptors above
@@ -1729,27 +1830,22 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             uint32_t current_iter_idx = 0;
             // SF slot indices, kept in `[0, num_slots)` so taking a slot needs no modulo
             [[maybe_unused]] uint32_t sf_slot_counter = 0;
-            [[maybe_unused]] uint32_t sf_ring_slot_counter = 0;
+            auto& sf_ring_slot_counter = windows.sf_ring_slot;
             [[maybe_unused]] auto take_slot = [](uint32_t& counter, const uint32_t& num_slots) {
                 const uint32_t slot = counter;
                 counter = (slot + 1u == num_slots) ? 0u : slot + 1u;
                 return slot;
             };
             task_info_t task_info;
-            while (scheduler.get_next_task(task_info)) {
+            const auto run_mma = [&](uint32_t k_block_idx, uint32_t num_k_blocks, bool final_window,
+                                     uint32_t accum_stage_idx, uint32_t accum_phase, uint32_t umma_n,
+                                     cute::UMMA::InstrDescriptorBlockScaled instr_desc) {
                 const bool is_split_k = kSplitSharedK and task_info.is_shared();
-                const auto num_k_blocks = task_info.shape_k / (is_split_k ? SHARED_BLOCK_K : BLOCK_K);
-                const uint32_t umma_n = task_info.get_umma_aligned_valid_m();
-
-                // Dynamic update of UMMA N based on effective M
-                auto& instr_desc = task_info.is_shared() ? shared_instr_desc : routed_instr_desc;
-                mma::sm100::update_instr_desc_with_umma_n(instr_desc, umma_n);
-
                 // Wait tensor memory empty barrier arrival
-                const auto accum_stage_idx = current_iter_idx % kNumEpilogueStages;
-                const auto accum_phase = (current_iter_idx ++ / kNumEpilogueStages) & 1;
-                shared_storage.tmem_empty_barriers[accum_stage_idx].wait(accum_phase ^ 1);
-                ptx::tcgen05_after_thread_sync();
+                if (k_block_idx == 0) {
+                    shared_storage.tmem_empty_barriers[accum_stage_idx].wait(accum_phase ^ 1);
+                    ptx::tcgen05_after_thread_sync();
+                }
 
                 // Empty barrier arrival
                 auto empty_barrier_arrive_stage = [&](const uint32_t& stg, const bool& do_tmem_full_arrive) {
@@ -1760,15 +1856,18 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     umma_arrive(reinterpret_cast<uint64_t*>(&shared_storage.empty_barriers[stg]));
 
                     // NOTES: the tensor memory accumulator pipeline has nothing to do with multicasting
-                    if (do_tmem_full_arrive)
+                    if (do_tmem_full_arrive and final_window)
                         umma_arrive(reinterpret_cast<uint64_t*>(&shared_storage.tmem_full_barriers[accum_stage_idx]));
                     __syncwarp();
                 };
 
-                uint32_t k_block_idx = 0;
                 if constexpr (kMainloop == MegaMoEMainloop::SM103UltraK96) {
                     // SM103 Ultra K=96 mainloop: 3 BLOCK_K=256 stages (768 FP4) -> 8 K=96 MMAs (1.5x TC peak).
                     // Any remainder stages (`num_k_blocks % 3 != 0`) fall through to the `Default` loop below.
+                    auto a_desc_k96 = a_desc;
+                    auto b_desc_k96 = b_desc;
+                    a_desc_k96.lbo_mode_ = 1u;
+                    b_desc_k96.lbo_mode_ = 1u;
                     auto instr_desc_k96 = instr_desc;
                     instr_desc_k96.k_size_ = 1u;
                     const uint32_t sfa_chunk_stride = (umma_n > 128u) ? 8u : 4u;
@@ -1820,14 +1919,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
                     for (; k_block_idx + 2u < num_k_blocks; k_block_idx += 3u) {
                         const uint32_t s0 = stage_idx, p0 = phase;
-                        stage_idx = (stage_idx + 1u == kNumStages) ? 0u : (stage_idx + 1u);
-                        phase ^= (stage_idx == 0u);
+                        advance_stage();
                         const uint32_t s1 = stage_idx, p1 = phase;
-                        stage_idx = (stage_idx + 1u == kNumStages) ? 0u : (stage_idx + 1u);
-                        phase ^= (stage_idx == 0u);
+                        advance_stage();
                         const uint32_t s2 = stage_idx, p2 = phase;
-                        stage_idx = (stage_idx + 1u == kNumStages) ? 0u : (stage_idx + 1u);
-                        phase ^= (stage_idx == 0u);
+                        advance_stage();
 
                         const uint32_t a0 = a_desc_lo + s0 * (sizeof(SharedStorage::smem_a[0]) >> 4u);
                         const uint32_t b0 = b_desc_lo + s0 * (sizeof(SharedStorage::smem_b[0]) >> 4u);
@@ -1840,6 +1936,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
                         // The 4 SF ring slots of this group, taken in pair order by every lane ahead of the waits
                         uint32_t sfa_b, sfb_b, p1_sfa_b, p1_sfb_b, p2_sfa_b, p2_sfb_b, p3_sfa_b, p3_sfb_b;
+                        if constexpr (kPairTasks)
+                            sf_ring_slot_counter = 0;
                         next_k96_slot(sfa_b, sfb_b);
                         next_k96_slot(p1_sfa_b, p1_sfb_b);
                         next_k96_slot(p2_sfa_b, p2_sfb_b);
@@ -1893,7 +1991,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     // `take_slot` does not wrap a counter that starts out of range: each ring slot must hold 3 base slots
                     DG_STATIC_ASSERT(kMainloopPlan.num_base_sf_slots == 3u * kMainloopPlan.num_ring_slots,
                                      "The K=64 tail maps each K=96 ring slot to 3 base SF slots");
-                    sf_slot_counter = sf_ring_slot_counter * 3u;
+                    sf_slot_counter = kPairTasks ? 4u : sf_ring_slot_counter * 3u;
                 } else if constexpr (kMainloop == MegaMoEMainloop::SM107K128) {
                     // SM107 K=128 FP4 mainloop: 2 MMAs per BLOCK_K=256 stage (no cross-stage grouping, no `Default` tail).
                     // {k_size_upper_=bit3, k_size_lower_=bit31} = {1, 0} selects dense K=128.
@@ -1959,7 +2057,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
                 // Launch MMAs (full loop for Default/SM107PackedK64, or remainder K=64 stages on SM103UltraK96;
                 // statically discarded for SM107K128)
-                if constexpr (kMainloopPlan.run_base_loop) {
+                if constexpr (kRunBaseLoop) {
+                    if (not final_window)
+                        return;
                     const bool has_k64_tail = k_block_idx < num_k_blocks;
                     #pragma unroll 2
                     for (; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
@@ -2068,6 +2168,30 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             sf_ring_slot_counter = math::ceil_div(sf_slot_counter, 3u) % kMainloopPlan.num_ring_slots;
                     }
                 }
+            };
+            while (scheduler.get_next_task(task_info)) {
+                const bool is_split_k = kSplitSharedK and task_info.is_shared();
+                const auto num_k_blocks = task_info.shape_k / (is_split_k ? SHARED_BLOCK_K : BLOCK_K);
+                const auto last_n = task_info.get_umma_aligned_valid_m();
+                auto last_desc = task_info.is_shared() ? shared_instr_desc : routed_instr_desc;
+                mma::sm100::update_instr_desc_with_umma_n(last_desc, last_n);
+                const auto first_slot = current_iter_idx % kNumEpilogueStages;
+                const auto first_phase = (current_iter_idx / kNumEpilogueStages) & 1u;
+                if constexpr (kPairTasks) {
+                    const bool pair = task_info.shares_weight();
+                    const auto last_slot = (current_iter_idx + uint32_t(pair)) % kNumEpilogueStages;
+                    const auto last_phase = first_phase ^ uint32_t(last_slot < first_slot);
+                    current_iter_idx += 1u + uint32_t(pair);
+                    const bool linear1 = task_info.block_phase == sched::BlockPhase::Linear1;
+                    windows.visit(linear1, pair, [&](uint32_t begin, uint32_t end, bool replay, bool final_window) {
+                        const bool first = pair and not replay;
+                        run_mma(begin, end, final_window, replay ? last_slot : first_slot, replay ? last_phase : first_phase,
+                                first ? BLOCK_M : last_n, first ? routed_instr_desc : last_desc);
+                    });
+                } else {
+                    ++ current_iter_idx;
+                    run_mma(0, num_k_blocks, true, first_slot, first_phase, last_n, last_desc);
+                }
             }
 
             // To safely deconstruct barriers, we need another round of waits
@@ -2125,7 +2249,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         // Alternates the blockwise-128 amax exchange's barrier phase and buffer parity; both CTAs stay in step
         [[maybe_unused]] uint32_t amax_exchange_idx = 0;
         task_info_t task_info;
-        while (scheduler.get_next_task(task_info)) {
+        bool pending_second = false;
+        task_info_t saved_task;
+        while (pending_second or scheduler.get_next_task(saved_task)) {
+            const bool new_claim = not pending_second;
+            pending_second = kPairTasks and new_claim and saved_task.shares_weight();
+            task_info = pending_second ? saved_task.first_in_pair(BLOCK_M) : saved_task;
             // Wait UMMA arrival
             const auto accum_stage_idx = current_iter_idx % kNumEpilogueStages;
             const auto accum_phase = (current_iter_idx ++ / kNumEpilogueStages) & 1;
@@ -2133,7 +2262,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             ptx::tcgen05_after_thread_sync();
 
             // Now we can release the task
-            scheduler.release_task_info();
+            if (new_claim)
+                scheduler.release_task_info();
 
             // Compute offsets
             // NOTES: use shuffle here to let NVCC know warp divergence won't happen
@@ -2182,11 +2312,32 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             // Prefetch the first `kNumPrefetchStages` store blocks (no wait); a warpgroup without valid tokens releases the stage right away
             const auto prefetch_prologue = [&]<uint32_t kNumBuffers, uint32_t kNumAtomsPerStore>(
                     const uint32_t& num_valid_store_blocks, uint32_t (&raw_values)[kNumBuffers][kNumAtomsPerStore][ATOM_M]) {
-                #pragma unroll
-                for (uint32_t s = 0; s + 1 < kNumBuffers; ++ s)
-                    load_epi_block_if_valid(s, num_valid_store_blocks, raw_values);
-                if (num_valid_store_blocks == 0)
+                if constexpr (kDrainAccumulator) {
+                    static_assert(kNumBuffers == 2 and kNumAtomsPerStore == 4);
+                    #pragma unroll
+                    for (uint32_t block = 0; block < 2; ++ block) {
+                        auto& raw = raw_values[block];
+                        const uint32_t row = wg_start_m + block * 32;
+                        const uint32_t base = tmem_base + accum_stage_idx * UMMA_N + (row < valid_m ? row : 0);
+                        #pragma unroll
+                        for (uint32_t half = 0; half < 2; ++ half) {
+                            const auto offset = half * 4;
+                            cute::SM100_TMEM_LOAD_16dp256b4x::copy(base | (half << 20),
+                                raw[0][offset], raw[0][offset + 1], raw[0][offset + 2], raw[0][offset + 3],
+                                raw[1][offset], raw[1][offset + 1], raw[1][offset + 2], raw[1][offset + 3],
+                                raw[2][offset], raw[2][offset + 1], raw[2][offset + 2], raw[2][offset + 3],
+                                raw[3][offset], raw[3][offset + 1], raw[3][offset + 2], raw[3][offset + 3]);
+                        }
+                    }
+                    cutlass::arch::fence_view_async_tmem_load();
                     release_tmem();
+                } else {
+                    #pragma unroll
+                    for (uint32_t s = 0; s + 1 < kNumBuffers; ++ s)
+                        load_epi_block_if_valid(s, num_valid_store_blocks, raw_values);
+                    if (num_valid_store_blocks == 0)
+                        release_tmem();
+                }
             };
             // Before computing store block `s`: wait for its loads (issued `kNumPrefetchStages` iterations earlier, or right
             // here without prefetch), then issue block `s + kNumPrefetchStages` so that it lands while block `s` is processed
@@ -2261,7 +2412,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 for (uint32_t s = 0; s < kNumStoreBlocks; ++ s) {
                     if (s >= num_valid_store_blocks)
                         break;
-                    wait_and_prefetch_next(s, num_valid_store_blocks, raw_values);
+                    if constexpr (not kDrainAccumulator)
+                        wait_and_prefetch_next(s, num_valid_store_blocks, raw_values);
                     auto& store_block_raw_values = raw_values[s % (kNumPrefetchStages + 1)];
 
                     // Iterate all atoms in the store block
@@ -2616,8 +2768,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             L2KBlockDependency::arrive(workspace.get_l2_full_mask_ptr(ring_block_idx), n_block_idx);
 
                         // Increment L1 empty count for this physical slot (one per N block)
-                        ptx::red_add(
-                            workspace.get_l1_empty_count_ptr(ring_block_idx), 1u);
+                        if constexpr (not kPairTasks)
+                            ptx::red_add(workspace.get_l1_empty_count_ptr(ring_block_idx), 1u);
                     }
                 }
                 __syncwarp();
@@ -2684,7 +2836,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 for (uint32_t s = 0; s < kNumStoreBlocks; ++ s) {
                     if (s >= num_valid_store_blocks)
                         break;
-                    wait_and_prefetch_next(s, num_valid_store_blocks, raw_values);
+                    if constexpr (not kDrainAccumulator)
+                        wait_and_prefetch_next(s, num_valid_store_blocks, raw_values);
                     auto& store_block_raw_values = raw_values[s % (kNumPrefetchStages + 1)];
 
                     // This store block's source metadata (read one store block ahead if enabled, then the next one's is issued)

@@ -194,6 +194,21 @@ static void sm100_fp8_fp4_mega_moe(
         DG_HOST_ASSERT(l1_weights.is_contiguous() and l2_weights.is_contiguous());
     }
 
+    const auto pair_bytes = sched::paired_barrier_bytes(config.block_m);
+    const bool pair_tasks = config.mainloop == MegaMoEMainloop::SM103UltraK96 and use_shuffled_weights and is_gated and
+        config.smem_size + pair_bytes <= SM100ArchSpec::smem_capacity and
+        y.scalar_type() == torch::kBFloat16 and not use_fp8_combine and not broadcast_y and not with_post_expert_norm and
+        not combine_epilogue.rms_weights and not combine_epilogue.residual and not combine_epilogue.extra_residual and
+        not combine_epilogue.residual_out and
+        not config.use_l1_lead and config.use_simt_pull and num_experts_per_rank <= 64 and
+        hidden == 7168 and intermediate_hidden == 5120 and config.block_k == 256 and
+        config.num_ring_tokens / config.block_m < 65536 and
+        config.num_ring_tokens >= layout::get_num_max_pool_tokens(num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank) and
+        config.num_epilogue_threads == 256 and config.store_block_m_l1 == config.block_m / 4 and
+        config.store_block_m_l2 == config.block_m / 4 and
+        ((config.block_m == 64 and config.num_stages == 9) or (config.block_m == 128 and config.num_stages == 7)) and
+        deep_jit::get_env<int>("DG_MEGA_MOE_PAIR_TASKS", 0) == 1;
+
     // Make tensormap
     const bool is_packed_fp4 = mma_kind == MmaKind::NVFP4 or mma_kind == MmaKind::MXFP4;
     const int kGranK = config.gran_k;
@@ -371,7 +386,7 @@ static void __instantiate_kernel() {{
         {}, {},
         {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, {}, {}, {}, {},
-        {}, {}, {}, {}, {}
+        {}, {}, {}, {}, {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -415,11 +430,13 @@ static void __instantiate_kernel() {{
     combine_epilogue.extra_residual != nullptr ? "true" : "false",
     combine_epilogue.residual_out != nullptr ? "true" : "false",
     y.scalar_type() == torch::kFloat8_e4m3fn ? "true" : "false",
-    config.use_async_l2_release ? "true" : "false"));
+    config.use_async_l2_release ? "true" : "false",
+    pair_tasks ? "true" : "false"));
+    const int launch_smem = config.smem_size + (pair_tasks ? pair_bytes : 0);
     // Launch
     launch_with_shared_memory_mode(
-        get_smem_mode_for_mega_moe(config.smem_size), kernel, {
-            .num_smem_bytes = config.smem_size,
+        get_smem_mode_for_mega_moe(launch_smem), kernel, {
+            .num_smem_bytes = launch_smem,
             .grid_dim = dim3(num_sms, 1, 1),
             .block_dim = dim3(config.num_dispatch_threads + config.num_non_epilogue_threads + config.num_epilogue_threads, 1, 1),
             .cluster_dim = dim3(2, 1, 1),
