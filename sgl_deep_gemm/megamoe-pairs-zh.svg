@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1112" width="1600" height="1112" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif">
+<rect width="100%" height="100%" fill="#f0f4f9"/>
+<rect x="52" y="40" width="8" height="18" rx="3" fill="#2755cc" stroke="transparent" stroke-width="1"/>
+<rect x="64" y="28" width="8" height="30" rx="3" fill="#2755cc" stroke="transparent" stroke-width="1"/>
+<rect x="76" y="34" width="8" height="24" rx="3" fill="#2755cc" stroke="transparent" stroke-width="1"/>
+<text x="100" y="51.56" text-anchor="start" fill="#2755cc" font-weight="700" font-size="21">DeepGEMM   /   PR #207</text>
+<text x="1548" y="50.84" text-anchor="end" fill="#475e78" font-weight="500" font-size="19">SM103    /    NVFP4    /    K96    /    Routed MegaMoE</text>
+<text x="49" y="124.28" text-anchor="start" fill="#132844" font-weight="900" font-size="48">MegaMoE：两票分时复用同一个 SMEM 槽</text>
+<rect x="1285" y="87.0" width="120" height="42" rx="9" fill="#d9f5ef" stroke="transparent" stroke-width="1"/>
+<text x="1345.0" y="115.56" text-anchor="middle" fill="#006d63" font-weight="700" font-size="21">A   激活</text>
+<rect x="1422" y="87.0" width="126" height="42" rx="9" fill="#fff0d7" stroke="transparent" stroke-width="1"/>
+<text x="1485.0" y="115.56" text-anchor="middle" fill="#904707" font-weight="700" font-size="21">B   权重</text>
+<rect x="48" y="160" width="1504" height="506" rx="22" fill="#ffffff" stroke="#d7e1ed" stroke-width="1.5"/>
+<rect x="78" y="189.0" width="48" height="38" rx="9" fill="#eaf0ff" stroke="transparent" stroke-width="1"/>
+<text x="102.0" y="215.2" text-anchor="middle" fill="#2755cc" font-weight="700" font-size="20">01</text>
+<text x="142" y="218.08" text-anchor="start" fill="#132844" font-weight="700" font-size="28">纵向配对：相邻两行共享 B</text>
+<text x="1520" y="215.2" text-anchor="end" fill="#475e78" font-weight="500" font-size="20">同一物理槽的状态随时间变化</text>
+<path d="M80 250 l1440 0" stroke="#d7e1ed" stroke-width="1.5" stroke-linecap="round"/>
+<path d="M82 354 H1516 m-9 -8 l9 8 -9 8" stroke="#96adc9" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="204" y="290.64" text-anchor="middle" fill="#132844" font-weight="700" font-size="24">第一票 MMA</text>
+<text x="204" y="326.2" text-anchor="middle" fill="#475e78" font-weight="500" font-size="20">A0 × B</text>
+<circle cx="204" cy="354" r="8" fill="#132844" stroke="#ffffff" stroke-width="3"/>
+<text x="438" y="290.64" text-anchor="middle" fill="#2755cc" font-weight="700" font-size="24">UMMA barrier</text>
+<text x="438" y="326.2" text-anchor="middle" fill="#475e78" font-weight="500" font-size="20">MMA 末次读完才放行</text>
+<path d="M438 354 l0 100" stroke="#2755cc" stroke-width="3" stroke-linecap="round"/>
+<circle cx="438" cy="354" r="8" fill="#2755cc" stroke="#ffffff" stroke-width="3"/>
+<text x="688" y="290.64" text-anchor="middle" fill="#2755cc" font-weight="700" font-size="24">TMA 原址覆盖</text>
+<text x="688" y="326.2" text-anchor="middle" fill="#475e78" font-weight="500" font-size="20">只改写 A 和 SFA</text>
+<circle cx="688" cy="354" r="8" fill="#2755cc" stroke="#ffffff" stroke-width="3"/>
+<text x="938" y="290.64" text-anchor="middle" fill="#2755cc" font-weight="700" font-size="24">等待 refill 完成</text>
+<text x="938" y="326.2" text-anchor="middle" fill="#475e78" font-weight="500" font-size="20">就绪后再发 MMA</text>
+<path d="M938 354 l0 100" stroke="#2755cc" stroke-width="3" stroke-linecap="round"/>
+<circle cx="938" cy="354" r="8" fill="#2755cc" stroke="#ffffff" stroke-width="3"/>
+<text x="1156" y="290.64" text-anchor="middle" fill="#132844" font-weight="700" font-size="24">第二票 MMA</text>
+<text x="1156" y="326.2" text-anchor="middle" fill="#475e78" font-weight="500" font-size="20">A1 × B</text>
+<circle cx="1156" cy="354" r="8" fill="#132844" stroke="#ffffff" stroke-width="3"/>
+<text x="1443" y="290.64" text-anchor="middle" fill="#132844" font-weight="700" font-size="24">释放整槽</text>
+<text x="1443" y="326.2" text-anchor="middle" fill="#475e78" font-weight="500" font-size="20">第二票读完后</text>
+<circle cx="1443" cy="354" r="8" fill="#132844" stroke="#ffffff" stroke-width="3"/>
+<rect x="80" y="378" width="1216" height="168" rx="16" fill="transparent" stroke="#a8bbd4" stroke-width="2"/>
+<rect x="92" y="390.0" width="338" height="64" rx="9" fill="#d9f5ef" stroke="transparent" stroke-width="1"/>
+<text x="261.0" y="431.36" text-anchor="middle" fill="#006d63" font-weight="700" font-size="26">A0 + SFA0</text>
+<rect x="440" y="390" width="496" height="64" rx="0" fill="#eaf0ff" stroke="transparent" stroke-width="1"/>
+<path d="M470 422 H534 m-9 -8 l9 8 -9 8" stroke="#2755cc" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="688" y="431.0" text-anchor="middle" fill="#2755cc" font-weight="700" font-size="25">写入 A1 + SFA1</text>
+<path d="M842 422 H906 m-9 -8 l9 8 -9 8" stroke="#2755cc" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="946" y="390.0" width="338" height="64" rx="9" fill="#d9f5ef" stroke="transparent" stroke-width="1"/>
+<text x="1115.0" y="431.36" text-anchor="middle" fill="#006d63" font-weight="700" font-size="26">A1 + SFA1</text>
+<rect x="92" y="466" width="1192" height="68" rx="9" fill="#fff0d7" stroke="transparent" stroke-width="1"/>
+<path d="M128 500 l304 0" stroke="#db8721" stroke-width="2" stroke-linecap="round"/>
+<path d="M944 500 l304 0" stroke="#db8721" stroke-width="2" stroke-linecap="round"/>
+<text x="688" y="509.0" text-anchor="middle" fill="#904707" font-weight="700" font-size="25">B + SFB    ·    两票共用，全程保留</text>
+<path d="M1309 462 H1351 m-9 -8 l9 8 -9 8" stroke="#475e78" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="1366" y="378" width="154" height="168" rx="16" fill="#f0f4f9" stroke="#d7e1ed" stroke-width="2"/>
+<rect x="1405" y="416" width="76" height="21" rx="5" fill="#ffffff" stroke="#96adc9" stroke-width="2"/>
+<rect x="1405" y="445" width="76" height="21" rx="5" fill="#ffffff" stroke="#96adc9" stroke-width="2"/>
+<text x="1443" y="511.28" text-anchor="middle" fill="#475e78" font-weight="700" font-size="23">空槽</text>
+<path d="M80 570 l1440 0" stroke="#d7e1ed" stroke-width="1.5" stroke-linecap="round"/>
+<text x="80" y="624.64" text-anchor="start" fill="#132844" font-weight="700" font-size="24">横向配对：落单尾行共享 A</text>
+<rect x="416" y="589.0" width="238" height="54" rx="9" fill="#d9f5ef" stroke="transparent" stroke-width="1"/>
+<text x="535.0" y="623.92" text-anchor="middle" fill="#006d63" font-weight="700" font-size="22">保留 A + SFA</text>
+<rect x="674" y="589.0" width="198" height="54" rx="9" fill="#fff0d7" stroke="transparent" stroke-width="1"/>
+<text x="773.0" y="623.92" text-anchor="middle" fill="#904707" font-weight="700" font-size="22">B0 + SFB0</text>
+<path d="M892 616 H936 m-9 -8 l9 8 -9 8" stroke="#2755cc" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1016" y="623.56" text-anchor="middle" fill="#2755cc" font-weight="700" font-size="21">原址覆盖</text>
+<path d="M1096 616 H1140 m-9 -8 l9 8 -9 8" stroke="#2755cc" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="1160" y="589.0" width="198" height="54" rx="9" fill="#fff0d7" stroke="transparent" stroke-width="1"/>
+<text x="1259.0" y="623.92" text-anchor="middle" fill="#904707" font-weight="700" font-size="22">B1 + SFB1</text>
+<text x="1520" y="623.2" text-anchor="end" fill="#475e78" font-weight="500" font-size="20">同步顺序相同</text>
+<rect x="48" y="688" width="748" height="354" rx="22" fill="#ffffff" stroke="#d7e1ed" stroke-width="1.5"/>
+<rect x="78" y="717.0" width="48" height="38" rx="9" fill="#eaf0ff" stroke="transparent" stroke-width="1"/>
+<text x="102.0" y="743.2" text-anchor="middle" fill="#2755cc" font-weight="700" font-size="20">02</text>
+<text x="142" y="746.08" text-anchor="start" fill="#132844" font-weight="700" font-size="28">K96：每批先算第一票，再回放第二票</text>
+<text x="80" y="804.92" text-anchor="start" fill="#475e78" font-weight="500" font-size="22">每 3 个 K256 槽为一组。两票不逐条交错发射 MMA。</text>
+<rect x="80" y="838" width="304" height="108" rx="14" fill="#eaf0ff" stroke="transparent" stroke-width="1"/>
+<text x="232" y="878.28" text-anchor="middle" fill="#2755cc" font-weight="700" font-size="23">第一票  ·  计算本批</text>
+<text x="232" y="921.2" text-anchor="middle" fill="#132844" font-weight="500" font-size="20">累加链 X：K0 → K1 → …</text>
+<rect x="460" y="838" width="304" height="108" rx="14" fill="#f1ebff" stroke="transparent" stroke-width="1"/>
+<text x="612" y="878.28" text-anchor="middle" fill="#6440b1" font-weight="700" font-size="23">第二票  ·  回放同一批</text>
+<text x="612" y="921.2" text-anchor="middle" fill="#132844" font-weight="500" font-size="20">累加链 Y：K0 → K1 → …</text>
+<path d="M400 892 H444 m-9 -8 l9 8 -9 8" stroke="#475e78" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M80 971 l684 0" stroke="#d7e1ed" stroke-width="1.5" stroke-linecap="round"/>
+<text x="80" y="1013.56" text-anchor="start" fill="#132844" font-weight="700" font-size="21">X、Y 独立累加，各自沿 K 的归约顺序不变。</text>
+<rect x="818" y="688" width="734" height="354" rx="22" fill="#ffffff" stroke="#d7e1ed" stroke-width="1.5"/>
+<rect x="848" y="717.0" width="48" height="38" rx="9" fill="#eaf0ff" stroke="transparent" stroke-width="1"/>
+<text x="872.0" y="743.2" text-anchor="middle" fill="#2755cc" font-weight="700" font-size="20">03</text>
+<text x="912" y="746.08" text-anchor="start" fill="#132844" font-weight="700" font-size="28">每个 CTA 的 SMEM 槽数</text>
+<rect x="1330" y="716.0" width="190" height="40" rx="9" fill="#f0f4f9" stroke="transparent" stroke-width="1"/>
+<text x="1425.0" y="743.2" text-anchor="middle" fill="#475e78" font-weight="700" font-size="20">原版 BM 不变</text>
+<rect x="1340" y="774" width="180" height="180" rx="12" fill="#eaf0ff" stroke="transparent" stroke-width="1"/>
+<text x="909" y="805.2" text-anchor="middle" fill="#475e78" font-weight="700" font-size="20">块大小</text>
+<text x="1060" y="805.2" text-anchor="middle" fill="#475e78" font-weight="700" font-size="20">新版每槽</text>
+<text x="1234" y="805.2" text-anchor="middle" fill="#475e78" font-weight="700" font-size="20">上一版共享 B</text>
+<text x="1430" y="805.2" text-anchor="middle" fill="#2755cc" font-weight="700" font-size="20">新版两种配对</text>
+<text x="909" y="864.28" text-anchor="middle" fill="#132844" font-weight="700" font-size="23">BM64</text>
+<text x="1060" y="864.28" text-anchor="middle" fill="#132844" font-weight="700" font-size="23">24 KiB</text>
+<text x="1234" y="864.28" text-anchor="middle" fill="#475e78" font-weight="500" font-size="23">6 槽</text>
+<path d="M1304 856 H1355 m-9 -8 l9 8 -9 8" stroke="#2755cc" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1430" y="866.08" text-anchor="middle" fill="#2755cc" font-weight="900" font-size="28">9 槽</text>
+<text x="909" y="929.28" text-anchor="middle" fill="#132844" font-weight="700" font-size="23">BM128</text>
+<text x="1060" y="929.28" text-anchor="middle" fill="#132844" font-weight="700" font-size="23">28 KiB</text>
+<text x="1234" y="929.28" text-anchor="middle" fill="#475e78" font-weight="500" font-size="23">5 槽</text>
+<path d="M1304 921 H1355 m-9 -8 l9 8 -9 8" stroke="#2755cc" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1430" y="931.08" text-anchor="middle" fill="#2755cc" font-weight="900" font-size="28">7 槽</text>
+<path d="M850 971 l670 0" stroke="#d7e1ed" stroke-width="1.5" stroke-linecap="round"/>
+<text x="850" y="1013.2" text-anchor="start" fill="#475e78" font-weight="500" font-size="20">每槽大小包含缩放因子，未计入 barrier 占用的空间。</text>
+<text x="51" y="1082.84" text-anchor="start" fill="#475e78" font-weight="500" font-size="19">一票 = 一个输出任务    ·    SFA、SFB 分别是 A、B 的缩放因子</text>
+<text x="1548" y="1082.84" text-anchor="end" fill="#475e78" font-weight="500" font-size="19">BM = BLOCK_M，即每个 M 块的 token 行数</text>
+</svg>

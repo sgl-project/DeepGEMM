@@ -101,51 +101,44 @@ CUTLASS_HOST_DEVICE constexpr PairedTile paired_tile(uint32_t row, uint32_t colu
     return rows == 4 ? PairedTile{(ticket & 2u) + 1, ticket / 4} : PairedTile{1, ticket / 2};
 }
 
-template <uint32_t BlockM>
-struct PairedLoadRing {
-    static_assert(BlockM == 64 or BlockM == 128);
-    static constexpr uint32_t kActBytes = BlockM / 2 * 128;
-    static constexpr uint32_t kWeightBytes = 128 * 128;
-    static constexpr uint32_t kSharedADepth = BlockM == 64 ? 5 : 4;
-    static constexpr uint32_t kSharedBDepth = kSharedADepth + 1;
-    static constexpr uint32_t kDataBytes = kSharedADepth * (kActBytes + 2 * kWeightBytes);
-    uint32_t idx = 0, phase = 0, phases = 0, depth = kSharedADepth;
+CUTLASS_HOST_DEVICE constexpr int paired_epilogue_stages(int block_m) {
+    return block_m == 64 ? 4 : 3;
+}
 
-    CUTLASS_HOST_DEVICE static constexpr uint32_t act(uint32_t slot) {
-        return (BlockM == 64 and slot == kSharedADepth ? 6 : slot) * kActBytes;
+CUTLASS_HOST_DEVICE constexpr int paired_barrier_bytes(int block_m) {
+    return (paired_epilogue_stages(block_m) - 2) * 2 * sizeof(uint64_t);
+}
+
+template <uint32_t Stages>
+struct PairedPass {
+    uint32_t begin = 0, end = 0, total = 0;
+    bool first = false, refill = false;
+
+    CUTLASS_HOST_DEVICE constexpr bool needs_task() const {
+        return not first and end == total;
     }
 
-    CUTLASS_HOST_DEVICE static constexpr uint32_t first_weight(uint32_t slot) {
-        return kSharedADepth * kActBytes + slot * kWeightBytes;
+    CUTLASS_HOST_DEVICE constexpr void next(uint32_t blocks, uint32_t& slot) {
+        static_assert(Stages >= 6);
+        if (first) {
+            const auto length = end - begin;
+            slot = (slot < length ? slot + Stages : slot) - length;
+            first = false;
+            refill = true;
+            return;
+        }
+        begin = needs_task() ? 0 : end;
+        total = blocks;
+        refill = false;
+        first = true;
+        constexpr auto kWindow = Stages / 3 * 3;
+        const auto remaining = total - begin;
+        const auto length = remaining < kWindow + 3 ? kWindow - 3 : kWindow;
+        end = remaining <= Stages ? total : begin + length;
     }
 
-    CUTLASS_HOST_DEVICE static constexpr uint32_t weight(uint32_t slot) {
-        if (slot == kSharedADepth)
-            return (BlockM == 64 ? 10 : 7) * kActBytes;
-        return first_weight(kSharedADepth + slot);
-    }
-
-    CUTLASS_HOST_DEVICE static constexpr uint32_t first_act(uint32_t slot) {
-        if constexpr (BlockM == 64)
-            return (slot == 5 ? 7 : 5 + 4 * slot + (slot == 2)) * kActBytes;
-        return (5 + slot + 2 * (slot >= 2)) * kActBytes;
-    }
-
-    CUTLASS_HOST_DEVICE constexpr uint32_t parity(uint32_t slot) const { return (phases >> slot) & 1u; }
-
-    CUTLASS_HOST_DEVICE constexpr bool begin(bool share_b) {
-        const bool reclaim = not share_b and depth == kSharedBDepth;
-        if (depth != kSharedADepth + uint32_t(share_b))
-            idx = 0;
-        depth = kSharedADepth + uint32_t(share_b);
-        phase = parity(idx);
-        return reclaim;
-    }
-
-    CUTLASS_HOST_DEVICE constexpr PairedLoadRing next() const {
-        const uint32_t next_idx = idx + 1 == depth ? 0u : idx + 1;
-        return {next_idx, parity(next_idx), phases ^ (1u << idx), depth};
-    }
+    CUTLASS_HOST_DEVICE constexpr bool keep_activation(bool share_b) const { return refill and not share_b; }
+    CUTLASS_HOST_DEVICE constexpr bool keep_weight(bool share_b) const { return refill and share_b; }
 };
 
 template <bool kHasSharedExperts>

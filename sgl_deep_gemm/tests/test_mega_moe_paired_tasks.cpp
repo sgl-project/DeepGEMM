@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdint>
@@ -31,41 +32,43 @@ void check_tiles() {
     }
 }
 
-template <uint32_t BlockM>
+template <uint32_t Stages>
 void check_ring() {
-    using Ring = PairedLoadRing<BlockM>;
-    constexpr auto extra = Ring::kSharedADepth;
-    for (uint32_t sequence = 0; sequence < 256; ++ sequence) {
-        Ring ring;
-        std::array<uint32_t, Ring::kSharedBDepth> generation{}, waited{};
-        struct Owner { uint32_t slot, generation; };
-        std::array<Owner, Ring::kDataBytes / Ring::kActBytes> pages{};
-        for (uint32_t step = 0; step < 4; ++ step) {
-            const auto claim = sequence >> (2 * step);
-            const bool share_b = claim & 1;
-            if (ring.begin(share_b))
-                waited[extra] = generation[extra];
-            assert(ring.depth == extra + uint32_t(share_b));
-            for (uint32_t block = 0; block < ((claim & 2) ? 28u : 20u); ++ block) {
-                const auto slot = ring.idx;
-                assert(slot < ring.depth and ring.phase == (generation[slot] & 1u));
-                waited[slot] = generation[slot] ++;
-                const auto write = [&](uint32_t offset, uint32_t bytes) {
-                    assert(offset % Ring::kActBytes == 0 and offset + bytes <= Ring::kDataBytes);
-                    for (uint32_t pos = offset; pos < offset + bytes; pos += Ring::kActBytes) {
-                        auto& owner = pages[pos / Ring::kActBytes];
-                        assert(waited[owner.slot] >= owner.generation);
-                        owner = {slot, generation[slot]};
-                    }
-                };
-                write(Ring::act(slot), Ring::kActBytes);
-                write(Ring::weight(slot), Ring::kWeightBytes);
-                if (share_b)
-                    write(Ring::first_act(slot), Ring::kActBytes);
-                else
-                    write(Ring::first_weight(slot), Ring::kWeightBytes);
-                ring = ring.next();
+    PairedPass<Stages> pass;
+    uint32_t slot = 0, base = 0;
+    std::array<uint32_t, Stages> generations{};
+    for (uint32_t blocks = 1; blocks <= 64; ++ blocks) {
+        for (const bool share_b : {false, false, true, true}) {
+            const auto run = [&](uint32_t begin, uint32_t end, bool refill) {
+                assert(pass.needs_task() == (begin == 0 and not refill));
+                pass.next(blocks, slot);
+                assert(pass.begin == begin and pass.end == end and pass.total == blocks);
+                assert(pass.first != refill and pass.refill == refill);
+                assert(pass.keep_activation(share_b) == (refill and not share_b));
+                assert(pass.keep_weight(share_b) == (refill and share_b));
+                assert(end - begin <= Stages and (end == blocks or end % 3 == 0));
+                for (uint32_t block = begin; block < end; ++ block) {
+                    const auto index = base + block;
+                    assert(slot == index % Stages);
+                    assert(generations[slot] == 2 * (index / Stages) + pass.refill);
+                    ++ generations[slot];
+                    if (++ slot == Stages)
+                        slot = 0;
+                }
+            };
+
+            for (uint32_t begin = 0; begin < blocks; ) {
+                auto end = blocks;
+                if (blocks - begin > Stages) {
+                    const auto last_k96_group = (blocks / 3 - 1) * 3;
+                    end = std::min(begin + Stages / 3 * 3, last_k96_group);
+                }
+                run(begin, end, false);
+                run(begin, end, true);
+                begin = end;
             }
+            assert(pass.needs_task());
+            base += blocks;
         }
     }
 }
@@ -73,6 +76,7 @@ void check_ring() {
 int main() {
     check_tiles<64, 20>();
     check_tiles<128, 14>();
-    check_ring<64>();
-    check_ring<128>();
+    check_ring<9>();
+    check_ring<7>();
+    static_assert(paired_barrier_bytes(64) == 32 and paired_barrier_bytes(128) == 16);
 }

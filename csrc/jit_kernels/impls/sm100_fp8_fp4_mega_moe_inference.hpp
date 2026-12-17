@@ -194,7 +194,9 @@ static void sm100_fp8_fp4_mega_moe(
         DG_HOST_ASSERT(l1_weights.is_contiguous() and l2_weights.is_contiguous());
     }
 
+    const auto pair_bytes = sched::paired_barrier_bytes(config.block_m);
     const bool pair_tasks = deep_jit::get_env<int>("DG_MEGA_MOE_PAIR_TASKS", 0) == 1 and
+        config.smem_size + pair_bytes <= SM100ArchSpec::smem_capacity and
         config.mainloop == MegaMoEMainloop::SM103UltraK96 and use_shuffled_weights and is_gated and
         not config.use_l1_lead and config.use_simt_pull and num_experts_per_rank <= 64 and
         hidden <= 8192 and hidden % 1024 == 0 and intermediate_hidden % 1024 == 0 and
@@ -426,10 +428,11 @@ static void __instantiate_kernel() {{
     y.scalar_type() == torch::kFloat8_e4m3fn ? "true" : "false",
     config.use_async_l2_release ? "true" : "false",
     pair_tasks ? "true" : "false"));
+    const int launch_smem = config.smem_size + (pair_tasks ? pair_bytes : 0);
     // Launch
     launch_with_shared_memory_mode(
-        get_smem_mode_for_mega_moe(config.smem_size), kernel, {
-            .num_smem_bytes = config.smem_size,
+        get_smem_mode_for_mega_moe(launch_smem), kernel, {
+            .num_smem_bytes = launch_smem,
             .grid_dim = dim3(num_sms, 1, 1),
             .block_dim = dim3(config.num_dispatch_threads + config.num_non_epilogue_threads + config.num_epilogue_threads, 1, 1),
             .cluster_dim = dim3(2, 1, 1),
