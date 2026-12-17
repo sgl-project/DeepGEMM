@@ -172,7 +172,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         assert block_m in (64, 128)
         counts = torch.bincount(topk_idx[topk_idx >= 0], minlength=num_experts)
         blocks = (counts + block_m - 1) // block_m
-        assert (blocks >= 2).any() and (blocks % 2 == 1).any(), 'need both weight and activation sharing'
+        assert (blocks >= 2).any() and (blocks % 2 == 1).any(), 'need both shared weights and unpaired tails'
+
         def jit_sources():
             return {path.read_text() for path in Path(cache.name).glob('cache/sm100_fp8_fp4_mega_moe.*/kernel.cu')}
 
@@ -240,9 +241,9 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--num-max-tokens-per-rank', type=int, default=8192)
-    parser.add_argument('--num-tokens', type=int, default=2048)
-    parser.add_argument('--hidden', type=int, default=4096)
-    parser.add_argument('--intermediate-hidden', type=int, default=4096)
+    parser.add_argument('--num-tokens', type=int)
+    parser.add_argument('--hidden', type=int)
+    parser.add_argument('--intermediate-hidden', type=int)
     parser.add_argument('--num-experts', type=int, default=64, help='local experts on this rank')
     parser.add_argument('--num-global-experts', type=int, default=256)
     parser.add_argument('--num-topk', type=int, default=8)
@@ -253,6 +254,14 @@ if __name__ == '__main__':
                         help='time the mega kernel N times per weight layout')
     parser.add_argument('--check-pairs', action='store_true', help='check SM103 paired scheduling against single tasks')
     args = parser.parse_args()
+    if args.num_tokens is None:
+        args.num_tokens = 704 if args.check_pairs else 2048
+    if args.hidden is None:
+        args.hidden = 7168 if args.check_pairs else 4096
+    if args.intermediate_hidden is None:
+        args.intermediate_hidden = 5120 if args.check_pairs else 4096
+    if args.check_pairs and (args.hidden, args.intermediate_hidden) != (7168, 5120):
+        parser.error('pairing requires --hidden 7168 --intermediate-hidden 5120')
     assert args.num_tokens <= args.num_max_tokens_per_rank
     torch.multiprocessing.spawn(test, args=(1, args), nprocs=1)
     sys.exit(0)

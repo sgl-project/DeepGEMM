@@ -17,11 +17,13 @@ SM100 Mega MoE sizes `BLOCK_M` from the expected tokens per expert, assuming eve
 
 ### Experimental paired Mega MoE tasks (SM103)
 
-Set `DG_MEGA_MOE_PAIR_TASKS=1` on all ranks to try paired scheduling. The default is off. The switch does not change `BLOCK_M`. It applies to gated, routed-only NVFP4 with TRT-LLM weights, the K96 mainloop, SIMT pull, a full token pool and no L1 lead. The current specializations require at most 64 local experts, hidden and intermediate dimensions divisible by 1024, hidden at most 8192, two epilogue warpgroups and the standard store tiles for `BLOCK_M` 64 or 128. Unsupported configurations keep the single-task path.
+Set `DG_MEGA_MOE_PAIR_TASKS=1` on all ranks to try paired scheduling. It is off by default and does not change `BLOCK_M`. The specialization targets gated, routed-only NVFP4 with TRT-LLM weights, hidden size 7168, intermediate size 5120 and plain BF16 combine without broadcast or fused post-processing. It requires the SM103 K96 mainloop, SIMT pull, a full token pool with fewer than 65,536 M blocks, no L1 lead, at most 64 local experts, two epilogue warpgroups and standard store tiles. Other configurations use single-task scheduling.
 
-Each cluster claims two outputs within one expert and locality domain. Adjacent M tiles keep B and SFB resident and replace A and SFA in place. An odd last M tile pairs adjacent N groups instead: keep A and SFA, replace B and SFB. A slot holds just one activation and one weight tile, as in the single-task path. The two outputs have separate accumulators and retain their original K reduction order.
+Each cluster claims a pair of adjacent M tiles for the same expert and N group. If an expert has an odd number of M tiles, the last tile runs independently over the full K dimension. The scheduler counts logical rows (pairs or singletons), but token pool offsets and completion counters still refer to physical tiles. Paired outputs use independent accumulators and retain their original K reduction order.
 
-The first pass consumes a window of K blocks. Each slot's last reader signals the empty barrier (after MMA 3, 6 and 8 for each three-stage K96 group). Only the changing operand is refilled. The resident loader also waits for the release and contributes a zero-byte arrival, keeping four full-barrier arrivals across both CTAs. The second pass revisits the same slots, waits for the refill and releases them for the next window. Each slot cycles through both barrier phases before reuse, even when the window crosses the ring boundary. Only the last window can have a K64 tail.
+The scheduler packs physical and logical row counts into the high and low halves of a 32-bit prefix sum. It interleaves two consecutive logical rows within each expert and locality domain so that adjacent claims can use the same weight columns. Before interleaving the two GEMMs, each domain schedules at least two thirds of its first-GEMM waves, subject to the existing dependency and small-workload rules. This gives the second GEMM more ready inputs without waiting for all first-GEMM work to finish.
+
+The loaders and MMA warp use the same fixed sequence of K windows. Within each window, the first output releases each slot after its last read (MMAs 3, 6 and 8 in each three-stage K96 group). The activation loader replaces A and SFA in place. B and SFB stay resident; the weight loader waits for the same release and contributes a zero-byte arrival. The second output waits for the refill and consumes the same slots. Each physical slot tracks its own barrier phase because a pair visits it twice while a singleton visits it once. Only the last window can have a K64 tail.
 
 The physical ring keeps all 9 stages at BM64 or 7 at BM128. Non-final windows contain whole K96 groups, so the number of stages in a window can be smaller than the ring. The extra TMEM accumulator barriers add 32 or 16 bytes per CTA respectively. If the launch would exceed the SMEM limit, pairing stays off. [Slot lifetime diagram (中文)](megamoe-pairs-zh.svg)
 
@@ -32,7 +34,8 @@ c++ -std=c++20 -O2 -I"$CUDA_HOME/include" -I"$CUDA_HOME/include/cccl" -Ithird-pa
     sgl_deep_gemm/tests/test_mega_moe_paired_tasks.cpp -o /tmp/check_mega_moe_pairs && /tmp/check_mega_moe_pairs
 for tokens in 320 704; do
     python3 sgl_deep_gemm/tests/test_mega_moe_nvfp4_trtllm.py --check-pairs --num-experts 32 \
-        --num-global-experts 32 --num-topk 4 --num-tokens "$tokens" --num-max-tokens-per-rank 7680
+        --hidden 7168 --intermediate-hidden 5120 --num-global-experts 32 --num-topk 4 \
+        --num-tokens "$tokens" --num-max-tokens-per-rank 7680
 done
 ```
 

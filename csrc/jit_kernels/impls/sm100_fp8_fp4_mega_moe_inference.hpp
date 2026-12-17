@@ -195,15 +195,19 @@ static void sm100_fp8_fp4_mega_moe(
     }
 
     const auto pair_bytes = sched::paired_barrier_bytes(config.block_m);
-    const bool pair_tasks = deep_jit::get_env<int>("DG_MEGA_MOE_PAIR_TASKS", 0) == 1 and
+    const bool pair_tasks = config.mainloop == MegaMoEMainloop::SM103UltraK96 and use_shuffled_weights and is_gated and
         config.smem_size + pair_bytes <= SM100ArchSpec::smem_capacity and
-        config.mainloop == MegaMoEMainloop::SM103UltraK96 and use_shuffled_weights and is_gated and
+        y.scalar_type() == torch::kBFloat16 and not use_fp8_combine and not broadcast_y and not with_post_expert_norm and
+        not combine_epilogue.rms_weights and not combine_epilogue.residual and not combine_epilogue.extra_residual and
+        not combine_epilogue.residual_out and
         not config.use_l1_lead and config.use_simt_pull and num_experts_per_rank <= 64 and
-        hidden <= 8192 and hidden % 1024 == 0 and intermediate_hidden % 1024 == 0 and
+        hidden == 7168 and intermediate_hidden == 5120 and config.block_k == 256 and
+        config.num_ring_tokens / config.block_m < 65536 and
         config.num_ring_tokens >= layout::get_num_max_pool_tokens(num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank) and
         config.num_epilogue_threads == 256 and config.store_block_m_l1 == config.block_m / 4 and
         config.store_block_m_l2 == config.block_m / 4 and
-        ((config.block_m == 64 and config.num_stages >= 9) or (config.block_m == 128 and config.num_stages >= 7));
+        ((config.block_m == 64 and config.num_stages == 9) or (config.block_m == 128 and config.num_stages == 7)) and
+        deep_jit::get_env<int>("DG_MEGA_MOE_PAIR_TASKS", 0) == 1;
 
     // Make tensormap
     const bool is_packed_fp4 = mma_kind == MmaKind::NVFP4 or mma_kind == MmaKind::MXFP4;
