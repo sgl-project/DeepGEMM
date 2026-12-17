@@ -71,7 +71,7 @@
 <rect x="78" y="717.0" width="48" height="38" rx="9" fill="#eaf0ff" stroke="transparent" stroke-width="1"/>
 <text x="102.0" y="743.2" text-anchor="middle" fill="#2755cc" font-weight="700" font-size="20">02</text>
 <text x="142" y="746.08" text-anchor="start" fill="#132844" font-weight="700" font-size="28">K96：每批先算第一票，再回放第二票</text>
-<text x="80" y="804.92" text-anchor="start" fill="#475e78" font-weight="500" font-size="22">每 3 个 K256 槽为一组。两票不逐条交错发射 MMA。</text>
+<text x="80" y="804.92" text-anchor="start" fill="#475e78" font-weight="500" font-size="22">每组 3 个 K256 槽，在第 3、6、8 次 MMA 后依次放行。</text>
 <rect x="80" y="838" width="304" height="108" rx="14" fill="#eaf0ff" stroke="transparent" stroke-width="1"/>
 <text x="232" y="878.28" text-anchor="middle" fill="#2755cc" font-weight="700" font-size="23">第一票  ·  计算本批</text>
 <text x="232" y="921.2" text-anchor="middle" fill="#132844" font-weight="500" font-size="20">累加链 X：K0 → K1 → …</text>
@@ -84,24 +84,25 @@
 <rect x="818" y="688" width="734" height="354" rx="22" fill="#ffffff" stroke="#d7e1ed" stroke-width="1.5"/>
 <rect x="848" y="717.0" width="48" height="38" rx="9" fill="#eaf0ff" stroke="transparent" stroke-width="1"/>
 <text x="872.0" y="743.2" text-anchor="middle" fill="#2755cc" font-weight="700" font-size="20">03</text>
-<text x="912" y="746.08" text-anchor="start" fill="#132844" font-weight="700" font-size="28">每个 CTA 的 SMEM 槽数</text>
+<text x="912" y="746.08" text-anchor="start" fill="#132844" font-weight="700" font-size="28">每个 CTA 的 SMEM 布局</text>
 <rect x="1330" y="716.0" width="190" height="40" rx="9" fill="#f0f4f9" stroke="transparent" stroke-width="1"/>
-<text x="1425.0" y="743.2" text-anchor="middle" fill="#475e78" font-weight="700" font-size="20">原版 BM 不变</text>
-<rect x="1340" y="774" width="180" height="180" rx="12" fill="#eaf0ff" stroke="transparent" stroke-width="1"/>
-<text x="909" y="805.2" text-anchor="middle" fill="#475e78" font-weight="700" font-size="20">块大小</text>
-<text x="1060" y="805.2" text-anchor="middle" fill="#475e78" font-weight="700" font-size="20">新版每槽</text>
-<text x="1234" y="805.2" text-anchor="middle" fill="#475e78" font-weight="700" font-size="20">上一版共享 B</text>
-<text x="1430" y="805.2" text-anchor="middle" fill="#2755cc" font-weight="700" font-size="20">新版两种配对</text>
-<text x="909" y="864.28" text-anchor="middle" fill="#132844" font-weight="700" font-size="23">BM64</text>
-<text x="1060" y="864.28" text-anchor="middle" fill="#132844" font-weight="700" font-size="23">24 KiB</text>
-<text x="1234" y="864.28" text-anchor="middle" fill="#475e78" font-weight="500" font-size="23">6 槽</text>
-<path d="M1304 856 H1355 m-9 -8 l9 8 -9 8" stroke="#2755cc" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
-<text x="1430" y="866.08" text-anchor="middle" fill="#2755cc" font-weight="900" font-size="28">9 槽</text>
-<text x="909" y="929.28" text-anchor="middle" fill="#132844" font-weight="700" font-size="23">BM128</text>
-<text x="1060" y="929.28" text-anchor="middle" fill="#132844" font-weight="700" font-size="23">28 KiB</text>
-<text x="1234" y="929.28" text-anchor="middle" fill="#475e78" font-weight="500" font-size="23">5 槽</text>
-<path d="M1304 921 H1355 m-9 -8 l9 8 -9 8" stroke="#2755cc" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
-<text x="1430" y="931.08" text-anchor="middle" fill="#2755cc" font-weight="900" font-size="28">7 槽</text>
+<text x="1425.0" y="743.2" text-anchor="middle" fill="#475e78" font-weight="700" font-size="20">两种配对通用</text>
+<rect x="1390" y="774" width="130" height="180" rx="12" fill="#eaf0ff" stroke="transparent" stroke-width="1"/>
+<text x="905" y="805.2" text-anchor="middle" fill="#475e78" font-weight="700" font-size="20">块大小</text>
+<text x="1035" y="805.2" text-anchor="middle" fill="#006d63" font-weight="700" font-size="20">A + SFA</text>
+<text x="1170" y="805.2" text-anchor="middle" fill="#904707" font-weight="700" font-size="20">B + SFB</text>
+<text x="1305" y="805.2" text-anchor="middle" fill="#475e78" font-weight="700" font-size="20">每槽合计</text>
+<text x="1455" y="805.2" text-anchor="middle" fill="#2755cc" font-weight="700" font-size="20">流水深度</text>
+<text x="905" y="864.28" text-anchor="middle" fill="#132844" font-weight="700" font-size="23">BM64</text>
+<text x="1035" y="863.92" text-anchor="middle" fill="#006d63" font-weight="700" font-size="22">6 KiB</text>
+<text x="1170" y="863.92" text-anchor="middle" fill="#904707" font-weight="700" font-size="22">18 KiB</text>
+<text x="1305" y="864.28" text-anchor="middle" fill="#132844" font-weight="700" font-size="23">24 KiB</text>
+<text x="1455" y="866.08" text-anchor="middle" fill="#2755cc" font-weight="900" font-size="28">9 槽</text>
+<text x="905" y="929.28" text-anchor="middle" fill="#132844" font-weight="700" font-size="23">BM128</text>
+<text x="1035" y="928.92" text-anchor="middle" fill="#006d63" font-weight="700" font-size="22">10 KiB</text>
+<text x="1170" y="928.92" text-anchor="middle" fill="#904707" font-weight="700" font-size="22">18 KiB</text>
+<text x="1305" y="929.28" text-anchor="middle" fill="#132844" font-weight="700" font-size="23">28 KiB</text>
+<text x="1455" y="931.08" text-anchor="middle" fill="#2755cc" font-weight="900" font-size="28">7 槽</text>
 <path d="M850 971 l670 0" stroke="#d7e1ed" stroke-width="1.5" stroke-linecap="round"/>
 <text x="850" y="1013.2" text-anchor="start" fill="#475e78" font-weight="500" font-size="20">每槽大小包含缩放因子，未计入 barrier 占用的空间。</text>
 <text x="51" y="1082.84" text-anchor="start" fill="#475e78" font-weight="500" font-size="19">一票 = 一个输出任务    ·    SFA、SFB 分别是 A、B 的缩放因子</text>
