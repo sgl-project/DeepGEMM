@@ -15,6 +15,25 @@ K-grouped FP8 GEMM and its scale-packing helper preserve compact per-group scali
 
 SM100 Mega MoE sizes `BLOCK_M` from the expected tokens per expert, assuming every EP rank sends as many tokens as the local rank. Under attention data parallelism the ranks can be uneven, and an idle rank would then pick the smallest tile while it still computes the experts other ranks route to it. Pass `global_num_tokens` (the real token count summed over all EP ranks, identical on every rank) to `fp8_fp4_mega_moe`, `nvfp4_mega_moe`, or `bf16_mega_moe` to size tiles from the EP-wide load; pass the same value to `get_block_m_for_mega_moe` when laying out shared-expert scales. The hint only affects tile selection, and omitting it keeps the previous heuristic.
 
+### Experimental paired Mega MoE tasks (SM103)
+
+Set `DG_MEGA_MOE_PAIR_TASKS=1` on all ranks to try paired scheduling. The default is off. The switch does not change `BLOCK_M`. It applies to gated, routed-only NVFP4 with TRT-LLM weights, the K96 mainloop, SIMT pull, a full token pool and no L1 lead. The current specializations require at most 64 local experts, hidden and intermediate dimensions divisible by 1024, hidden at most 8192, two epilogue warpgroups and the standard store tiles for `BLOCK_M` 64 or 128. Unsupported configurations keep the single-task path.
+
+Each cluster claims two outputs within one expert and locality domain. Adjacent M tiles share weights; an odd last M tile shares activations across adjacent N groups. The activation loader issues the private weight before waiting for activations. Sharing weights frees enough storage for an additional load stage (5 to 6 at BM64, 4 to 5 at BM128). Each physical slot keeps its own barrier phase. Switching back to shared activations requires the activation loader to wait for the borrowed slot before writing its private weight. The two outputs have separate accumulators and retain their original K reduction order.
+
+Run the host-side schedule checks from the repository root with `CUDA_HOME` set, then the bitwise comparisons on an SM103 GPU:
+
+```bash
+c++ -std=c++20 -O2 -I"$CUDA_HOME/include" -I"$CUDA_HOME/include/cccl" -Ithird-party/cutlass/include -Ideep_gemm/include \
+    sgl_deep_gemm/tests/test_mega_moe_paired_tasks.cpp -o /tmp/check_mega_moe_pairs && /tmp/check_mega_moe_pairs
+for tokens in 320 704; do
+    python3 sgl_deep_gemm/tests/test_mega_moe_nvfp4_trtllm.py --check-pairs --num-experts 32 \
+        --num-global-experts 32 --num-topk 4 --num-tokens "$tokens" --num-max-tokens-per-rank 7680
+done
+```
+
+### Validation
+
 Run wheel validation with `bash sgl_deep_gemm/run_tests.sh`. The Mega MoE reference comparisons require DeepEP with `ElasticBuffer`; Mega Gate and Mega mHC also require TileKernels and TileLang. Install the validation extras with `pip install 'sgl-deep-gemm[dev]'` (TileLang 0.1.9 and TileKernels 1.0.0). It runs legacy, lazy-init, and compute-sanitizer checks; `--skip-sanitizer` is available for ordinary development runs. Distributed MegaMoE runs include separate Hopper numerical accuracy coverage; the sanitizer's automatic discovery covers single-process tests and reports distributed entrypoints separately.
 
 Run `bash sgl_deep_gemm/run_tests.sh --release` for reduced attention coverage and focused `memcheck`/`synccheck`, targeting a release gate under one hour. Selected cases retain their original assertions; other ordinary and distributed tests remain unchanged. The default command keeps the full suite; the table shows release / full attention case counts.

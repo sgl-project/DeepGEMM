@@ -194,6 +194,15 @@ static void sm100_fp8_fp4_mega_moe(
         DG_HOST_ASSERT(l1_weights.is_contiguous() and l2_weights.is_contiguous());
     }
 
+    const bool pair_tasks = deep_jit::get_env<int>("DG_MEGA_MOE_PAIR_TASKS", 0) == 1 and
+        config.mainloop == MegaMoEMainloop::SM103UltraK96 and use_shuffled_weights and is_gated and
+        not config.use_l1_lead and config.use_simt_pull and num_experts_per_rank <= 64 and
+        hidden <= 8192 and hidden % 1024 == 0 and intermediate_hidden % 1024 == 0 and
+        config.num_ring_tokens >= layout::get_num_max_pool_tokens(num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank) and
+        config.num_epilogue_threads == 256 and config.store_block_m_l1 == config.block_m / 4 and
+        config.store_block_m_l2 == config.block_m / 4 and
+        ((config.block_m == 64 and config.num_stages >= 9) or (config.block_m == 128 and config.num_stages >= 7));
+
     // Make tensormap
     const bool is_packed_fp4 = mma_kind == MmaKind::NVFP4 or mma_kind == MmaKind::MXFP4;
     const int kGranK = config.gran_k;
@@ -371,7 +380,7 @@ static void __instantiate_kernel() {{
         {}, {},
         {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, {}, {}, {}, {},
-        {}, {}, {}, {}, {}
+        {}, {}, {}, {}, {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -415,7 +424,8 @@ static void __instantiate_kernel() {{
     combine_epilogue.extra_residual != nullptr ? "true" : "false",
     combine_epilogue.residual_out != nullptr ? "true" : "false",
     y.scalar_type() == torch::kFloat8_e4m3fn ? "true" : "false",
-    config.use_async_l2_release ? "true" : "false"));
+    config.use_async_l2_release ? "true" : "false",
+    pair_tasks ? "true" : "false"));
     // Launch
     launch_with_shared_memory_mode(
         get_smem_mode_for_mega_moe(config.smem_size), kernel, {
