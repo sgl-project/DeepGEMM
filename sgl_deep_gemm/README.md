@@ -21,13 +21,17 @@ Set `DG_MEGA_MOE_PAIR_TASKS=1` on all ranks to try paired scheduling. It is off 
 
 Each cluster claims a pair of adjacent M tiles for the same expert and N group. If an expert has an odd number of M tiles, the last tile runs independently over the full K dimension. The scheduler counts logical rows (pairs or singletons), but token pool offsets and completion counters still refer to physical tiles. Paired outputs use independent accumulators and retain their original K reduction order.
 
-The scheduler packs physical and logical row counts into the high and low halves of a 32-bit prefix sum. It interleaves two consecutive logical rows within each expert and locality domain so that adjacent claims can use the same weight columns. Before interleaving the two GEMMs, each domain schedules at least two thirds of its first-GEMM waves, subject to the existing dependency and small-workload rules. This gives the second GEMM more ready inputs without waiting for all first-GEMM work to finish.
+When the longest expert spans at least three M tiles, dispatch and scheduling start with a bounded set of small experts (1–16 tokens). They take the first such experts in index order, up to `ceil(4 * clusters / GEMM1_N_clusters)` (eight at 146 SMs). This lets the first clusters start while dispatch fills larger tiles. The rest retain the descending M-tile count order.
+
+The scheduler packs physical and logical row counts into the high and low halves of a 32-bit prefix sum. It interleaves two consecutive logical rows within each expert and locality domain so that adjacent claims can use the same weight columns. Before interleaving the two GEMMs, each domain schedules at least two thirds of its first-GEMM waves, subject to the existing dependency and small-workload rules.
 
 The loaders and MMA warp use the same fixed sequence of K windows. Within each window, the first output releases each slot after its last read (MMAs 3, 6 and 8 in each three-stage K96 group). The activation loader replaces A and SFA in place. B and SFB stay resident; the weight loader waits for the same release and contributes a zero-byte arrival. The second output waits for the refill and consumes the same slots. Each physical slot tracks its own barrier phase because a pair visits it twice while a singleton visits it once. Only the last window can have a K64 tail.
 
-The physical ring keeps all 9 stages at BM64 or 7 at BM128. Non-final windows contain whole K96 groups, so the number of stages in a window can be smaller than the ring. The extra TMEM accumulator barriers add 32 or 16 bytes per CTA respectively. If the launch would exceed the SMEM limit, pairing stays off. [Slot lifetime diagram (中文)](megamoe-pairs-zh.svg)
+The physical ring keeps all 9 stages at BM64 or 7 at BM128. Non-final windows contain whole K96 groups, so the number of stages in a window can be smaller than the ring. Each three-stage group uses all four TMEM scale slots in order. The K64 tail starts four base slots into the twelve-slot scale buffer and takes at most eight, leaving the beginning free for the next K96 group. The extra TMEM accumulator barriers add 32 or 16 bytes per CTA respectively. If the launch would exceed the SMEM limit, pairing stays off. [Slot lifetime diagram (中文)](megamoe-pairs-zh.svg)
 
-Run the host-side schedule checks from the repository root with `CUDA_HOME` set, then the bitwise comparisons on an SM103 GPU:
+The epilogue saves the claim locally and releases its scheduler slot when the first accumulator is ready. The second output still waits on its own accumulator. This releases only the task descriptor, not the SMEM operands or TMEM accumulators.
+
+Run the host-side schedule checks from the repository root with `CUDA_HOME` set, then the bitwise comparisons on an SM103 GPU. Add `--bench 30` to `--check-pairs` to time both `trtllm` and `trtllm-paired` with the same weights.
 
 ```bash
 c++ -std=c++20 -O2 -I"$CUDA_HOME/include" -I"$CUDA_HOME/include/cccl" -Ithird-party/cutlass/include -Ideep_gemm/include \

@@ -660,10 +660,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     );
 
     // MMA pipeline and TMA phases
-    struct SingleTaskPipeline {
-        uint32_t slot = 0, phase = 0;
+    struct SingleTaskCursor {
+        uint32_t phase = 0, slot = 0;
     };
-    cute::conditional_t<kPairTasks, sched::FixedWindows<kNumStages>, SingleTaskPipeline> windows;
+    struct Pipeline : cute::conditional_t<kPairTasks, sched::FixedWindows<kNumStages>, SingleTaskCursor> {
+        uint32_t sf_ring_slot = 0;
+    } windows;
     auto& stage_idx = windows.slot;
     auto& phase = windows.phase;
     const auto advance_stage = [&]() {
@@ -1805,10 +1807,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             auto b_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_N, UMMA_BLOCK_K_BYTES, kSwizzleBMode>(shared_storage.smem_b[0], 0, 0);
             const uint32_t a_desc_lo = a_desc.lo;
             const uint32_t b_desc_lo = b_desc.lo;
-            auto a_desc_k96 = a_desc;
-            auto b_desc_k96 = b_desc;
-            a_desc_k96.lbo_mode_ = 1u;
-            b_desc_k96.lbo_mode_ = 1u;
 
             // The K=64 path: every weight tile (packed FP4 routed or split FP8 shared) and the split shared A tiles
             // are 64-byte rows with 64B swizzle; routed A tiles keep the descriptors above
@@ -1832,7 +1830,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             uint32_t current_iter_idx = 0;
             // SF slot indices, kept in `[0, num_slots)` so taking a slot needs no modulo
             [[maybe_unused]] uint32_t sf_slot_counter = 0;
-            [[maybe_unused]] uint32_t sf_ring_slot_counter = 0;
+            auto& sf_ring_slot_counter = windows.sf_ring_slot;
             [[maybe_unused]] auto take_slot = [](uint32_t& counter, const uint32_t& num_slots) {
                 const uint32_t slot = counter;
                 counter = (slot + 1u == num_slots) ? 0u : slot + 1u;
@@ -1866,6 +1864,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 if constexpr (kMainloop == MegaMoEMainloop::SM103UltraK96) {
                     // SM103 Ultra K=96 mainloop: 3 BLOCK_K=256 stages (768 FP4) -> 8 K=96 MMAs (1.5x TC peak).
                     // Any remainder stages (`num_k_blocks % 3 != 0`) fall through to the `Default` loop below.
+                    auto a_desc_k96 = a_desc;
+                    auto b_desc_k96 = b_desc;
+                    a_desc_k96.lbo_mode_ = 1u;
+                    b_desc_k96.lbo_mode_ = 1u;
                     auto instr_desc_k96 = instr_desc;
                     instr_desc_k96.k_size_ = 1u;
                     const uint32_t sfa_chunk_stride = (umma_n > 128u) ? 8u : 4u;
@@ -1934,6 +1936,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
                         // The 4 SF ring slots of this group, taken in pair order by every lane ahead of the waits
                         uint32_t sfa_b, sfb_b, p1_sfa_b, p1_sfb_b, p2_sfa_b, p2_sfb_b, p3_sfa_b, p3_sfb_b;
+                        if constexpr (kPairTasks)
+                            sf_ring_slot_counter = 0;
                         next_k96_slot(sfa_b, sfb_b);
                         next_k96_slot(p1_sfa_b, p1_sfb_b);
                         next_k96_slot(p2_sfa_b, p2_sfb_b);
@@ -1987,7 +1991,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     // `take_slot` does not wrap a counter that starts out of range: each ring slot must hold 3 base slots
                     DG_STATIC_ASSERT(kMainloopPlan.num_base_sf_slots == 3u * kMainloopPlan.num_ring_slots,
                                      "The K=64 tail maps each K=96 ring slot to 3 base SF slots");
-                    sf_slot_counter = sf_ring_slot_counter * 3u;
+                    sf_slot_counter = kPairTasks ? 4u : sf_ring_slot_counter * 3u;
                 } else if constexpr (kMainloop == MegaMoEMainloop::SM107K128) {
                     // SM107 K=128 FP4 mainloop: 2 MMAs per BLOCK_K=256 stage (no cross-stage grouping, no `Default` tail).
                     // {k_size_upper_=bit3, k_size_lower_=bit31} = {1, 0} selects dense K=128.
@@ -2166,6 +2170,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 }
             };
             while (scheduler.get_next_task(task_info)) {
+                const bool is_split_k = kSplitSharedK and task_info.is_shared();
+                const auto num_k_blocks = task_info.shape_k / (is_split_k ? SHARED_BLOCK_K : BLOCK_K);
                 const auto last_n = task_info.get_umma_aligned_valid_m();
                 auto last_desc = task_info.is_shared() ? shared_instr_desc : routed_instr_desc;
                 mma::sm100::update_instr_desc_with_umma_n(last_desc, last_n);
@@ -2183,8 +2189,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 first ? BLOCK_M : last_n, first ? routed_instr_desc : last_desc);
                     });
                 } else {
-                    const bool is_split_k = kSplitSharedK and task_info.is_shared();
-                    const auto num_k_blocks = task_info.shape_k / (is_split_k ? SHARED_BLOCK_K : BLOCK_K);
                     ++ current_iter_idx;
                     run_mma(0, num_k_blocks, true, first_slot, first_phase, last_n, last_desc);
                 }
@@ -2245,9 +2249,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         // Alternates the blockwise-128 amax exchange's barrier phase and buffer parity; both CTAs stay in step
         [[maybe_unused]] uint32_t amax_exchange_idx = 0;
         task_info_t task_info;
-        bool second_output = false;
-        while (scheduler.get_next_task(task_info, kPairTasks and not second_output)) {
-            second_output = kPairTasks and not second_output and task_info.m_block_idx + 1u < task_info.num_m_blocks;
+        bool pending_second = false;
+        task_info_t saved_task;
+        while (pending_second or scheduler.get_next_task(saved_task)) {
+            const bool new_claim = not pending_second;
+            pending_second = kPairTasks and new_claim and saved_task.shares_weight();
+            task_info = pending_second ? saved_task.first_in_pair(BLOCK_M) : saved_task;
             // Wait UMMA arrival
             const auto accum_stage_idx = current_iter_idx % kNumEpilogueStages;
             const auto accum_phase = (current_iter_idx ++ / kNumEpilogueStages) & 1;
@@ -2255,7 +2262,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             ptx::tcgen05_after_thread_sync();
 
             // Now we can release the task
-            if (not second_output)
+            if (new_claim)
                 scheduler.release_task_info();
 
             // Compute offsets
@@ -2761,8 +2768,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             L2KBlockDependency::arrive(workspace.get_l2_full_mask_ptr(ring_block_idx), n_block_idx);
 
                         // Increment L1 empty count for this physical slot (one per N block)
-                        ptx::red_add(
-                            workspace.get_l1_empty_count_ptr(ring_block_idx), 1u);
+                        if constexpr (not kPairTasks)
+                            ptx::red_add(workspace.get_l1_empty_count_ptr(ring_block_idx), 1u);
                     }
                 }
                 __syncwarp();

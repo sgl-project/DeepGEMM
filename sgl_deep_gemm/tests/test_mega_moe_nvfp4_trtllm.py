@@ -203,11 +203,15 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
     if args.bench:
         order = [(name, layout_of(name), w) for name, w in arms.items()]
+        if args.check_pairs:
+            order.insert(2, ('trtllm-paired', 'trtllm', arms['trtllm']))
         if args.aa:
             # A/A control for allocation-placement effects.
             order.append(('megamoe#2', 'megamoe',
                           ((mm_l1.clone(), mm_l1_sf.clone()), (mm_l2.clone(), mm_l2_sf.clone()))))
         for label, layout, weights in order:
+            if args.check_pairs:
+                os.environ['DG_MEGA_MOE_PAIR_TASKS'] = '1' if label == 'trtllm-paired' else '0'
             for _ in range(5):
                 run(weights, layout)
             start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
@@ -235,6 +239,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     buffer.destroy()
     dist.destroy_process_group()
     if args.check_pairs:
+        os.environ['DG_MEGA_MOE_PAIR_TASKS'] = '0'
         cache.cleanup()
 
 

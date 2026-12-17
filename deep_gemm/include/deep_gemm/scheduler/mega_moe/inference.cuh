@@ -132,6 +132,14 @@ CUTLASS_HOST_DEVICE constexpr uint32_t paired_warmup_waves(uint32_t required, ui
     return cute::max(required, math::constexpr_ceil_div(2u * total, 3u));
 }
 
+CUTLASS_HOST_DEVICE constexpr uint32_t paired_startup_experts(uint32_t clusters, uint32_t columns) {
+    return math::constexpr_ceil_div(4u * clusters, columns);
+}
+
+CUTLASS_HOST_DEVICE constexpr bool paired_startup_candidate(uint32_t tokens) {
+    return tokens > 0 and tokens <= 16;
+}
+
 template <bool kHasSharedExperts>
 struct alignas(16) TaskInfo {
     BlockPhase block_phase;
@@ -367,7 +375,7 @@ struct MegaMoEScheduler {
         sched_phase ^= sched_stage_idx == 0;
     }
 
-    CUTLASS_DEVICE bool get_next_task(task_info_t& task_info, bool first_in_pair = false) {
+    CUTLASS_DEVICE bool get_next_task(task_info_t& task_info) {
         task_info_full_barriers[sched_stage_idx].wait(sched_phase);
         // Acquire loads, so the slot release cannot be performed before the reads complete
         DG_STATIC_ASSERT(sizeof(task_info_t) == 2 * sizeof(uint4), "Invalid task info size");
@@ -375,12 +383,6 @@ struct MegaMoEScheduler {
         auto dst = reinterpret_cast<uint4*>(&task_info);
         dst[0] = ptx::ld_acquire_cta_shared(slot);
         dst[1] = ptx::ld_acquire_cta_shared(slot + 1);
-        if constexpr (kPairTasks) {
-            if (first_in_pair and task_info.is_valid() and task_info.shares_weight()) {
-                task_info = task_info.first_in_pair(BLOCK_M);
-                return true;
-            }
-        }
         advance_sched_pipeline();
         return task_info.is_valid();
     }
@@ -455,8 +457,24 @@ struct MegaMoEScheduler {
         // balanced loads. One ballot per occupied bucket and register half: each slot takes the k-th set bit of the
         // ballot that covers it, which keeps the code small (all dispatch warps inline it).
         if constexpr (kEnableLPTSwizzle and not kHasShared and kNumExpertsPerRank <= 64u and kNumExpertsPerRank > 1u) {
-            const uint32_t max_m_blocks = __reduce_max_sync(0xffffffffu, lane_max_nb);
+            uint32_t max_m_blocks = __reduce_max_sync(0xffffffffu, lane_max_nb);
             if (max_m_blocks >= 3u) {
+                if constexpr (kPairTasks) {
+                    constexpr auto limit = paired_startup_experts(kNumSMs / 2, kNumL1Clusters);
+                    constexpr auto priority = kNumRingBlocks + 1u;
+                    uint32_t preceding = 0;
+                    #pragma unroll
+                    for (uint32_t part = 0; part < kNumExpertsPerLane; ++ part) {
+                        const bool candidate = paired_startup_candidate(raw_tokens[part]);
+                        const auto mask = __ballot_sync(0xffffffffu, candidate);
+                        const auto position = preceding + __popc(mask & ((1u << lane_idx) - 1u));
+                        if (candidate and position < limit)
+                            num_m_blocks[part] = priority;
+                        preceding += __popc(mask);
+                    }
+                    if (preceding != 0)
+                        max_m_blocks = priority;
+                }
                 // Position of the k-th (0-based) set bit: binary search on the popcount of the mask's low bits
                 const auto get_kth_set_bit = [](const uint32_t& mask, const uint32_t& k) {
                     uint32_t pos = 0;

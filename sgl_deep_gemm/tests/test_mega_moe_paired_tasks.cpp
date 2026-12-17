@@ -166,6 +166,11 @@ void check_windows(WindowEnds linear1_ends, WindowEnds linear2_ends) {
 }
 
 int main() {
+    static_assert(paired_startup_experts(73, 40) == 8);
+    static_assert(paired_startup_experts(40, 40) == 4);
+    static_assert(not paired_startup_candidate(0));
+    static_assert(paired_startup_candidate(1) and paired_startup_candidate(16));
+    static_assert(not paired_startup_candidate(17));
     static_assert(paired_warmup_waves(0, 0) == 0);
     static_assert(paired_warmup_waves(1, 31) == 21);
     static_assert(paired_warmup_waves(1, 33) == 22);
