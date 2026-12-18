@@ -360,13 +360,16 @@ class HierarchicalSymmBuffer:
         self.ev_bwd0 = torch.cuda.Event()
         self.ev_bwd1 = torch.cuda.Event()
 
-        # Pre-warm NCCL P2P channel to twin rank before steady-state / graph replay.
+        # Pre-warm NCCL P2P channel to twin rank (default stream + comm_stream).
         ops = [
             dist.P2POp(dist.isend, self.fwd_send[:1024], self.twin_global_rank, group=group),
             dist.P2POp(dist.irecv, self.fwd_recv[:1024], self.twin_global_rank, group=group),
         ]
         for req in dist.batch_isend_irecv(ops):
             req.wait()
+        with torch.cuda.stream(self.comm_stream):
+            for req in dist.batch_isend_irecv(ops):
+                req.wait()
         torch.cuda.synchronize(dev)
 
     @property
@@ -571,7 +574,7 @@ def hierarchical_fp8_fp4_mega_moe(
     pre_dispatch_fn: Optional[Callable] = None,
     shared_fn: Optional[Callable[[torch.Tensor], Optional[torch.Tensor]]] = None,
     fp8_bwd: bool = True,
-    fp8_bwd_min_tokens: int = 128,
+    fp8_bwd_min_tokens: int = 512,
     single_pass: bool = True,
     overlap: bool = True,
     pipe: bool = True,
@@ -676,8 +679,8 @@ def hierarchical_fp8_fp4_mega_moe(
         counts[r] + counts[r ^ sym_buffer.node_size] for r in range(sym_buffer.ep_size)
     )
 
-    # Mode A: Single-pass combined [local, remote] MegaMoE inside buf_loc.
-    if single_pass and not capturing and max_pair <= max_t:
+    # Mode A: Single-pass combined [local, remote] MegaMoE inside buf_loc (also CUDA-graph capturable).
+    if single_pass and max_pair <= max_t:
         nfwd_send = (
             _pack_fwd_slice(sym_buffer, rem_ids_i16, sym_buffer.fwd_send, 0, t_loc)
             if t_loc > 0
@@ -685,7 +688,7 @@ def hierarchical_fp8_fp4_mega_moe(
         )
         nfwd_recv = t_twin * sym_buffer.fwd_row_bytes
         shared_out = None
-        if nfwd_send > 0 or nfwd_recv > 0:
+        if (nfwd_send > 0 or nfwd_recv > 0) and not capturing and shared_fn is not None:
             sym_buffer.ev_pack.record(cur_stream)
             with torch.cuda.stream(sym_buffer.comm_stream):
                 sym_buffer.comm_stream.wait_event(sym_buffer.ev_pack)
@@ -695,11 +698,17 @@ def hierarchical_fp8_fp4_mega_moe(
                     sym_buffer.fwd_recv[:nfwd_recv] if nfwd_recv > 0 else None,
                 )
                 sym_buffer.ev_fwd0.record(sym_buffer.comm_stream)
+            shared_out = shared_fn(x)
+            cur_stream.wait_event(sym_buffer.ev_fwd0)
+        else:
+            if nfwd_send > 0 or nfwd_recv > 0:
+                _post_p2p(
+                    sym_buffer,
+                    sym_buffer.fwd_send[:nfwd_send] if nfwd_send > 0 else None,
+                    sym_buffer.fwd_recv[:nfwd_recv] if nfwd_recv > 0 else None,
+                )
             if shared_fn is not None:
                 shared_out = shared_fn(x)
-            cur_stream.wait_event(sym_buffer.ev_fwd0)
-        elif shared_fn is not None:
-            shared_out = shared_fn(x)
 
         t_both = t_loc + t_twin
         if t_twin > 0:
