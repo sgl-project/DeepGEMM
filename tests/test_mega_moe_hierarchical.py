@@ -1,11 +1,11 @@
 """Correctness tests for 2-level hierarchical cross-node MegaMoE.
 
-Runs Triton helper unit tests on a single GPU, and runs full distributed
-hierarchical MegaMoE tests (single-pass, 2-chunk pipeline, 1-chunk overlap,
-heterogeneous per-rank token counts with idle ranks, FP8/BF16 backward, and
-overlapped shared-expert accumulation) under ``torchrun`` with any even
+Runs native CUDA helper unit tests on a single GPU, and runs full distributed
+hierarchical MegaMoE tests (single-pass, 2-pass Ov2 / 2-chunk pipeline, 1-chunk
+overlap, heterogeneous per-rank token counts with idle ranks, FP8/BF16 backward,
+and overlapped shared-expert accumulation) under ``torchrun`` with any even
 ``world_size >= 4`` (either single-host simulated 2-node split or true 2-node
-EP16 over NVLink + RDMA).
+EP over NVLink + RDMA; set ``DG_TEST_HIER_GIN=1`` to also test NCCL GIN).
 """
 
 import os
@@ -16,13 +16,18 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from deep_gemm.mega.hierarchical import (
+    _hier_bf16_add,
     _hier_dequant_fp8_g32_add_,
+    _hier_fp8_row_bytes,
+    _hier_fwd_row_bytes,
+    _hier_pack_fwd,
     _hier_quant_bf16_to_fp8_g32,
     _hier_split_ids,
+    _hier_unpack_fwd,
 )
 
 
-def test_triton_helpers() -> None:
+def test_cuda_helpers() -> None:
     if not torch.cuda.is_available():
         return
     device = torch.device('cuda')
@@ -38,18 +43,89 @@ def test_triton_helpers() -> None:
     assert torch.equal(loc_out, exp_loc), 'local split mismatch'
     assert torch.equal(rem_out, exp_rem), 'remote split mismatch'
 
-    # 2. _hier_quant_bf16_to_fp8_g32 + _hier_dequant_fp8_g32_add_
-    T, H = 256, 2048
+    # 2. _hier_pack_fwd + _hier_unpack_fwd (int64, int32, and count=0 sentinel)
+    T, H, TOPK, SF_B = 128, 2048, 8, 64
+    rb = _hier_fwd_row_bytes(H, SF_B, TOPK)
+    x_fp8 = torch.randn((T, H), dtype=torch.bfloat16, device=device).to(torch.float8_e4m3fn)
+    x_sf = torch.randint(0, 2**30, (T, SF_B // 4), dtype=torch.int32, device=device)
+    rem_i16 = rem_out[:T].contiguous()
+    w = torch.rand((T, TOPK), dtype=torch.float32, device=device)
+    pkt = torch.empty(T * rb, dtype=torch.uint8, device=device)
+    nb_fwd = _hier_pack_fwd(
+        pkt,
+        x_fp8,
+        x_sf,
+        rem_i16,
+        w,
+        src_row_start=0,
+        dst_row_start=0,
+        count=T,
+        hidden=H,
+        sf_row_bytes=SF_B,
+        num_topk=TOPK,
+        fwd_row_bytes=rb,
+    )
+    assert nb_fwd == T * rb
+    for id_dtype in (torch.int64, torch.int32):
+        ox = torch.empty_like(x_fp8)
+        osf = torch.empty_like(x_sf)
+        oids = torch.empty((T, TOPK), dtype=id_dtype, device=device)
+        ow = torch.empty_like(w)
+        _hier_unpack_fwd(
+            pkt,
+            ox,
+            osf,
+            oids,
+            ow,
+            src_row_start=0,
+            dst_row_start=0,
+            count=T,
+            hidden=H,
+            sf_row_bytes=SF_B,
+            num_topk=TOPK,
+            fwd_row_bytes=rb,
+        )
+        assert torch.equal(x_fp8.view(torch.uint8), ox.view(torch.uint8))
+        assert torch.equal(x_sf, osf)
+        assert torch.equal(rem_i16.to(id_dtype), oids)
+        assert torch.equal(w, ow)
+        # count=0 sentinel write
+        oids[:1].fill_(7)
+        ow[:1].fill_(1.0)
+        _hier_unpack_fwd(
+            pkt,
+            ox,
+            osf,
+            oids,
+            ow,
+            src_row_start=0,
+            dst_row_start=0,
+            count=0,
+            hidden=H,
+            sf_row_bytes=SF_B,
+            num_topk=TOPK,
+            fwd_row_bytes=rb,
+        )
+        assert (oids[0] == -1).all() and (ow[0] == 0.0).all()
+
+    # 3. _hier_bf16_add
+    T = 256
     src = torch.randn((T, H), dtype=torch.bfloat16, device=device) * 0.5
     rem = torch.randn((T, H), dtype=torch.bfloat16, device=device) * 0.5
     sh = torch.randn((T, H), dtype=torch.bfloat16, device=device) * 0.5
-    buf = torch.empty(T * (H + (H // 32) * 2), dtype=torch.uint8, device=device)
-    nb = _hier_quant_bf16_to_fp8_g32(rem, buf)
+    dst_add = torch.empty_like(src)
+    _hier_bf16_add(dst_add, src, rem, sh)
+    ref = (src.float() + rem.float() + sh.float()).to(torch.bfloat16)
+    assert torch.equal(dst_add, ref), 'bf16_add exact mismatch'
+
+    # 4. _hier_quant_bf16_to_fp8_g32 + _hier_dequant_fp8_g32_add_
+    fp8_rb = _hier_fp8_row_bytes(H)
+    buf = torch.empty(T * fp8_rb, dtype=torch.uint8, device=device)
+    nb = _hier_quant_bf16_to_fp8_g32(rem, buf, fp8_row_bytes=fp8_rb)
     assert nb == buf.numel()
 
     dst = torch.empty_like(src)
-    _hier_dequant_fp8_g32_add_(dst, buf, src_bf16=src, shared_bf16=sh)
-    ref = (src.float() + rem.float() + sh.float()).to(torch.bfloat16)
+    _hier_dequant_fp8_g32_add_(dst, buf, src_bf16=src, shared_bf16=sh, fp8_row_bytes=fp8_rb)
     cos = F.cosine_similarity(dst.float().flatten(), ref.float().flatten(), dim=0).item()
     assert cos > 0.999, f'dequant+add+shared cosine too low: {cos}'
 
@@ -74,6 +150,7 @@ def test_distributed_hierarchical() -> None:
         return
 
     node_size = world_size // 2
+    use_gin = int(os.environ.get('DG_TEST_HIER_GIN', '0') or 0) != 0
     H, INTER = 2048, 1024
     E_PER_RANK = 4
     E_TOTAL = E_PER_RANK * world_size
@@ -81,7 +158,6 @@ def test_distributed_hierarchical() -> None:
     MAX_T = 256
 
     torch.manual_seed(123 + rank)
-    # Build random MXFP4-packed weights (int8 [E_local, N, K//2]) + UE8M0 scales
     w13_raw = torch.randint(-8, 8, (E_PER_RANK, 2 * INTER, H // 2), dtype=torch.int8, device='cuda')
     w2_raw = torch.randint(-8, 8, (E_PER_RANK, H, INTER // 2), dtype=torch.int8, device='cuda')
     s13_fp32 = torch.full((E_PER_RANK, 2 * INTER, H // 32), 0.125, dtype=torch.float32, device='cuda')
@@ -106,9 +182,9 @@ def test_distributed_hierarchical() -> None:
         mma_type='fp8xfp4',
         activation='swiglu',
         node_size=node_size,
+        use_gin=use_gin,
     )
 
-    # Compare against flat single-group SymmBuffer when all ranks share one NVLink domain.
     single_host = world_size <= torch.cuda.device_count()
     ref_buf = (
         dg.get_symm_buffer_for_mega_moe(
@@ -131,7 +207,6 @@ def test_distributed_hierarchical() -> None:
         return F.linear(inp, sh_w)
 
     cases = [
-        # (name, per-rank counts, single_pass, pipe, overlap, fp8_bwd, use_shared)
         ('single_pass_bf16', [64] * world_size, True, False, False, False, False),
         ('single_pass_fp8_sh', [128] * world_size, True, False, False, True, True),
         ('pipe2_fp8_sh', [256] * world_size, False, True, True, True, True),
@@ -152,11 +227,19 @@ def test_distributed_hierarchical() -> None:
         torch.manual_seed(1000 + rank)
         x = torch.randn((t, H), dtype=torch.bfloat16, device='cuda') * 0.5
         scores = torch.rand((t, E_TOTAL), device='cuda')
-        vals, idx = torch.topk(scores, TOPK, dim=-1) if t > 0 else (
-            torch.empty((0, TOPK), device='cuda'),
-            torch.empty((0, TOPK), dtype=torch.int64, device='cuda'),
+        vals, idx = (
+            torch.topk(scores, TOPK, dim=-1)
+            if t > 0
+            else (
+                torch.empty((0, TOPK), device='cuda'),
+                torch.empty((0, TOPK), dtype=torch.int64, device='cuda'),
+            )
         )
-        w = (vals / vals.sum(dim=-1, keepdim=True)).to(torch.float32) if t > 0 else vals.to(torch.float32)
+        w = (
+            (vals / vals.sum(dim=-1, keepdim=True)).to(torch.float32)
+            if t > 0
+            else vals.to(torch.float32)
+        )
         y_hier = torch.empty((t, H), dtype=torch.bfloat16, device='cuda')
 
         dg.hierarchical_fp8_fp4_mega_moe(
@@ -181,9 +264,16 @@ def test_distributed_hierarchical() -> None:
         if ref_buf is not None:
             if t > 0:
                 dg.mega_moe_pre_dispatch(
-                    x, idx.to(torch.int32), w,
-                    ref_buf.x, ref_buf.x_sf, ref_buf.topk_idx, ref_buf.topk_weights,
-                    num_tokens=t, group_size=32, mma_type='fp8xfp4',
+                    x,
+                    idx.to(torch.int32),
+                    w,
+                    ref_buf.x,
+                    ref_buf.x_sf,
+                    ref_buf.topk_idx,
+                    ref_buf.topk_weights,
+                    num_tokens=t,
+                    group_size=32,
+                    mma_type='fp8xfp4',
                 )
                 y_ref = torch.empty((t, H), dtype=torch.bfloat16, device='cuda')
             else:
@@ -203,7 +293,8 @@ def test_distributed_hierarchical() -> None:
 
         dist.barrier()
         if rank == 0:
-            print(f'[PASS] {name}', flush=True)
+            mode = 'GIN' if use_gin else 'NCCL'
+            print(f'[PASS][{mode}] {name}', flush=True)
 
     hbuf.destroy()
     if ref_buf is not None:
@@ -216,5 +307,5 @@ if __name__ == '__main__':
     if 'RANK' in os.environ:
         test_distributed_hierarchical()
     else:
-        test_triton_helpers()
-        print('[PASS] test_triton_helpers')
+        test_cuda_helpers()
+        print('[PASS] test_cuda_helpers')

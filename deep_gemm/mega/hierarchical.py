@@ -5,120 +5,186 @@ e.g. 2 x 8 HGX without MNNVL/IMEX) by deduplicating cross-node traffic to at mos
 copy per token between twin ranks ``ep_rank ^ node_size`` and running node-local
 NVLink MegaMoE on each node.
 
-Supports three complementary schedules sharing two node-local ``SymmBuffer`` instances:
+All pre/post helper kernels (ID split, 32B-aligned forward pack/unpack, BF16 add,
+per-32 FP8 backward quant/dequant-add) are implemented in native CUDA, and cross-node
+transport supports both:
+  * **NCCL Device API GIN (GDAKI IBGDA, ``use_gin=True``)**: standalone GPU-initiated
+    RDMA twin-exchange CUDA extension (``NCCL_GIN_CONNECTION_RAIL`` / ``ncclTeamRail``)
+    leaving ``_C.fp8_fp4_mega_moe`` unmodified and supporting CUDA-graph-capturable
+    ``shared_fn || GIN_fwd`` overlap.
+  * **NCCL P2P fallback (``use_gin=False``)**: batched ``isend``/``irecv`` over the EP
+    process group.
+
+Supports complementary schedules sharing two node-local ``SymmBuffer`` instances:
   * **Single-pass** (when every twin pair satisfies ``t_loc + t_twin <= cap``):
     concatenates local and remote tokens into ``buf_loc`` for a single node-local
-    MegaMoE launch (1x expert weight reads, 2x per-expert M, 1x NVLink barrier)
-    while overlapping an optional ``shared_fn`` with forward RDMA.
-  * **2-chunk interleaved pipeline** (``pipe=True`` for large prefill batches):
-    streams ``IB fwd c0 -> IB fwd c1 -> IB bwd c0 -> IB bwd c1`` back-to-back on a
-    high-priority CUDA stream while overlapping Local, Remote c0, Remote c1 (reusing
-    ``buf_loc`` after c0's intra-node barrier with zero extra symmetric memory), and
-    ``shared_fn``.
+    MegaMoE launch while overlapping an optional ``shared_fn`` with forward RDMA.
+  * **2-pass overlap (GIN)** (``use_gin=True``, when ``max_pair > cap``):
+    overlaps ``Local (uniform reserved_sms across node ranks) || GIN_fwd``, then runs
+    ``Remote`` on all SMs and overlaps ``shared_fn || GIN_bwd``.
+  * **2-chunk interleaved pipeline (NCCL P2P)** (``pipe=True`` for large batches):
+    streams ``IB fwd c0 -> IB fwd c1 -> IB bwd c0 -> IB bwd c1`` on a high-priority
+    CUDA stream while overlapping Local, Remote c0, Remote c1 (reusing ``buf_loc``
+    with zero extra symmetric memory), and ``shared_fn``.
   * **1-chunk overlap** (``overlap=True, pipe=False``): overlaps Local MegaMoE with
     forward RDMA and ``shared_fn`` with backward RDMA.
 """
 
 from __future__ import annotations
 
+import fcntl
+import functools
+import hashlib
+import os
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Callable, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
 
-try:
-    import triton
-    import triton.language as tl
-except ImportError:  # pragma: no cover
-    triton = None
-    tl = None
-
 from .. import _C
 from . import SymmBuffer, fp8_fp4_mega_moe, mega_moe_pre_dispatch
 
 
-if triton is not None:
+def _align_up(n: int, a: int) -> int:
+    return (n + a - 1) & ~(a - 1)
 
-    @triton.jit
-    def _hier_split_ids_kernel(
-        ids_ptr,
-        loc_ptr,
-        rem_ptr,
-        n_elems,
-        local_lo: tl.constexpr,
-        local_hi: tl.constexpr,
-        remote_lo: tl.constexpr,
-        remote_hi: tl.constexpr,
-        BLOCK: tl.constexpr,
-    ):
-        pid = tl.program_id(0)
-        offs = pid * BLOCK + tl.arange(0, BLOCK)
-        mask = offs < n_elems
-        v = tl.load(ids_ptr + offs, mask=mask, other=-1)
-        is_loc = (v >= local_lo) & (v < local_hi)
-        is_rem = (v >= remote_lo) & (v < remote_hi)
-        tl.store(loc_ptr + offs, tl.where(is_loc, v - local_lo, -1), mask=mask)
-        tl.store(
-            rem_ptr + offs, tl.where(is_rem, v - remote_lo, -1).to(tl.int16), mask=mask
-        )
 
-    @triton.jit
-    def _hier_quant_bf16_to_fp8_g32_kernel(
-        src_ptr,
-        q_ptr,
-        s_ptr,
-        H: tl.constexpr,
-        BLOCK_G: tl.constexpr,
-    ):
-        row = tl.program_id(0)
-        g_blk = tl.program_id(1)
-        g_idx = g_blk * BLOCK_G + tl.arange(0, BLOCK_G)
-        G = H // 32
-        g_mask = g_idx < G
-        elem_offs = g_idx[:, None] * 32 + tl.arange(0, 32)[None, :]
-        e_mask = g_mask[:, None]
-        x = tl.load(src_ptr + row * H + elem_offs, mask=e_mask, other=0.0).to(
-            tl.float32
-        )
-        amax = tl.max(tl.abs(x), axis=1)
-        scale = tl.maximum(amax / 448.0, 1e-12)
-        q = tl.clamp(x / scale[:, None], -448.0, 448.0).to(tl.float8e4nv)
-        tl.store(q_ptr + row * H + elem_offs, q, mask=e_mask)
-        tl.store(s_ptr + row * G + g_idx, scale.to(tl.bfloat16), mask=g_mask)
+def _hier_fwd_row_bytes(hidden: int, sf_row_bytes: int, num_topk: int) -> int:
+    return _align_up(hidden + sf_row_bytes + num_topk * 2 + num_topk * 4, 32)
 
-    @triton.jit
-    def _hier_dequant_fp8_g32_add_kernel(
-        dst_ptr,
-        src_ptr,
-        q_ptr,
-        s_ptr,
-        sh_ptr,
-        H: tl.constexpr,
-        HAS_SHARED: tl.constexpr,
-        BLOCK_G: tl.constexpr,
-    ):
-        row = tl.program_id(0)
-        g_blk = tl.program_id(1)
-        g_idx = g_blk * BLOCK_G + tl.arange(0, BLOCK_G)
-        G = H // 32
-        g_mask = g_idx < G
-        s = tl.load(s_ptr + row * G + g_idx, mask=g_mask, other=0.0).to(tl.float32)[
-            :, None
-        ]
-        elem_offs = g_idx[:, None] * 32 + tl.arange(0, 32)[None, :]
-        e_mask = g_mask[:, None]
-        q = tl.load(q_ptr + row * H + elem_offs, mask=e_mask, other=0.0).to(tl.float32)
-        d = tl.load(src_ptr + row * H + elem_offs, mask=e_mask, other=0.0).to(
-            tl.float32
+
+def _hier_fp8_row_bytes(hidden: int) -> int:
+    return _align_up(hidden + (hidden // 32) * 2, 32)
+
+
+def _comm_src_dir() -> Path:
+    return Path(__file__).resolve().parent.parent / 'include' / 'deep_gemm' / 'comm'
+
+
+def _jit_cache_root() -> Path:
+    env_dir = os.environ.get('DG_JIT_CACHE_DIR', '')
+    base = Path(env_dir) if env_dir else (Path.home() / '.cache' / 'deep_gemm')
+    return base / 'hier_cuda_ext'
+
+
+def _cuda_arch_strings() -> Tuple[str, str]:
+    major, minor = torch.cuda.get_device_capability()
+    if major >= 9:
+        return f'sm_{major}{minor}a', f'{major}.{minor}a'
+    return f'sm_{major}{minor}', f'{major}.{minor}'
+
+
+def _find_nccl_dirs() -> Tuple[str, str]:
+    import nvidia.nccl  # type: ignore[import-untyped]
+
+    base = Path(nvidia.nccl.__path__[0])
+    inc = base / 'include'
+    lib = base / 'lib'
+    if not (inc / 'nccl_device.h').is_file():
+        raise RuntimeError(
+            f'NCCL Device API header nccl_device.h not found under {inc}'
         )
-        acc = d + q * s
-        if HAS_SHARED:
-            sh = tl.load(sh_ptr + row * H + elem_offs, mask=e_mask, other=0.0).to(
-                tl.float32
-            )
-            acc = acc + sh
-        tl.store(dst_ptr + row * H + elem_offs, acc.to(tl.bfloat16), mask=e_mask)
+    if not (lib / 'libnccl.so.2').is_file():
+        raise RuntimeError(f'libnccl.so.2 not found under {lib}')
+    return str(inc), str(lib)
+
+
+@functools.lru_cache(maxsize=1)
+def _load_hier_cuda_ext():
+    from torch.utils.cpp_extension import load as load_cpp_ext
+
+    src = _comm_src_dir() / 'hier_mega_moe_kernels.cu'
+    if not src.is_file():
+        raise RuntimeError(f'Hierarchical MegaMoE CUDA source not found: {src}')
+
+    arch_flag, arch_list = _cuda_arch_strings()
+    key = hashlib.sha256(
+        src.read_bytes() + arch_flag.encode() + torch.__version__.encode()
+    ).hexdigest()[:12]
+    build_dir = _jit_cache_root() / f'kernels_{arch_flag}_{key}'
+    build_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = build_dir / 'build.lock'
+    with open(lock_path, 'w') as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            prev_arch = os.environ.get('TORCH_CUDA_ARCH_LIST')
+            os.environ['TORCH_CUDA_ARCH_LIST'] = arch_list
+            try:
+                return load_cpp_ext(
+                    name=f'dg_hier_mega_moe_kernels_{key}',
+                    sources=[str(src)],
+                    extra_cflags=['-O3', '-std=c++20'],
+                    extra_cuda_cflags=[
+                        '-O3',
+                        '-std=c++20',
+                        '--expt-relaxed-constexpr',
+                        f'-arch={arch_flag}',
+                    ],
+                    build_directory=str(build_dir),
+                    verbose=False,
+                )
+            finally:
+                if prev_arch is None:
+                    os.environ.pop('TORCH_CUDA_ARCH_LIST', None)
+                else:
+                    os.environ['TORCH_CUDA_ARCH_LIST'] = prev_arch
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+
+@functools.lru_cache(maxsize=1)
+def _load_hier_gin_ext():
+    from torch.utils.cpp_extension import load as load_cpp_ext
+
+    src = _comm_src_dir() / 'hier_mega_moe_gin.cu'
+    if not src.is_file():
+        raise RuntimeError(f'Hierarchical MegaMoE GIN CUDA source not found: {src}')
+
+    nccl_inc, nccl_lib = _find_nccl_dirs()
+    arch_flag, arch_list = _cuda_arch_strings()
+    key = hashlib.sha256(
+        src.read_bytes()
+        + arch_flag.encode()
+        + nccl_inc.encode()
+        + torch.__version__.encode()
+    ).hexdigest()[:12]
+    build_dir = _jit_cache_root() / f'gin_{arch_flag}_{key}'
+    build_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = build_dir / 'build.lock'
+    with open(lock_path, 'w') as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            prev_arch = os.environ.get('TORCH_CUDA_ARCH_LIST')
+            os.environ['TORCH_CUDA_ARCH_LIST'] = arch_list
+            try:
+                return load_cpp_ext(
+                    name=f'dg_hier_mega_moe_gin_{key}',
+                    sources=[str(src)],
+                    extra_include_paths=[nccl_inc],
+                    extra_cflags=['-O3', '-std=c++20'],
+                    extra_cuda_cflags=[
+                        '-O3',
+                        '-std=c++20',
+                        '--expt-relaxed-constexpr',
+                        f'-arch={arch_flag}',
+                    ],
+                    extra_ldflags=[
+                        f'-L{nccl_lib}',
+                        f'-Wl,-rpath,{nccl_lib}',
+                        '-l:libnccl.so.2',
+                    ],
+                    build_directory=str(build_dir),
+                    verbose=False,
+                )
+            finally:
+                if prev_arch is None:
+                    os.environ.pop('TORCH_CUDA_ARCH_LIST', None)
+                else:
+                    os.environ['TORCH_CUDA_ARCH_LIST'] = prev_arch
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
 
 
 def _hier_split_ids(
@@ -130,51 +196,140 @@ def _hier_split_ids(
     remote_lo: int,
     remote_hi: int,
 ) -> None:
-    n = ids.numel()
-    if n <= 0:
+    if ids.numel() <= 0:
         return
-    if triton is not None:
-        _hier_split_ids_kernel[(triton.cdiv(n, 1024),)](
-            ids,
-            loc_out,
-            rem_out,
-            n,
-            local_lo,
-            local_hi,
-            remote_lo,
-            remote_hi,
-            BLOCK=1024,
-        )
-    else:
-        is_loc = (ids >= local_lo) & (ids < local_hi)
-        is_rem = (ids >= remote_lo) & (ids < remote_hi)
-        loc_out.copy_(torch.where(is_loc, ids - local_lo, -1))
-        rem_out.copy_(torch.where(is_rem, ids - remote_lo, -1).to(torch.int16))
+    _load_hier_cuda_ext().split_ids(
+        ids, loc_out, rem_out, local_lo, local_hi, remote_lo, remote_hi
+    )
 
 
-def _hier_quant_bf16_to_fp8_g32(x_bf16: torch.Tensor, out_buf: torch.Tensor) -> int:
-    t_rows, hidden = x_bf16.shape
+def _hier_pack_fwd(
+    dst_u8: torch.Tensor,
+    x_fp8: torch.Tensor,
+    x_sf: torch.Tensor,
+    rem_ids_i16: torch.Tensor,
+    topk_w: torch.Tensor,
+    *,
+    src_row_start: int,
+    dst_row_start: int,
+    count: int,
+    hidden: int,
+    sf_row_bytes: int,
+    num_topk: int,
+    fwd_row_bytes: int,
+    compute_ctas: int = 64,
+) -> int:
+    if count <= 0:
+        return 0
+    _load_hier_cuda_ext().pack_fwd(
+        dst_u8,
+        x_fp8.view(torch.uint8),
+        x_sf.view(torch.uint8),
+        rem_ids_i16,
+        topk_w,
+        src_row_start,
+        dst_row_start,
+        count,
+        hidden,
+        sf_row_bytes,
+        num_topk,
+        fwd_row_bytes,
+        compute_ctas,
+    )
+    return count * fwd_row_bytes
+
+
+def _hier_unpack_fwd(
+    src_u8: torch.Tensor,
+    dst_x: torch.Tensor,
+    dst_sf: torch.Tensor,
+    dst_ids: torch.Tensor,
+    dst_w: torch.Tensor,
+    *,
+    src_row_start: int,
+    dst_row_start: int,
+    count: int,
+    hidden: int,
+    sf_row_bytes: int,
+    num_topk: int,
+    fwd_row_bytes: int,
+    compute_ctas: int = 64,
+) -> None:
+    _load_hier_cuda_ext().unpack_fwd(
+        src_u8,
+        dst_x.view(torch.uint8),
+        dst_sf.view(torch.uint8),
+        dst_ids,
+        dst_w,
+        src_row_start,
+        dst_row_start,
+        count,
+        hidden,
+        sf_row_bytes,
+        num_topk,
+        fwd_row_bytes,
+        compute_ctas,
+    )
+
+
+def _hier_bf16_add(
+    out: torch.Tensor,
+    src_loc: torch.Tensor,
+    src_rem: torch.Tensor,
+    src_sh: Optional[torch.Tensor] = None,
+    *,
+    out_row_start: int = 0,
+    loc_row_start: int = 0,
+    rem_row_start: int = 0,
+    sh_row_start: int = 0,
+    count: Optional[int] = None,
+    compute_ctas: int = 64,
+) -> None:
+    rows = out.shape[0] if count is None else count
+    if rows <= 0:
+        return
+    _load_hier_cuda_ext().bf16_add(
+        out,
+        src_loc,
+        src_rem,
+        src_sh,
+        out_row_start,
+        loc_row_start,
+        rem_row_start,
+        sh_row_start,
+        rows,
+        out.shape[1],
+        compute_ctas,
+    )
+
+
+def _hier_quant_bf16_to_fp8_g32(
+    x_bf16: torch.Tensor,
+    out_buf: torch.Tensor,
+    *,
+    src_row_start: int = 0,
+    dst_row_start: int = 0,
+    count: Optional[int] = None,
+    fp8_row_bytes: Optional[int] = None,
+    compute_ctas: int = 64,
+) -> int:
+    rows = x_bf16.shape[0] if count is None else count
+    hidden = x_bf16.shape[1]
     assert hidden % 32 == 0
-    n_q = t_rows * hidden
-    n_s = t_rows * (hidden // 32) * 2
-    if triton is not None:
-        _hier_quant_bf16_to_fp8_g32_kernel[(t_rows, triton.cdiv(hidden // 32, 16))](
-            x_bf16,
-            out_buf[:n_q].view(torch.float8_e4m3fn),
-            out_buf[n_q : n_q + n_s].view(torch.bfloat16),
-            H=hidden,
-            BLOCK_G=16,
-            num_warps=4,
-        )
-    else:
-        xg = x_bf16.float().view(t_rows, hidden // 32, 32)
-        s = (xg.abs().amax(dim=-1, keepdim=True) / 448.0).clamp(min=1e-12)
-        q = (xg / s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-        out_buf[:n_q].copy_(q.view(torch.uint8).reshape(-1))
-        out_buf[n_q : n_q + n_s].copy_(
-            s.to(torch.bfloat16).view(torch.uint8).reshape(-1)
-        )
-    return n_q + n_s
+    row_b = _hier_fp8_row_bytes(hidden) if fp8_row_bytes is None else fp8_row_bytes
+    if rows <= 0:
+        return 0
+    _load_hier_cuda_ext().quant_bf16_to_fp8_g32(
+        x_bf16,
+        out_buf,
+        src_row_start,
+        dst_row_start,
+        rows,
+        hidden,
+        row_b,
+        compute_ctas,
+    )
+    return rows * row_b
 
 
 def _hier_dequant_fp8_g32_add_(
@@ -182,31 +337,36 @@ def _hier_dequant_fp8_g32_add_(
     in_buf: torch.Tensor,
     src_bf16: Optional[torch.Tensor] = None,
     shared_bf16: Optional[torch.Tensor] = None,
+    *,
+    out_row_start: int = 0,
+    loc_row_start: int = 0,
+    recv_row_start: int = 0,
+    sh_row_start: int = 0,
+    count: Optional[int] = None,
+    fp8_row_bytes: Optional[int] = None,
+    compute_ctas: int = 64,
 ) -> None:
-    t_rows, hidden = dst_bf16.shape
+    rows = dst_bf16.shape[0] if count is None else count
+    hidden = dst_bf16.shape[1]
     assert hidden % 32 == 0
-    n_q = t_rows * hidden
-    n_s = t_rows * (hidden // 32) * 2
+    row_b = _hier_fp8_row_bytes(hidden) if fp8_row_bytes is None else fp8_row_bytes
+    if rows <= 0:
+        return
     src = dst_bf16 if src_bf16 is None else src_bf16
-    if triton is not None:
-        _hier_dequant_fp8_g32_add_kernel[(t_rows, triton.cdiv(hidden // 32, 16))](
-            dst_bf16,
-            src,
-            in_buf[:n_q].view(torch.float8_e4m3fn),
-            in_buf[n_q : n_q + n_s].view(torch.bfloat16),
-            shared_bf16 if shared_bf16 is not None else dst_bf16,
-            H=hidden,
-            HAS_SHARED=(shared_bf16 is not None),
-            BLOCK_G=16,
-            num_warps=4,
-        )
-    else:
-        q = in_buf[:n_q].view(torch.float8_e4m3fn).view(t_rows, hidden // 32, 32).float()
-        s = in_buf[n_q : n_q + n_s].view(torch.bfloat16).view(t_rows, hidden // 32, 1).float()
-        acc = src.float() + (q * s).view(t_rows, hidden)
-        if shared_bf16 is not None:
-            acc = acc + shared_bf16.float()
-        dst_bf16.copy_(acc.to(torch.bfloat16))
+    _load_hier_cuda_ext().dequant_fp8_g32_add(
+        dst_bf16,
+        src,
+        in_buf,
+        shared_bf16,
+        out_row_start,
+        loc_row_start,
+        recv_row_start,
+        sh_row_start,
+        rows,
+        hidden,
+        row_b,
+        compute_ctas,
+    )
 
 
 @contextmanager
@@ -229,7 +389,7 @@ def _reserve_mega_moe_sms(reserved_sms: int):
 
 
 class HierarchicalSymmBuffer:
-    """Two-node hierarchical MegaMoE buffer (node-local NVLink SymmBuffers + RDMA P2P staging).
+    """Two-node hierarchical MegaMoE buffer (node-local NVLink SymmBuffers + RDMA staging).
 
     Splits an EP process group of size ``2 * node_size`` into two node-local NVLink
     subgroups (``[0, node_size)`` and ``[node_size, 2 * node_size)``) and pairs each
@@ -252,6 +412,8 @@ class HierarchicalSymmBuffer:
         node_size: Optional[int] = None,
         cpu_group: Optional[dist.ProcessGroup] = None,
         node_group: Optional[dist.ProcessGroup] = None,
+        use_gin: bool = False,
+        gin_ctas: int = 4,
     ) -> None:
         ep_size = group.size()
         ep_rank = group.rank()
@@ -263,7 +425,9 @@ class HierarchicalSymmBuffer:
                 f'(node_size > 1); got ep_size={ep_size}, node_size={node_size}'
             )
         if num_experts % 2 != 0:
-            raise ValueError(f'num_experts must be even for 2-node split; got {num_experts}')
+            raise ValueError(
+                f'num_experts must be even for 2-node split; got {num_experts}'
+            )
         if mma_type not in ('fp8xfp4', 'fp8xfp8'):
             raise ValueError(
                 f'HierarchicalSymmBuffer supports FP8 activation mma_type '
@@ -330,27 +494,21 @@ class HierarchicalSymmBuffer:
         self.num_max_tokens_per_rank = self.buf_loc.num_max_tokens_per_rank
         max_tokens = self.num_max_tokens_per_rank
 
-        assert self.buf_loc.x[:1].is_contiguous(), 'Hierarchical MegaMoE requires contiguous buf.x'
-        assert self.buf_loc.x_sf[:1].is_contiguous(), 'Hierarchical MegaMoE requires contiguous buf.x_sf'
-        self.sf_row_bytes = self.buf_loc.x_sf[:1].numel() * self.buf_loc.x_sf.element_size()
-        # Packed forward row: FP8 x (H) + packed x_sf + int16 remote ids + fp32 topk_weights
-        self.fwd_row_bytes = hidden + self.sf_row_bytes + num_topk * 2 + num_topk * 4
-        # Packed FP8 per-32 backward row: FP8 y (H) + BF16 scale (H // 32 * 2)
-        self.bwd_fp8_row_bytes = hidden + (hidden // 32) * 2
+        assert self.buf_loc.x[:1].is_contiguous(), (
+            'Hierarchical MegaMoE requires contiguous buf.x'
+        )
+        assert self.buf_loc.x_sf[:1].is_contiguous(), (
+            'Hierarchical MegaMoE requires contiguous buf.x_sf'
+        )
+        self.sf_row_bytes = (
+            self.buf_loc.x_sf[:1].numel() * self.buf_loc.x_sf.element_size()
+        )
+        self.fwd_row_bytes = _hier_fwd_row_bytes(hidden, self.sf_row_bytes, num_topk)
+        self.bwd_fp8_row_bytes = _hier_fp8_row_bytes(hidden)
 
         dev = self.buf_loc.x.device
-        self.fwd_send = torch.empty(max_tokens * self.fwd_row_bytes, dtype=torch.uint8, device=dev)
-        self.fwd_recv = torch.empty(max_tokens * self.fwd_row_bytes, dtype=torch.uint8, device=dev)
-        self.bwd_send = torch.empty(max_tokens * self.bwd_fp8_row_bytes, dtype=torch.uint8, device=dev)
-        self.bwd_recv = torch.empty(max_tokens * self.bwd_fp8_row_bytes, dtype=torch.uint8, device=dev)
-        self.y_for_twin = torch.empty((max_tokens, hidden), dtype=torch.bfloat16, device=dev)
-        self.y_from_twin = torch.empty((max_tokens, hidden), dtype=torch.bfloat16, device=dev)
-        self.y_dummy = torch.empty((1, hidden), dtype=torch.bfloat16, device=dev)
-        self.loc_ids_buf = torch.empty((max_tokens, num_topk), dtype=torch.int32, device=dev)
-        self.rem_ids_buf = torch.empty((max_tokens, num_topk), dtype=torch.int16, device=dev)
-
-        # High-priority stream ensures NCCL P2P CTAs are scheduled concurrently
-        # alongside persistent MegaMoE kernels when SMs are reserved.
+        # High-priority stream ensures cross-node RDMA CTAs run concurrently alongside
+        # persistent MegaMoE kernels when SMs are reserved.
         self.comm_stream = torch.cuda.Stream(device=dev, priority=-1)
         self.ev_pack = torch.cuda.Event()
         self.ev_fwd0 = torch.cuda.Event()
@@ -360,17 +518,96 @@ class HierarchicalSymmBuffer:
         self.ev_bwd0 = torch.cuda.Event()
         self.ev_bwd1 = torch.cuda.Event()
 
-        # Pre-warm NCCL P2P channel to twin rank (default stream + comm_stream).
-        ops = [
-            dist.P2POp(dist.isend, self.fwd_send[:1024], self.twin_global_rank, group=group),
-            dist.P2POp(dist.irecv, self.fwd_recv[:1024], self.twin_global_rank, group=group),
-        ]
-        for req in dist.batch_isend_irecv(ops):
-            req.wait()
-        with torch.cuda.stream(self.comm_stream):
+        # Pre-load native CUDA helper extension before any CUDA graph capture.
+        _load_hier_cuda_ext()
+
+        self.gin = None
+        if use_gin:
+            gin_ext = _load_hier_gin_ext()
+            uid_bytes: Optional[bytes] = (
+                gin_ext.get_unique_id() if self.node_id == 0 else None
+            )
+            if cpu_group is not None:
+                uid_send = torch.zeros(128, dtype=torch.uint8)
+                if uid_bytes is not None:
+                    uid_send.copy_(
+                        torch.frombuffer(bytearray(uid_bytes), dtype=torch.uint8)
+                    )
+                uid_recv = [torch.zeros(128, dtype=torch.uint8) for _ in range(ep_size)]
+                dist.all_gather(uid_recv, uid_send, group=cpu_group)
+                pair_uid = bytes(
+                    uid_recv[ep_rank if self.node_id == 0 else self.twin_ep_rank].tolist()
+                )
+            else:
+                uid_list: list[Optional[bytes]] = [None] * ep_size
+                dist.all_gather_object(uid_list, uid_bytes, group=group)
+                pair_uid = uid_list[ep_rank if self.node_id == 0 else self.twin_ep_rank]
+                assert pair_uid is not None
+            self.gin = gin_ext.GinTwinExchange(
+                pair_uid,
+                self.node_id,
+                2,
+                max_tokens,
+                hidden,
+                self.sf_row_bytes,
+                num_topk,
+                max(1, int(gin_ctas)),
+            )
+            self.fwd_send = None
+            self.fwd_recv = None
+            self.bwd_send = None
+            self.bwd_recv = None
+            self.y_for_twin = self.gin.y_for_twin()
+            self.y_from_twin = self.gin.y_from_twin()
+        else:
+            self.fwd_send = torch.empty(
+                max_tokens * self.fwd_row_bytes, dtype=torch.uint8, device=dev
+            )
+            self.fwd_recv = torch.empty(
+                max_tokens * self.fwd_row_bytes, dtype=torch.uint8, device=dev
+            )
+            self.bwd_send = torch.empty(
+                max_tokens * self.bwd_fp8_row_bytes, dtype=torch.uint8, device=dev
+            )
+            self.bwd_recv = torch.empty(
+                max_tokens * self.bwd_fp8_row_bytes, dtype=torch.uint8, device=dev
+            )
+            self.y_for_twin = torch.empty(
+                (max_tokens, hidden), dtype=torch.bfloat16, device=dev
+            )
+            self.y_from_twin = torch.empty(
+                (max_tokens, hidden), dtype=torch.bfloat16, device=dev
+            )
+
+        self.y_dummy = torch.empty((1, hidden), dtype=torch.bfloat16, device=dev)
+        self.loc_ids_buf = torch.empty(
+            (max_tokens, num_topk), dtype=torch.int32, device=dev
+        )
+        self.rem_ids_buf = torch.empty(
+            (max_tokens, num_topk), dtype=torch.int16, device=dev
+        )
+
+        # Warm RDMA transport on both default stream and comm_stream before capture.
+        if self.gin is not None:
+            self.gin.fwd_rdma_exchange(0, 0, 1, 0)
+            with torch.cuda.stream(self.comm_stream):
+                self.gin.fwd_rdma_exchange(0, 0, 1, 0)
+            torch.cuda.synchronize(dev)
+        else:
+            ops = [
+                dist.P2POp(
+                    dist.isend, self.fwd_send[:1024], self.twin_global_rank, group=group
+                ),
+                dist.P2POp(
+                    dist.irecv, self.fwd_recv[:1024], self.twin_global_rank, group=group
+                ),
+            ]
             for req in dist.batch_isend_irecv(ops):
                 req.wait()
-        torch.cuda.synchronize(dev)
+            with torch.cuda.stream(self.comm_stream):
+                for req in dist.batch_isend_irecv(ops):
+                    req.wait()
+            torch.cuda.synchronize(dev)
 
     @property
     def buffer(self) -> torch.Tensor:
@@ -379,6 +616,9 @@ class HierarchicalSymmBuffer:
     @property
     def nbytes(self) -> int:
         sym = self.buf_loc.buffer.nbytes + self.buf_rem.buffer.nbytes
+        ids = self.loc_ids_buf.nbytes + self.rem_ids_buf.nbytes
+        if self.gin is not None:
+            return sym + int(self.gin.total_win_bytes()) + ids
         p2p = (
             self.fwd_send.nbytes
             + self.fwd_recv.nbytes
@@ -386,10 +626,8 @@ class HierarchicalSymmBuffer:
             + self.bwd_recv.nbytes
             + self.y_for_twin.nbytes
             + self.y_from_twin.nbytes
-            + self.loc_ids_buf.nbytes
-            + self.rem_ids_buf.nbytes
         )
-        return sym + p2p
+        return sym + p2p + ids
 
     def destroy(self) -> None:
         if self.buf_loc is not None:
@@ -398,6 +636,7 @@ class HierarchicalSymmBuffer:
         if self.buf_rem is not None:
             self.buf_rem.destroy()
             self.buf_rem = None
+        self.gin = None
         self.fwd_send = self.fwd_recv = None
         self.bwd_send = self.bwd_recv = None
         self.y_for_twin = self.y_from_twin = self.y_dummy = None
@@ -420,6 +659,8 @@ def get_hierarchical_symm_buffer_for_mega_moe(
     node_size: Optional[int] = None,
     cpu_group: Optional[dist.ProcessGroup] = None,
     node_group: Optional[dist.ProcessGroup] = None,
+    use_gin: bool = False,
+    gin_ctas: int = 4,
 ) -> HierarchicalSymmBuffer:
     return HierarchicalSymmBuffer(
         group,
@@ -436,64 +677,8 @@ def get_hierarchical_symm_buffer_for_mega_moe(
         node_size=node_size,
         cpu_group=cpu_group,
         node_group=node_group,
-    )
-
-
-def _pack_fwd_slice(
-    buf: HierarchicalSymmBuffer,
-    rem_ids_i16: torch.Tensor,
-    dst_u8: torch.Tensor,
-    start: int,
-    count: int,
-) -> int:
-    if count <= 0:
-        return 0
-    end = start + count
-    nx = count * buf.hidden
-    nsf = count * buf.sf_row_bytes
-    nid = count * buf.num_topk * 2
-    nw = count * buf.num_topk * 4
-    total = nx + nsf + nid + nw
-    dst_u8[:nx].copy_(buf.buf_loc.x[start:end].view(torch.uint8).reshape(-1))
-    dst_u8[nx : nx + nsf].copy_(buf.buf_loc.x_sf[start:end].view(torch.uint8).reshape(-1))
-    dst_u8[nx + nsf : nx + nsf + nid].copy_(
-        rem_ids_i16[start:end].view(torch.uint8).reshape(-1)
-    )
-    dst_u8[nx + nsf + nid : total].copy_(
-        buf.buf_loc.topk_weights[start:end].view(torch.uint8).reshape(-1)
-    )
-    return total
-
-
-def _unpack_fwd_slice(
-    buf: HierarchicalSymmBuffer,
-    src_u8: torch.Tensor,
-    dst_buf: SymmBuffer,
-    count: int,
-    dst_start: int = 0,
-) -> None:
-    if count <= 0:
-        if dst_start == 0:
-            dst_buf.topk_idx[:1].fill_(-1)
-            dst_buf.topk_weights[:1].zero_()
-        return
-    dst_end = dst_start + count
-    nx = count * buf.hidden
-    nsf = count * buf.sf_row_bytes
-    nid = count * buf.num_topk * 2
-    nw = count * buf.num_topk * 4
-    dst_buf.x[dst_start:dst_end].view(torch.uint8).reshape(-1).copy_(src_u8[:nx])
-    dst_buf.x_sf[dst_start:dst_end].view(torch.uint8).reshape(-1).copy_(
-        src_u8[nx : nx + nsf]
-    )
-    dst_buf.topk_idx[dst_start:dst_end].copy_(
-        src_u8[nx + nsf : nx + nsf + nid]
-        .view(torch.int16)
-        .view(count, buf.num_topk)
-        .to(dst_buf.topk_idx.dtype)
-    )
-    dst_buf.topk_weights[dst_start:dst_end].view(torch.uint8).reshape(-1).copy_(
-        src_u8[nx + nsf + nid : nx + nsf + nid + nw]
+        use_gin=use_gin,
+        gin_ctas=gin_ctas,
     )
 
 
@@ -545,7 +730,11 @@ def _default_pre_dispatch(
     buf_loc: SymmBuffer,
     routed_scaling_factor: float,
 ) -> None:
-    w = topk_weights if routed_scaling_factor == 1.0 else topk_weights * routed_scaling_factor
+    w = (
+        topk_weights
+        if routed_scaling_factor == 1.0
+        else topk_weights * routed_scaling_factor
+    )
     mega_moe_pre_dispatch(
         x,
         loc_ids,
@@ -557,6 +746,76 @@ def _default_pre_dispatch(
         num_tokens=x.shape[0],
         group_size=32,
         mma_type=buf_loc.mma_type,
+    )
+
+
+def _pack_fwd(
+    buf: HierarchicalSymmBuffer,
+    rem_ids_i16: torch.Tensor,
+    src_row_start: int,
+    dst_row_start: int,
+    count: int,
+) -> int:
+    if count <= 0:
+        return 0
+    if buf.gin is not None:
+        buf.gin.pack_fwd(
+            buf.buf_loc.x,
+            buf.buf_loc.x_sf,
+            rem_ids_i16,
+            buf.buf_loc.topk_weights,
+            src_row_start,
+            dst_row_start,
+            count,
+        )
+        return count * buf.fwd_row_bytes
+    return _hier_pack_fwd(
+        buf.fwd_send,
+        buf.buf_loc.x,
+        buf.buf_loc.x_sf,
+        rem_ids_i16,
+        buf.buf_loc.topk_weights,
+        src_row_start=src_row_start,
+        dst_row_start=dst_row_start,
+        count=count,
+        hidden=buf.hidden,
+        sf_row_bytes=buf.sf_row_bytes,
+        num_topk=buf.num_topk,
+        fwd_row_bytes=buf.fwd_row_bytes,
+    )
+
+
+def _unpack_fwd(
+    buf: HierarchicalSymmBuffer,
+    dst_buf: SymmBuffer,
+    src_row_start: int,
+    dst_row_start: int,
+    count: int,
+) -> None:
+    if buf.gin is not None:
+        buf.gin.unpack_fwd(
+            dst_buf.x,
+            dst_buf.x_sf,
+            dst_buf.topk_idx,
+            dst_buf.topk_weights,
+            src_row_start,
+            dst_row_start,
+            count,
+        )
+        return
+    _hier_unpack_fwd(
+        buf.fwd_recv,
+        dst_buf.x,
+        dst_buf.x_sf,
+        dst_buf.topk_idx,
+        dst_buf.topk_weights,
+        src_row_start=src_row_start,
+        dst_row_start=dst_row_start,
+        count=count,
+        hidden=buf.hidden,
+        sf_row_bytes=buf.sf_row_bytes,
+        num_topk=buf.num_topk,
+        fwd_row_bytes=buf.fwd_row_bytes,
     )
 
 
@@ -574,11 +833,11 @@ def hierarchical_fp8_fp4_mega_moe(
     pre_dispatch_fn: Optional[Callable] = None,
     shared_fn: Optional[Callable[[torch.Tensor], Optional[torch.Tensor]]] = None,
     fp8_bwd: bool = True,
-    fp8_bwd_min_tokens: int = 512,
+    fp8_bwd_min_tokens: int = 128,
     single_pass: bool = True,
     overlap: bool = True,
     pipe: bool = True,
-    reserved_sms: int = 16,
+    reserved_sms: Optional[int] = None,
     recipe: Optional[Tuple[int, int, int]] = None,
     recipe_a: Optional[Tuple[int, int]] = None,
     recipe_b: Optional[Tuple[int, int]] = None,
@@ -610,8 +869,10 @@ def hierarchical_fp8_fp4_mega_moe(
             fits within ``num_max_tokens_per_rank``.
         overlap: Overlap Local MegaMoE with forward RDMA (and ``shared_fn`` with
             backward RDMA) in 2-pass mode.
-        pipe: Use 2-chunk interleaved RDMA/MegaMoE pipeline when ``max_pair > cap``.
-        reserved_sms: SMs reserved from persistent MegaMoE kernels during RDMA overlap.
+        pipe: Use 2-pass Ov2 (GIN) or 2-chunk interleaved pipeline (NCCL P2P) when
+            ``max_pair > cap``.
+        reserved_sms: SMs reserved from persistent MegaMoE kernels during RDMA overlap
+            (defaults to ``4`` for GIN and ``16`` for NCCL P2P).
     """
     num_tokens = x.shape[0]
     counts = _resolve_ep_counts(sym_buffer, num_tokens, ep_counts)
@@ -672,6 +933,13 @@ def hierarchical_fp8_fp4_mega_moe(
         mega_common['activation_clamp'] = activation_clamp
     if fast_math is not None:
         mega_common['fast_math'] = fast_math
+
+    gin = sym_buffer.gin
+    res_sms = (
+        (4 if gin is not None else 16)
+        if reserved_sms is None
+        else max(0, int(reserved_sms))
+    )
     capturing = torch.cuda.is_current_stream_capturing()
     cur_stream = torch.cuda.current_stream()
 
@@ -679,46 +947,46 @@ def hierarchical_fp8_fp4_mega_moe(
         counts[r] + counts[r ^ sym_buffer.node_size] for r in range(sym_buffer.ep_size)
     )
 
-    # Mode A: Single-pass combined [local, remote] MegaMoE inside buf_loc (also CUDA-graph capturable).
+    # Mode A: Single-pass combined [local, remote] MegaMoE inside buf_loc.
     if single_pass and max_pair <= max_t:
-        nfwd_send = (
-            _pack_fwd_slice(sym_buffer, rem_ids_i16, sym_buffer.fwd_send, 0, t_loc)
-            if t_loc > 0
-            else 0
-        )
+        nfwd_send = _pack_fwd(sym_buffer, rem_ids_i16, 0, 0, t_loc) if t_loc > 0 else 0
         nfwd_recv = t_twin * sym_buffer.fwd_row_bytes
+        has_pair = nfwd_send > 0 or nfwd_recv > 0
         shared_out = None
-        if (nfwd_send > 0 or nfwd_recv > 0) and not capturing and shared_fn is not None:
+        can_overlap_sh = has_pair and shared_fn is not None and (
+            gin is not None or not capturing
+        )
+        if can_overlap_sh:
             sym_buffer.ev_pack.record(cur_stream)
             with torch.cuda.stream(sym_buffer.comm_stream):
                 sym_buffer.comm_stream.wait_event(sym_buffer.ev_pack)
-                _post_p2p(
-                    sym_buffer,
-                    sym_buffer.fwd_send[:nfwd_send] if nfwd_send > 0 else None,
-                    sym_buffer.fwd_recv[:nfwd_recv] if nfwd_recv > 0 else None,
-                )
+                if gin is not None:
+                    gin.fwd_rdma_exchange(0, t_loc, 0, t_twin)
+                else:
+                    _post_p2p(
+                        sym_buffer,
+                        sym_buffer.fwd_send[:nfwd_send] if nfwd_send > 0 else None,
+                        sym_buffer.fwd_recv[:nfwd_recv] if nfwd_recv > 0 else None,
+                    )
                 sym_buffer.ev_fwd0.record(sym_buffer.comm_stream)
             shared_out = shared_fn(x)
             cur_stream.wait_event(sym_buffer.ev_fwd0)
         else:
-            if nfwd_send > 0 or nfwd_recv > 0:
-                _post_p2p(
-                    sym_buffer,
-                    sym_buffer.fwd_send[:nfwd_send] if nfwd_send > 0 else None,
-                    sym_buffer.fwd_recv[:nfwd_recv] if nfwd_recv > 0 else None,
-                )
+            if has_pair:
+                if gin is not None:
+                    gin.fwd_rdma_exchange(0, t_loc, 0, t_twin)
+                else:
+                    _post_p2p(
+                        sym_buffer,
+                        sym_buffer.fwd_send[:nfwd_send] if nfwd_send > 0 else None,
+                        sym_buffer.fwd_recv[:nfwd_recv] if nfwd_recv > 0 else None,
+                    )
             if shared_fn is not None:
                 shared_out = shared_fn(x)
 
         t_both = t_loc + t_twin
         if t_twin > 0:
-            _unpack_fwd_slice(
-                sym_buffer,
-                sym_buffer.fwd_recv[:nfwd_recv],
-                sym_buffer.buf_loc,
-                t_twin,
-                dst_start=t_loc,
-            )
+            _unpack_fwd(sym_buffer, sym_buffer.buf_loc, 0, t_loc, t_twin)
         elif t_loc == 0:
             sym_buffer.buf_loc.topk_idx[:1].fill_(-1)
             sym_buffer.buf_loc.topk_weights[:1].zero_()
@@ -737,41 +1005,150 @@ def hierarchical_fp8_fp4_mega_moe(
         use_fp8 = fp8_bwd and max(t_loc, t_twin) >= fp8_bwd_min_tokens
         sh_loc = shared_out[:t_loc] if (shared_out is not None and t_loc > 0) else None
         if use_fp8:
-            nb_send = (
-                _hier_quant_bf16_to_fp8_g32(
-                    sym_buffer.y_for_twin[t_loc : t_loc + t_twin], sym_buffer.bwd_send
+            if gin is not None:
+                if t_twin > 0:
+                    gin.bwd_fp8_quant(sym_buffer.y_for_twin, t_loc, 0, t_twin)
+                if has_pair:
+                    gin.bwd_fp8_rdma_exchange(0, t_twin, 0, t_loc)
+                if t_loc > 0:
+                    gin.bwd_fp8_dequant_add(
+                        y, sym_buffer.y_for_twin, sh_loc, 0, 0, 0, 0, t_loc
+                    )
+            else:
+                nb_send = (
+                    _hier_quant_bf16_to_fp8_g32(
+                        sym_buffer.y_for_twin,
+                        sym_buffer.bwd_send,
+                        src_row_start=t_loc,
+                        dst_row_start=0,
+                        count=t_twin,
+                        fp8_row_bytes=sym_buffer.bwd_fp8_row_bytes,
+                    )
+                    if t_twin > 0
+                    else 0
                 )
-                if t_twin > 0
-                else 0
-            )
-            nb_recv = t_loc * sym_buffer.bwd_fp8_row_bytes
-            _post_p2p(
-                sym_buffer,
-                sym_buffer.bwd_send[:nb_send] if nb_send > 0 else None,
-                sym_buffer.bwd_recv[:nb_recv] if nb_recv > 0 else None,
-            )
-            if t_loc > 0:
-                _hier_dequant_fp8_g32_add_(
-                    y[:t_loc],
-                    sym_buffer.bwd_recv[:nb_recv],
-                    src_bf16=sym_buffer.y_for_twin[:t_loc],
-                    shared_bf16=sh_loc,
+                nb_recv = t_loc * sym_buffer.bwd_fp8_row_bytes
+                _post_p2p(
+                    sym_buffer,
+                    sym_buffer.bwd_send[:nb_send] if nb_send > 0 else None,
+                    sym_buffer.bwd_recv[:nb_recv] if nb_recv > 0 else None,
                 )
+                if t_loc > 0:
+                    _hier_dequant_fp8_g32_add_(
+                        y,
+                        sym_buffer.bwd_recv,
+                        src_bf16=sym_buffer.y_for_twin,
+                        shared_bf16=sh_loc,
+                        out_row_start=0,
+                        loc_row_start=0,
+                        recv_row_start=0,
+                        sh_row_start=0,
+                        count=t_loc,
+                        fp8_row_bytes=sym_buffer.bwd_fp8_row_bytes,
+                    )
         else:
-            _post_p2p(
-                sym_buffer,
-                sym_buffer.y_for_twin[t_loc : t_loc + t_twin] if t_twin > 0 else None,
-                sym_buffer.y_from_twin[:t_loc] if t_loc > 0 else None,
-            )
-            if t_loc > 0:
-                y[:t_loc].copy_(sym_buffer.y_for_twin[:t_loc])
-                y[:t_loc].add_(sym_buffer.y_from_twin[:t_loc])
-                if sh_loc is not None:
-                    y[:t_loc].add_(sh_loc)
+            if gin is not None:
+                if has_pair:
+                    gin.bwd_bf16_rdma_exchange(t_loc, t_twin, 0, t_loc)
+                if t_loc > 0:
+                    gin.bwd_bf16_add(
+                        y, sym_buffer.y_for_twin, sh_loc, 0, 0, 0, 0, t_loc
+                    )
+            else:
+                _post_p2p(
+                    sym_buffer,
+                    sym_buffer.y_for_twin[t_loc : t_loc + t_twin]
+                    if t_twin > 0
+                    else None,
+                    sym_buffer.y_from_twin[:t_loc] if t_loc > 0 else None,
+                )
+                if t_loc > 0:
+                    _hier_bf16_add(
+                        y,
+                        sym_buffer.y_for_twin,
+                        sym_buffer.y_from_twin,
+                        sh_loc,
+                        count=t_loc,
+                    )
         return
 
-    # Mode B: 2-chunk interleaved RDMA/MegaMoE pipeline.
-    if pipe and node_loc_any and node_rem_any and not capturing:
+    # Mode B1: 2-pass Ov2 for GIN when max_pair > cap.
+    # Pass 1 overlaps Local EP8 (uniform res_sms across all node ranks!) || GIN_fwd;
+    # Pass 2 runs Remote EP8 on ALL SMs, followed by shared_fn || GIN_bwd.
+    if gin is not None and (overlap or pipe) and node_loc_any and node_rem_any and not capturing:
+        has_pair = t_loc > 0 or t_twin > 0
+        if t_loc > 0:
+            _pack_fwd(sym_buffer, rem_ids_i16, 0, 0, t_loc)
+        if has_pair:
+            sym_buffer.ev_pack.record(cur_stream)
+            with torch.cuda.stream(sym_buffer.comm_stream):
+                sym_buffer.comm_stream.wait_event(sym_buffer.ev_pack)
+                gin.fwd_rdma_exchange(0, t_loc, 0, t_twin)
+                sym_buffer.ev_fwd0.record(sym_buffer.comm_stream)
+
+        y_loc_in = y[:t_loc] if t_loc > 0 else sym_buffer.y_dummy
+        with _reserve_mega_moe_sms(res_sms):
+            fp8_fp4_mega_moe(
+                y_loc_in,
+                l1_weights,
+                l2_weights,
+                sym_buffer.buf_loc,
+                global_num_tokens=min(
+                    max(1, (node_loc_sum + 1) // 2), sym_buffer.node_size * max_t
+                ),
+                **mega_common,
+            )
+
+        if has_pair:
+            cur_stream.wait_event(sym_buffer.ev_fwd0)
+        _unpack_fwd(sym_buffer, sym_buffer.buf_rem, 0, 0, t_twin)
+        y_rem_in = sym_buffer.y_for_twin[:t_twin] if t_twin > 0 else sym_buffer.y_dummy
+        fp8_fp4_mega_moe(
+            y_rem_in,
+            l1_weights,
+            l2_weights,
+            sym_buffer.buf_rem,
+            global_num_tokens=min(
+                max(1, (node_rem_sum + 1) // 2), sym_buffer.node_size * max_t
+            ),
+            **mega_common,
+        )
+
+        use_fp8 = fp8_bwd and max(t_loc, t_twin) >= fp8_bwd_min_tokens
+        if use_fp8 and t_twin > 0:
+            gin.bwd_fp8_quant(sym_buffer.y_for_twin, 0, 0, t_twin)
+
+        shared_out = None
+        if has_pair and shared_fn is not None:
+            sym_buffer.ev_rem0.record(cur_stream)
+            with torch.cuda.stream(sym_buffer.comm_stream):
+                sym_buffer.comm_stream.wait_event(sym_buffer.ev_rem0)
+                if use_fp8:
+                    gin.bwd_fp8_rdma_exchange(0, t_twin, 0, t_loc)
+                else:
+                    gin.bwd_bf16_rdma_exchange(0, t_twin, 0, t_loc)
+                sym_buffer.ev_bwd0.record(sym_buffer.comm_stream)
+            shared_out = shared_fn(x)
+            cur_stream.wait_event(sym_buffer.ev_bwd0)
+        else:
+            if has_pair:
+                if use_fp8:
+                    gin.bwd_fp8_rdma_exchange(0, t_twin, 0, t_loc)
+                else:
+                    gin.bwd_bf16_rdma_exchange(0, t_twin, 0, t_loc)
+            if shared_fn is not None:
+                shared_out = shared_fn(x)
+
+        if t_loc > 0:
+            sh_loc = shared_out[:t_loc] if shared_out is not None else None
+            if use_fp8:
+                gin.bwd_fp8_dequant_add(y, y, sh_loc, 0, 0, 0, 0, t_loc)
+            else:
+                gin.bwd_bf16_add(y, y, sh_loc, 0, 0, 0, 0, t_loc)
+        return
+
+    # Mode B2: 2-chunk interleaved RDMA/MegaMoE pipeline (NCCL P2P).
+    if gin is None and pipe and node_loc_any and node_rem_any and not capturing:
         t_loc0 = t_loc // 2
         t_loc1 = t_loc - t_loc0
         t_twin0 = t_twin // 2
@@ -780,15 +1157,9 @@ def hierarchical_fp8_fp4_mega_moe(
         node_rem0_sum = sum(c // 2 for c in rem_counts)
         node_rem1_sum = sum(c - (c // 2) for c in rem_counts)
 
-        s0 = (
-            _pack_fwd_slice(sym_buffer, rem_ids_i16, sym_buffer.fwd_send, 0, t_loc0)
-            if t_loc0 > 0
-            else 0
-        )
+        s0 = _pack_fwd(sym_buffer, rem_ids_i16, 0, 0, t_loc0) if t_loc0 > 0 else 0
         s1 = (
-            _pack_fwd_slice(
-                sym_buffer, rem_ids_i16, sym_buffer.fwd_send[s0:], t_loc0, t_loc1
-            )
+            _pack_fwd(sym_buffer, rem_ids_i16, t_loc0, t_loc0, t_loc1)
             if t_loc1 > 0
             else 0
         )
@@ -813,13 +1184,15 @@ def hierarchical_fp8_fp4_mega_moe(
             sym_buffer.ev_fwd1.record(sym_buffer.comm_stream)
 
         y_loc_in = y[:t_loc] if t_loc > 0 else sym_buffer.y_dummy
-        with _reserve_mega_moe_sms(reserved_sms):
+        with _reserve_mega_moe_sms(res_sms):
             fp8_fp4_mega_moe(
                 y_loc_in,
                 l1_weights,
                 l2_weights,
                 sym_buffer.buf_loc,
-                global_num_tokens=min(node_loc_sum, sym_buffer.node_size * max_t),
+                global_num_tokens=min(
+                    max(1, (node_loc_sum + 1) // 2), sym_buffer.node_size * max_t
+                ),
                 **mega_common,
             )
 
@@ -827,22 +1200,29 @@ def hierarchical_fp8_fp4_mega_moe(
         br0 = t_loc0 * sym_buffer.bwd_fp8_row_bytes
         if node_rem0_sum > 0:
             cur_stream.wait_event(sym_buffer.ev_fwd0)
-            _unpack_fwd_slice(
-                sym_buffer, sym_buffer.fwd_recv[:r0], sym_buffer.buf_rem, t_twin0
+            _unpack_fwd(sym_buffer, sym_buffer.buf_rem, 0, 0, t_twin0)
+            y_rem0 = (
+                sym_buffer.y_for_twin[:t_twin0] if t_twin0 > 0 else sym_buffer.y_dummy
             )
-            y_rem0 = sym_buffer.y_for_twin[:t_twin0] if t_twin0 > 0 else sym_buffer.y_dummy
-            with _reserve_mega_moe_sms(reserved_sms):
+            with _reserve_mega_moe_sms(res_sms):
                 fp8_fp4_mega_moe(
                     y_rem0,
                     l1_weights,
                     l2_weights,
                     sym_buffer.buf_rem,
-                    global_num_tokens=min(node_rem0_sum, sym_buffer.node_size * max_t),
+                    global_num_tokens=min(
+                        max(1, (node_rem0_sum + 1) // 2), sym_buffer.node_size * max_t
+                    ),
                     **mega_common,
                 )
             if use_fp8 and t_twin0 > 0:
                 bs0 = _hier_quant_bf16_to_fp8_g32(
-                    sym_buffer.y_for_twin[:t_twin0], sym_buffer.bwd_send
+                    sym_buffer.y_for_twin,
+                    sym_buffer.bwd_send,
+                    src_row_start=0,
+                    dst_row_start=0,
+                    count=t_twin0,
+                    fp8_row_bytes=sym_buffer.bwd_fp8_row_bytes,
                 )
         sym_buffer.ev_rem0.record(cur_stream)
 
@@ -866,30 +1246,31 @@ def hierarchical_fp8_fp4_mega_moe(
         br1 = t_loc1 * sym_buffer.bwd_fp8_row_bytes
         if node_rem1_sum > 0:
             cur_stream.wait_event(sym_buffer.ev_fwd1)
-            _unpack_fwd_slice(
-                sym_buffer,
-                sym_buffer.fwd_recv[r0 : r0 + r1],
-                sym_buffer.buf_loc,
-                t_twin1,
-            )
+            _unpack_fwd(sym_buffer, sym_buffer.buf_loc, t_twin0, 0, t_twin1)
             y_rem1 = (
                 sym_buffer.y_for_twin[t_twin0 : t_twin0 + t_twin1]
                 if t_twin1 > 0
                 else sym_buffer.y_dummy
             )
-            with _reserve_mega_moe_sms(reserved_sms):
+            with _reserve_mega_moe_sms(res_sms):
                 fp8_fp4_mega_moe(
                     y_rem1,
                     l1_weights,
                     l2_weights,
                     sym_buffer.buf_loc,
-                    global_num_tokens=min(node_rem1_sum, sym_buffer.node_size * max_t),
+                    global_num_tokens=min(
+                        max(1, (node_rem1_sum + 1) // 2), sym_buffer.node_size * max_t
+                    ),
                     **mega_common,
                 )
             if use_fp8 and t_twin1 > 0:
                 bs1 = _hier_quant_bf16_to_fp8_g32(
-                    sym_buffer.y_for_twin[t_twin0 : t_twin0 + t_twin1],
-                    sym_buffer.bwd_send[bs0:],
+                    sym_buffer.y_for_twin,
+                    sym_buffer.bwd_send,
+                    src_row_start=t_twin0,
+                    dst_row_start=t_twin0,
+                    count=t_twin1,
+                    fp8_row_bytes=sym_buffer.bwd_fp8_row_bytes,
                 )
         sym_buffer.ev_rem1.record(cur_stream)
 
@@ -916,68 +1297,104 @@ def hierarchical_fp8_fp4_mega_moe(
         shared_out = shared_fn(x) if shared_fn is not None else None
         if t_loc0 > 0:
             cur_stream.wait_event(sym_buffer.ev_bwd0)
-            sh0 = shared_out[:t_loc0] if shared_out is not None else None
             if use_fp8:
                 _hier_dequant_fp8_g32_add_(
-                    y[:t_loc0], sym_buffer.bwd_recv[:br0], shared_bf16=sh0
+                    y,
+                    sym_buffer.bwd_recv,
+                    src_bf16=y,
+                    shared_bf16=shared_out,
+                    out_row_start=0,
+                    loc_row_start=0,
+                    recv_row_start=0,
+                    sh_row_start=0,
+                    count=t_loc0,
+                    fp8_row_bytes=sym_buffer.bwd_fp8_row_bytes,
                 )
             else:
-                y[:t_loc0].add_(sym_buffer.y_from_twin[:t_loc0])
-                if sh0 is not None:
-                    y[:t_loc0].add_(sh0)
+                _hier_bf16_add(
+                    y,
+                    y,
+                    sym_buffer.y_from_twin,
+                    shared_out,
+                    out_row_start=0,
+                    loc_row_start=0,
+                    rem_row_start=0,
+                    sh_row_start=0,
+                    count=t_loc0,
+                )
         cur_stream.wait_event(sym_buffer.ev_bwd1)
         if t_loc1 > 0:
-            sh1 = shared_out[t_loc0 : t_loc0 + t_loc1] if shared_out is not None else None
             if use_fp8:
                 _hier_dequant_fp8_g32_add_(
-                    y[t_loc0 : t_loc0 + t_loc1],
-                    sym_buffer.bwd_recv[br0 : br0 + br1],
-                    shared_bf16=sh1,
+                    y,
+                    sym_buffer.bwd_recv,
+                    src_bf16=y,
+                    shared_bf16=shared_out,
+                    out_row_start=t_loc0,
+                    loc_row_start=t_loc0,
+                    recv_row_start=t_loc0,
+                    sh_row_start=t_loc0,
+                    count=t_loc1,
+                    fp8_row_bytes=sym_buffer.bwd_fp8_row_bytes,
                 )
             else:
-                y[t_loc0 : t_loc0 + t_loc1].add_(
-                    sym_buffer.y_from_twin[t_loc0 : t_loc0 + t_loc1]
+                _hier_bf16_add(
+                    y,
+                    y,
+                    sym_buffer.y_from_twin,
+                    shared_out,
+                    out_row_start=t_loc0,
+                    loc_row_start=t_loc0,
+                    rem_row_start=t_loc0,
+                    sh_row_start=t_loc0,
+                    count=t_loc1,
                 )
-                if sh1 is not None:
-                    y[t_loc0 : t_loc0 + t_loc1].add_(sh1)
         return
 
     # Mode C: 2-pass (with optional 1-chunk Local||fwd and shared_fn||bwd overlap).
-    nfwd_send = (
-        _pack_fwd_slice(sym_buffer, rem_ids_i16, sym_buffer.fwd_send, 0, t_loc)
-        if t_loc > 0
-        else 0
-    )
+    nfwd_send = _pack_fwd(sym_buffer, rem_ids_i16, 0, 0, t_loc) if t_loc > 0 else 0
     nfwd_recv = t_twin * sym_buffer.fwd_row_bytes
-    do_overlap = overlap and node_loc_any and (nfwd_send > 0 or nfwd_recv > 0) and not capturing
+    has_pair = nfwd_send > 0 or nfwd_recv > 0
+    do_overlap = overlap and node_loc_any and not capturing
 
     if do_overlap:
-        sym_buffer.ev_pack.record(cur_stream)
-        with torch.cuda.stream(sym_buffer.comm_stream):
-            sym_buffer.comm_stream.wait_event(sym_buffer.ev_pack)
-            _post_p2p(
-                sym_buffer,
-                sym_buffer.fwd_send[:nfwd_send] if nfwd_send > 0 else None,
-                sym_buffer.fwd_recv[:nfwd_recv] if nfwd_recv > 0 else None,
-            )
-            sym_buffer.ev_fwd0.record(sym_buffer.comm_stream)
+        if has_pair:
+            sym_buffer.ev_pack.record(cur_stream)
+            with torch.cuda.stream(sym_buffer.comm_stream):
+                sym_buffer.comm_stream.wait_event(sym_buffer.ev_pack)
+                if gin is not None:
+                    gin.fwd_rdma_exchange(0, t_loc, 0, t_twin)
+                else:
+                    _post_p2p(
+                        sym_buffer,
+                        sym_buffer.fwd_send[:nfwd_send] if nfwd_send > 0 else None,
+                        sym_buffer.fwd_recv[:nfwd_recv] if nfwd_recv > 0 else None,
+                    )
+                sym_buffer.ev_fwd0.record(sym_buffer.comm_stream)
         y_loc_in = y[:t_loc] if t_loc > 0 else sym_buffer.y_dummy
-        with _reserve_mega_moe_sms(reserved_sms):
+        with _reserve_mega_moe_sms(res_sms):
             fp8_fp4_mega_moe(
                 y_loc_in,
                 l1_weights,
                 l2_weights,
                 sym_buffer.buf_loc,
-                global_num_tokens=min(node_loc_sum, sym_buffer.node_size * max_t),
+                global_num_tokens=min(
+                    max(1, (node_loc_sum + 1) // 2), sym_buffer.node_size * max_t
+                ),
                 **mega_common,
             )
-        cur_stream.wait_event(sym_buffer.ev_fwd0)
+        if has_pair:
+            cur_stream.wait_event(sym_buffer.ev_fwd0)
     else:
-        _post_p2p(
-            sym_buffer,
-            sym_buffer.fwd_send[:nfwd_send] if nfwd_send > 0 else None,
-            sym_buffer.fwd_recv[:nfwd_recv] if nfwd_recv > 0 else None,
-        )
+        if has_pair:
+            if gin is not None:
+                gin.fwd_rdma_exchange(0, t_loc, 0, t_twin)
+            else:
+                _post_p2p(
+                    sym_buffer,
+                    sym_buffer.fwd_send[:nfwd_send] if nfwd_send > 0 else None,
+                    sym_buffer.fwd_recv[:nfwd_recv] if nfwd_recv > 0 else None,
+                )
         if node_loc_any:
             y_loc_in = y[:t_loc] if t_loc > 0 else sym_buffer.y_dummy
             fp8_fp4_mega_moe(
@@ -985,59 +1402,101 @@ def hierarchical_fp8_fp4_mega_moe(
                 l1_weights,
                 l2_weights,
                 sym_buffer.buf_loc,
-                global_num_tokens=None if capturing else min(node_loc_sum, sym_buffer.node_size * max_t),
+                global_num_tokens=None
+                if capturing
+                else min(max(1, (node_loc_sum + 1) // 2), sym_buffer.node_size * max_t),
                 **mega_common,
             )
 
     if node_rem_any:
-        _unpack_fwd_slice(sym_buffer, sym_buffer.fwd_recv[:nfwd_recv], sym_buffer.buf_rem, t_twin)
+        _unpack_fwd(sym_buffer, sym_buffer.buf_rem, 0, 0, t_twin)
         y_rem_in = sym_buffer.y_for_twin[:t_twin] if t_twin > 0 else sym_buffer.y_dummy
         fp8_fp4_mega_moe(
             y_rem_in,
             l1_weights,
             l2_weights,
             sym_buffer.buf_rem,
-            global_num_tokens=None if capturing else min(node_rem_sum, sym_buffer.node_size * max_t),
+            global_num_tokens=None
+            if capturing
+            else min(max(1, (node_rem_sum + 1) // 2), sym_buffer.node_size * max_t),
             **mega_common,
         )
 
     use_fp8 = fp8_bwd and not capturing and max(t_loc, t_twin) >= fp8_bwd_min_tokens
     if use_fp8:
-        nb_send = (
-            _hier_quant_bf16_to_fp8_g32(
-                sym_buffer.y_for_twin[:t_twin], sym_buffer.bwd_send
+        if gin is not None:
+            if t_twin > 0:
+                gin.bwd_fp8_quant(sym_buffer.y_for_twin, 0, 0, t_twin)
+        else:
+            nb_send = (
+                _hier_quant_bf16_to_fp8_g32(
+                    sym_buffer.y_for_twin,
+                    sym_buffer.bwd_send,
+                    src_row_start=0,
+                    dst_row_start=0,
+                    count=t_twin,
+                    fp8_row_bytes=sym_buffer.bwd_fp8_row_bytes,
+                )
+                if t_twin > 0
+                else 0
             )
-            if t_twin > 0
-            else 0
-        )
-        nb_recv = t_loc * sym_buffer.bwd_fp8_row_bytes
-        send_t = sym_buffer.bwd_send[:nb_send] if nb_send > 0 else None
-        recv_t = sym_buffer.bwd_recv[:nb_recv] if nb_recv > 0 else None
+            nb_recv = t_loc * sym_buffer.bwd_fp8_row_bytes
+            send_t = sym_buffer.bwd_send[:nb_send] if nb_send > 0 else None
+            recv_t = sym_buffer.bwd_recv[:nb_recv] if nb_recv > 0 else None
     else:
         send_t = sym_buffer.y_for_twin[:t_twin] if t_twin > 0 else None
         recv_t = sym_buffer.y_from_twin[:t_loc] if t_loc > 0 else None
 
     shared_out = None
-    if (send_t is not None or recv_t is not None) and shared_fn is not None and not capturing:
+    can_overlap_bwd_sh = has_pair and shared_fn is not None and (
+        gin is not None or not capturing
+    )
+    if can_overlap_bwd_sh:
         sym_buffer.ev_rem0.record(cur_stream)
         with torch.cuda.stream(sym_buffer.comm_stream):
             sym_buffer.comm_stream.wait_event(sym_buffer.ev_rem0)
-            _post_p2p(sym_buffer, send_t, recv_t)
+            if gin is not None:
+                if use_fp8:
+                    gin.bwd_fp8_rdma_exchange(0, t_twin, 0, t_loc)
+                else:
+                    gin.bwd_bf16_rdma_exchange(0, t_twin, 0, t_loc)
+            else:
+                _post_p2p(sym_buffer, send_t, recv_t)
             sym_buffer.ev_bwd0.record(sym_buffer.comm_stream)
         shared_out = shared_fn(x)
         cur_stream.wait_event(sym_buffer.ev_bwd0)
     else:
-        _post_p2p(sym_buffer, send_t, recv_t)
+        if has_pair:
+            if gin is not None:
+                if use_fp8:
+                    gin.bwd_fp8_rdma_exchange(0, t_twin, 0, t_loc)
+                else:
+                    gin.bwd_bf16_rdma_exchange(0, t_twin, 0, t_loc)
+            else:
+                _post_p2p(sym_buffer, send_t, recv_t)
         if shared_fn is not None:
             shared_out = shared_fn(x)
 
     if t_loc > 0:
         sh_loc = shared_out[:t_loc] if shared_out is not None else None
         if use_fp8:
-            _hier_dequant_fp8_g32_add_(
-                y[:t_loc], sym_buffer.bwd_recv[:nb_recv], shared_bf16=sh_loc
-            )
+            if gin is not None:
+                gin.bwd_fp8_dequant_add(y, y, sh_loc, 0, 0, 0, 0, t_loc)
+            else:
+                _hier_dequant_fp8_g32_add_(
+                    y,
+                    sym_buffer.bwd_recv,
+                    src_bf16=y,
+                    shared_bf16=sh_loc,
+                    out_row_start=0,
+                    loc_row_start=0,
+                    recv_row_start=0,
+                    sh_row_start=0,
+                    count=t_loc,
+                    fp8_row_bytes=sym_buffer.bwd_fp8_row_bytes,
+                )
         else:
-            y[:t_loc].add_(sym_buffer.y_from_twin[:t_loc])
-            if sh_loc is not None:
-                y[:t_loc].add_(sh_loc)
+            if gin is not None:
+                gin.bwd_bf16_add(y, y, sh_loc, 0, 0, 0, 0, t_loc)
+            else:
+                _hier_bf16_add(y, y, sym_buffer.y_from_twin, sh_loc, count=t_loc)
