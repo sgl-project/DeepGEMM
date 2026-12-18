@@ -619,3 +619,10 @@ def mega_moe_pre_dispatch_sm90(x: torch.Tensor,
         buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights,
         num_tokens, group_size, float(routed_scaling_factor),
     )
+
+
+from .hierarchical import (
+    HierarchicalSymmBuffer,
+    get_hierarchical_symm_buffer_for_mega_moe,
+    hierarchical_fp8_fp4_mega_moe,
+)
