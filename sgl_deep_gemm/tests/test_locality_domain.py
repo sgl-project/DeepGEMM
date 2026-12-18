@@ -31,7 +31,12 @@ def random_bytes(shape: tuple, dtype: torch.dtype) -> torch.Tensor:
 
 def test_sm_locality_domains() -> None:
     print('Testing SM locality domains:')
-    sm_domain = locality_domain.get_sm_locality_domains()
+    previous_mode = torch.get_deterministic_debug_mode()
+    try:
+        torch.use_deterministic_algorithms(True)
+        sm_domain = locality_domain.get_sm_locality_domains()
+    finally:
+        torch.set_deterministic_debug_mode(previous_mode)
     balanced = locality_domain.get_balanced_sm_locality_domains()
     num_sms = sm_domain.numel()
 
