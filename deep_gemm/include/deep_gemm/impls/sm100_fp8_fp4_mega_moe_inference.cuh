@@ -229,10 +229,10 @@ template <
     bool kUseAsyncL2Release = false,
     // Small-B fast dispatch: 0 = default, 1 = 1-SM tail dispatch, 2 = per-rank parallel tail dispatch
     int kFastDispatchMode = 0,
-    // 2-parity workspace metadata eliminates the trailing cross-rank nvlink_barrier
-    bool kDropTrailingBarrier = false,
-    // Small-B in-kernel FP32 vector red_add combine into 2-parity combine_token_buffer slots
+    // Small-B in-kernel 128-bit v4.bf16x2 red_add combine into 2-parity combine_token_buffer slots
     bool kUseInKernelCombine = false,
+    // 2-parity workspace metadata eliminates the trailing cross-rank nvlink_barrier
+    bool kDropTrailingBarrier = (kNumRanks > 1) and (not kBroadcastY),
     bool kHasShared = (kNumSharedExperts > 0),
     bool kIsGated = is_gated_activation(kActivation),
     uint32_t L1_SHAPE_N = kIsGated ? kIntermediateHidden * 2 : kIntermediateHidden,

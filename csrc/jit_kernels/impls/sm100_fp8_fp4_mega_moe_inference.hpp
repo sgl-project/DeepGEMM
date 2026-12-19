@@ -345,13 +345,12 @@ static void sm100_fp8_fp4_mega_moe(
         ((num_ranks > 1) and (num_tokens <= 64) and (not with_post_expert_norm))
             ? ((num_tokens <= (config.num_dispatch_threads / 32) * (32 / num_topk)) ? 1 : 2)
             : 0;
-    const bool drop_trailing_barrier = (num_ranks > 1) and (not broadcast_y);
     const bool use_in_kernel_combine =
         (num_ranks > 1) and (num_tokens <= 128) and (num_topk >= 2) and (num_shared_experts == 0) and
         (not use_fp8_combine) and (not with_post_expert_norm) and (not broadcast_y) and
         (combine_epilogue.rms_weights == nullptr) and (combine_epilogue.residual == nullptr) and
         (combine_epilogue.extra_residual == nullptr) and (y.scalar_type() == torch::kBFloat16) and
-        (activation != MegaMoEActivation::PowLU3p5) and drop_trailing_barrier and
+        (activation != MegaMoEActivation::PowLU3p5) and
         (deep_jit::get_env<int>("DG_MEGA_MOE_IN_KERNEL_COMBINE", 0) != 0);
 
     // Compile
@@ -383,7 +382,7 @@ static void __instantiate_kernel() {{
         {}, {},
         {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, {}, {}, {}, {},
-        {}, {}, {}, {}, {}, {}, {}, {}
+        {}, {}, {}, {}, {}, {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -429,7 +428,6 @@ static void __instantiate_kernel() {{
     y.scalar_type() == torch::kFloat8_e4m3fn ? "true" : "false",
     config.use_async_l2_release ? "true" : "false",
     fast_dispatch_mode,
-    drop_trailing_barrier ? "true" : "false",
     use_in_kernel_combine ? "true" : "false"));
     // Launch
     launch_with_shared_memory_mode(
