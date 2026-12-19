@@ -19,11 +19,11 @@ def make_weights(groups, n, k):
     return packed.view(groups, n, -1), scales
 
 
-def check_decode_combine():
+def check_decode_combine(hidden):
     rank, ranks = dist.get_rank(), dist.get_world_size()
     assert ranks >= 2
     torch.manual_seed(1234 + rank)
-    hidden, intermediate, local_experts, topk = 2048, 1024, 16, 8
+    intermediate, local_experts, topk = 1024, 16, 8
     experts, capacity = ranks * local_experts, 128
     w1, w2 = deep_gemm.transform_weights_for_mega_moe(
         make_weights(local_experts, intermediate * 2, hidden),
@@ -78,7 +78,7 @@ def check_decode_combine():
                 assert torch.equal(counts, ref_counts), (rank, batch, step)
         del graph
         if rank == 0:
-            print(f'Passed decode combine with rank 0 batch {batch}', flush=True)
+            print(f'Passed decode combine with hidden {hidden}, rank 0 batch {batch}', flush=True)
     dist.barrier()
     buf.destroy()
 
@@ -87,5 +87,6 @@ if __name__ == '__main__':
     os.environ['DG_MEGA_MOE_IN_KERNEL_COMBINE'] = '0'
     torch.cuda.set_device(int(os.environ['LOCAL_RANK']))
     dist.init_process_group('nccl', device_id=torch.device('cuda', torch.cuda.current_device()))
-    check_decode_combine()
+    for hidden in (2048, 7168):
+        check_decode_combine(hidden)
     dist.destroy_process_group()

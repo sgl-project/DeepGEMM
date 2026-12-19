@@ -445,6 +445,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
     // SF and its buffer configs
     constexpr uint32_t kSFChunkK = kGranK * 4;
+    // A 7168-byte row needs 56 data registers per lane in a single warp. Split
+    // wide decode rows and their scales between two warps to keep loads in flight.
+    constexpr uint32_t kWarpsPerPull = kDecode and kNumHiddenTokenBytes >= 7168 and
+        kNumHiddenTokenBytes % 1024 == 0 and kHidden % (2 * kSFChunkK) == 0 and kNumDispatchWarps % 2 == 0 ? 2 : 1;
     constexpr uint32_t kNumUTCCPAlignedElems = 128;
     // SF words held by one stage, and how many K blocks one TMA load feeds.
     constexpr uint32_t kNumSFWordsPerStage = math::constexpr_ceil_div(BLOCK_K, kSFChunkK);
@@ -1225,8 +1229,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         uint32_t expert_start_idx = 0, expert_end_idx = 0;
         uint32_t expert_pool_block_offset = 0;
 
-        constexpr uint32_t kNumGlobalWarps = kNumPullSMs * kNumDispatchWarps;
-        for (uint32_t token_idx = sm_idx * kNumDispatchWarps + warp_idx; sm_idx < kNumPullSMs; token_idx += kNumGlobalWarps) {
+        constexpr uint32_t kNumPullGroups = kNumPullSMs * kNumDispatchWarps / kWarpsPerPull;
+        const uint32_t pull_part = warp_idx % kWarpsPerPull;
+        const uint32_t pull_group = (sm_idx * kNumDispatchWarps + warp_idx) / kWarpsPerPull;
+        for (uint32_t token_idx = pull_group; sm_idx < kNumPullSMs; token_idx += kNumPullGroups) {
             // Advance expert until within the range
             int old_expert_idx = current_expert_idx;
             while (token_idx >= expert_end_idx) {
@@ -1381,22 +1387,24 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 // SMEM bounce buffer and no TMA round trip. All remote loads of the token (data, SF, top-k weight and
                 // x_scale) are issued before any local store, so they share one remote round trip
                 DG_STATIC_ASSERT(kNumHiddenTokenBytes % (16 * 32) == 0, "Invalid hidden for the SIMT pull");
-                constexpr uint32_t kNumPullUint4PerLane = kNumHiddenTokenBytes / (16 * 32);
-                constexpr uint32_t kNumSFUint32 = kHidden / kSFChunkK;
+                constexpr uint32_t kNumPullUint4PerLane = kNumHiddenTokenBytes / (16 * 32 * kWarpsPerPull);
+                constexpr uint32_t kNumSFUint32 = kHidden / kSFChunkK / kWarpsPerPull;
                 constexpr uint32_t kNumSFUint32PerLane = math::constexpr_ceil_div(kNumSFUint32, 32u);
                 DG_STATIC_ASSERT(kNumSFUint32 > 0 and kHidden % kSFChunkK == 0, "Invalid SF");
+                const uint32_t data_offset = pull_part * kNumPullUint4PerLane * 32 + lane_idx;
+                const uint32_t sf_offset = pull_part * kNumSFUint32;
                 const auto remote_sf_ptr = sym_buffer.map(
                     buffer.input_sf_buffer.get_data_buffer(src_token_idx).get_base_ptr<uint32_t>(),
                     current_rank_in_expert_idx);
                 uint4 pulled[kNumPullUint4PerLane];
                 #pragma unroll
                 for (uint32_t j = 0; j < kNumPullUint4PerLane; ++ j)
-                    pulled[j] = __ldcs(reinterpret_cast<const uint4*>(src_base_ptr) + j * 32 + lane_idx);
+                    pulled[j] = __ldcs(reinterpret_cast<const uint4*>(src_base_ptr) + data_offset + j * 32);
                 uint32_t pulled_sf[kNumSFUint32PerLane];
                 #pragma unroll
                 for (uint32_t i = 0; i < kNumSFUint32PerLane; ++ i) {
                     const uint32_t j = i * 32 + lane_idx;
-                    pulled_sf[i] = j < kNumSFUint32 ? remote_sf_ptr[j] : 0;
+                    pulled_sf[i] = j < kNumSFUint32 ? remote_sf_ptr[sf_offset + j] : 0;
                 }
                 const auto weight = kUsePowLU ? 0.0f : *sym_buffer.map(
                     buffer.input_topk_weights_buffer.get_base_ptr<float>() + src_token_topk_idx,
@@ -1415,28 +1423,31 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 for (uint32_t i = 0; i < kNumSFUint32PerLane; ++ i) {
                     const uint32_t j = i * 32 + lane_idx;
                     if (j < kNumSFUint32)
-                        __stcg(local_sf_ptr + static_cast<uint64_t>(j) * kNumSFRingTokens + sf_ring_token_idx, pulled_sf[i]);
+                        __stcg(local_sf_ptr + static_cast<uint64_t>(sf_offset + j) * kNumSFRingTokens + sf_ring_token_idx, pulled_sf[i]);
                 }
                 #pragma unroll
                 for (uint32_t j = 0; j < kNumPullUint4PerLane; ++ j)
-                    reinterpret_cast<uint4*>(dst_base_ptr)[j * 32 + lane_idx] = pulled[j];
+                    reinterpret_cast<uint4*>(dst_base_ptr)[data_offset + j * 32] = pulled[j];
 
                 // The token and SF are read by TMA (async proxy) in other CTAs: each lane orders its own stores before
                 // the async proxy, and the warp barrier orders every lane's stores before the elected lane's release
                 asm volatile("fence.proxy.async.global;" ::: "memory");
                 __syncwarp();
 
-                // Store weights and metadata, then publish the token
+                // Only the first warp owns the metadata. Each warp publishes its
+                // part independently, including the padding credit on the last row.
                 if (cute::elect_one_sync()) {
-                    if constexpr (not kUsePowLU)
-                        *buffer.l1_topk_weights_buffer.get_data_buffer(get_ring_token_idx(pool_token_idx)).template get_base_ptr<float>() = weight;
-                    if constexpr (kUseXScales) {
-                        *buffer.l1_x_scales_buffer.get_data_buffer(get_ring_token_idx(pool_token_idx)).template get_base_ptr<float>() = pulled_x_scale;
-                    }
+                    if (pull_part == 0) {
+                        if constexpr (not kUsePowLU)
+                            *buffer.l1_topk_weights_buffer.get_data_buffer(get_ring_token_idx(pool_token_idx)).template get_base_ptr<float>() = weight;
+                        if constexpr (kUseXScales) {
+                            *buffer.l1_x_scales_buffer.get_data_buffer(get_ring_token_idx(pool_token_idx)).template get_base_ptr<float>() = pulled_x_scale;
+                        }
 
-                    // Write source metadata for combine write-back (logical pool token)
-                    *workspace.get_token_src_metadata_ptr(pool_token_idx) =
-                        {current_rank_in_expert_idx, src_token_idx, src_topk_idx};
+                        // Write source metadata for combine write-back (logical pool token)
+                        *workspace.get_token_src_metadata_ptr(pool_token_idx) =
+                            {current_rank_in_expert_idx, src_token_idx, src_topk_idx};
+                    }
                     ptx::red_add_rel(
                         workspace.get_l1_full_count_ptr(get_ring_block_idx(pool_block_idx)), num_l1_full_arrivals);
                 }
@@ -1681,8 +1692,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             // Wait the entire token arrival
             if (task_info.block_phase == sched::BlockPhase::Linear1) {
                 const auto ptr = workspace.get_l1_full_count_ptr(block_idx);
-                const auto num_expected_tokens = BLOCK_M * (pool_block_idx / kNumRingBlocks + 1);
-                while (ptx::ld_acq(ptr) != num_expected_tokens);
+                const auto expected_arrivals = kWarpsPerPull * BLOCK_M * (pool_block_idx / kNumRingBlocks + 1);
+                while (ptx::ld_acq(ptr) != expected_arrivals);
                 asm volatile("fence.proxy.async.global;" ::: "memory");
             } else if (task_info.block_phase == sched::BlockPhase::SharedLinear2) {
                 const auto ptr = workspace.get_shared_l2_full_count_ptr(block_idx);
