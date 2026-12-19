@@ -1,0 +1,86 @@
+"""Check exact FP32 combine across decode and prefill on one symmetric buffer.
+
+Run with torchrun --standalone --nproc-per-node=8 sgl_deep_gemm/tests/test_mega_moe_decode_combine.py
+"""
+
+import os
+
+import torch
+import torch.distributed as dist
+
+import deep_gemm
+from deep_gemm.utils import per_token_cast_to_fp4, per_token_cast_to_fp8
+
+
+def make_weights(groups, n, k):
+    w = torch.randn((groups * n, k), device='cuda', dtype=torch.bfloat16) * 0.02
+    packed, sf = per_token_cast_to_fp4(w, use_ue8m0=True, gran_k=32)
+    scales = deep_gemm.transform_sf_into_required_layout(sf.view(groups, n, -1), n, k, (1, 32), groups)
+    return packed.view(groups, n, -1), scales
+
+
+def check_decode_combine():
+    rank, ranks = dist.get_rank(), dist.get_world_size()
+    assert ranks >= 2
+    torch.manual_seed(1234 + rank)
+    hidden, intermediate, local_experts, topk = 2048, 1024, 16, 8
+    experts, capacity = ranks * local_experts, 128
+    w1, w2 = deep_gemm.transform_weights_for_mega_moe(
+        make_weights(local_experts, intermediate * 2, hidden),
+        make_weights(local_experts, hidden, intermediate), 'swiglu', 'fp8xfp4')
+    buf = deep_gemm.get_symm_buffer_for_mega_moe(
+        dist.group.WORLD, experts, capacity, topk, hidden, intermediate, mma_type='fp8xfp4')
+
+    def launch(out, counts):
+        counts.zero_()
+        deep_gemm.fp8_fp4_mega_moe(out, w1, w2, buf, recipe=(1, 1, 32),
+                                   cumulative_local_expert_recv_stats=counts)
+
+    # Pad with masked rows to force the general combine on every rank without changing any valid route.
+    ref = torch.empty((capacity, hidden), dtype=torch.bfloat16, device='cuda')
+    ref_counts = torch.empty(local_experts, dtype=torch.int32, device='cuda')
+    counts = torch.empty_like(ref_counts)
+    for batch in (1, 16, 17, 64, 65 if rank % 2 else 4, 0 if rank % 2 else 64):
+        out = torch.empty_like(ref[:batch])
+        buf.topk_idx.fill_(-1)
+        launch(out, counts)
+        torch.cuda.synchronize()
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            launch(out, counts)
+        for step in range(8):
+            x = torch.randn_like(ref)
+            if step == 0:
+                x.zero_()
+            q, sf = per_token_cast_to_fp8(x, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
+            buf.x[:capacity].copy_(q)
+            buf.x_sf[:capacity].copy_(sf)
+            ids = torch.rand(batch, experts, device='cuda').topk(topk, dim=-1).indices
+            if step % 2:
+                # Move all the work to one peer and leave entire rows or individual slots inactive.
+                ids.copy_(torch.arange(topk, device='cuda') + (step // 2 % ranks) * local_experts)
+                ids[::3] = -1
+                ids[:, 1::3] = -1
+            buf.topk_idx[:batch].copy_(ids)
+            buf.topk_weights[:capacity].uniform_(-1, 1)
+            launch(ref, ref_counts)
+            # Exercise both parities and check the result after each replay.
+            for _ in range(3):
+                out.fill_(float('nan'))
+                graph.replay()
+                assert torch.equal(out.view(torch.int16), ref[:batch].view(torch.int16)), (rank, batch, step)
+                assert torch.equal(counts, ref_counts), (rank, batch, step)
+        del graph
+        if rank == 0:
+            print(f'Passed decode combine with rank 0 batch {batch}', flush=True)
+    dist.barrier()
+    buf.destroy()
+
+
+if __name__ == '__main__':
+    os.environ['DG_MEGA_MOE_IN_KERNEL_COMBINE'] = '0'
+    torch.cuda.set_device(int(os.environ['LOCAL_RANK']))
+    dist.init_process_group('nccl', device_id=torch.device('cuda', torch.cuda.current_device()))
+    check_decode_combine()
+    dist.destroy_process_group()

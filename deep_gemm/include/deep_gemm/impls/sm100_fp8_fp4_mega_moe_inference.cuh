@@ -372,6 +372,38 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         kGranK
     );
     const auto workspace = buffer.workspace;
+
+    // A decode rank can poll the returned BF16 words directly. Use the unused tail of the L2 masks,
+    // reserving enough space at the front for the smallest tile on any rank sharing this workspace.
+    // The source advertises its choice in the high word of each count, including zero counts. Peers
+    // can run different dispatch modes (e.g. 1 and 65 tokens) and still reply in the requested format.
+    constexpr uint32_t kMaxRingBlocks = layout::MegaMoESignals::kNumMaxRingBlocks;
+    constexpr uint64_t kCombineBlocks = static_cast<uint64_t>(layout::kMaxFastDispatchTokens) *
+        kNumTopk * kHidden * sizeof(nv_bfloat16) / sizeof(uint64_t);
+    constexpr bool kCanUseSentinel = kMainloop == MegaMoEMainloop::SM107PackedK64 and kUseSimtPull and
+        kNumRanks > 1 and kNumRanks <= 16 and kNumTopk <= 16 and kHidden % 256 == 0 and
+        not kHasShared and not kUsePowLU and not kBroadcastY and not kWithPostExpertNorm and
+        not kUseFp8Combine and not kIsOutputFP32 and not kIsOutputMXFP8 and not kWithResidual and not kWithRMSNorm and
+        kNumRingTokens / layout::kMinCandidateBlockM + kCombineBlocks <= kMaxRingBlocks;
+    constexpr bool kUseSentinel = kCanUseSentinel and kFastDispatchMode != 0 and not kUseInKernelCombine;
+    constexpr uint64_t kNormalCountTag = 1ull << 32;
+    constexpr uint64_t kSentinelCountTag = 2ull << 32;
+    constexpr uint64_t kCountTag = kUseSentinel ? kSentinelCountTag : kNormalCountTag;
+    constexpr uint32_t kSentinelBit = kCanUseSentinel ? 1u << 31 : 0u;
+    const auto combine_slots = reinterpret_cast<uint4*>(workspace.get_l2_full_mask_ptr(
+        kCanUseSentinel ? kMaxRingBlocks - kCombineBlocks : 0));
+    const auto combine_slot = [&](uint32_t token, uint32_t slot) {
+        return combine_slots + (token * kNumTopk + slot) * (kHidden / 8);
+    };
+
+    // XOR a pair of signaling NaNs into each 32-bit word so zero means pending. Quiet that
+    // exceptional pair explicitly: FP32 accumulation would quiet it anyway. Every transmitted
+    // word is then nonzero, even when a whole expert output is zero or NaN.
+    constexpr uint32_t kSentinelXor = 0x7f817f81u;
+    const auto encode_pair = [](uint32_t word) {
+        return (word == kSentinelXor ? 0x7fff7fffu : word) ^ kSentinelXor;
+    };
+
     constexpr uint32_t kNumElemBits = kIsFP4Acts ? 4 : 8;
     constexpr uint32_t kNumHiddenTokenBytes = kHidden * kNumElemBits / 8;
     constexpr uint32_t kNumMaxPoolTokens = layout::get_num_max_pool_tokens<uint32_t>(
@@ -833,7 +865,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         const uint32_t count = send_counts[j];
                         ptx::st_relaxed_sys(sym_buffer.map(
                             workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, local_e), dst_rank),
-                            (1ull << 32) | count);
+                            kCountTag | count);
                         ptx::red_add_relaxed_sys(
                             sym_buffer.map(workspace.get_expert_recv_count_sum_ptr(local_e), dst_rank),
                             (static_cast<uint64_t>(kNumSMs) << 32) | count);
@@ -883,7 +915,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         const uint32_t count = local_counts[j];
                         ptx::st_relaxed_sys(sym_buffer.map(
                             workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, local_e), dst_rank),
-                            (1ull << 32) | count);
+                            kCountTag | count);
                         ptx::red_add_relaxed_sys(
                             sym_buffer.map(workspace.get_expert_recv_count_sum_ptr(local_e), dst_rank),
                             (static_cast<uint64_t>(kNumSMs) << 32) | count);
@@ -956,7 +988,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 for_each_expert([&](const uint32_t& i, const uint32_t& dst_rank_idx, const uint32_t& dst_local_expert_idx, const uint32_t& count) {
                     ptx::st_relaxed_sys(sym_buffer.map(
                         workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, dst_local_expert_idx), dst_rank_idx),
-                        (1ull << 32) | count);
+                        kNormalCountTag | count);
                 });
                 for_each_expert([&](const uint32_t& i, const uint32_t& dst_rank_idx, const uint32_t& dst_local_expert_idx, const uint32_t& count) {
                     // The receiver waits for `kNumSMs` per rank in the upper half
@@ -1083,6 +1115,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
         // Per-rank counts for current expert (re-loaded when expert changes)
         constexpr uint32_t kNumRanksPerLane = math::constexpr_ceil_div(kNumRanks, 32u);
+        uint32_t sentinel_ranks = 0;
         int current_expert_idx = -1;
         uint32_t stored_rank_count[kNumRanksPerLane] = {};
         uint32_t expert_start_idx = 0, expert_end_idx = 0;
@@ -1122,8 +1155,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     const uint32_t j = i * 32 + lane_idx;
                     // A rank's count may land after the sum; acquire its arrival word to order remote data reads
                     uint64_t value = 0;
-                    while (j < kNumRanks and ((value = ptx::ld_acq_sys(workspace.get_expert_recv_count_ptr(j, phys_expert_idx))) >> 32) != 1);
+                    while (j < kNumRanks and ((value = ptx::ld_acq_sys(workspace.get_expert_recv_count_ptr(j, phys_expert_idx))) >> 32) == 0);
                     stored_rank_count[i] = static_cast<uint32_t>(value);
+                    if constexpr (kCanUseSentinel)
+                        sentinel_ranks = __ballot_sync(0xffffffff, value >= kSentinelCountTag);
                 }
                 __syncwarp();
             }
@@ -1184,7 +1219,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 phys_expert_idx, current_rank_in_expert_idx, token_idx_in_rank))) == 0);
             const uint32_t src_token_topk_idx = src_token_topk_slot - 1;
             const uint32_t src_token_idx = src_token_topk_idx / kNumTopk;
-            const uint32_t src_topk_idx = src_token_topk_idx % kNumTopk;
+            uint32_t src_topk_idx = src_token_topk_idx % kNumTopk;
+            if constexpr (kCanUseSentinel) {
+                if (sentinel_ranks & (1u << current_rank_in_expert_idx))
+                    src_topk_idx |= kSentinelBit;
+            }
             float pulled_x_scale = 0.0f;
 
             // Hidden bytes are divided into chunks
@@ -1469,7 +1508,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 const uint32_t src_rank_idx = pair_idx % kNumRanks;
                 const auto count_ptr = workspace.get_expert_recv_count_ptr(src_rank_idx, local_expert_idx);
                 uint64_t count;
-                while (((count = ptx::ld_volatile(count_ptr)) >> 32) != 1);
+                while (((count = ptx::ld_volatile(count_ptr)) >> 32) == 0);
                 const auto num_source_tokens = static_cast<uint32_t>(count);
                 for (uint32_t k = lane_idx; k < num_source_tokens; k += 32)
                     *workspace.get_src_token_topk_idx_ptr(local_expert_idx, src_rank_idx, k) = 0;
@@ -2232,7 +2271,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         DG_STATIC_ASSERT(BLOCK_N == 128, "Invalid block N");
 
         // Subtract one per peer; the peer's completion adds it back
-        if (sm_idx == 0 and epilogue_thread_idx < kNumRanks) {
+        if (not kUseSentinel and sm_idx == 0 and epilogue_thread_idx < kNumRanks) {
             ptx::red_add_rel_sys(workspace.get_combine_ready_count_ptr(epilogue_thread_idx), uint64_t(-1));
             if constexpr (kBroadcastY)
                 ptx::red_add_rel_sys(workspace.get_output_ready_count_ptr(epilogue_thread_idx), uint64_t(-1));
@@ -2876,7 +2915,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         if (m_idx_in_block >= valid_m)
                             break;
 
-                        const auto& [dst_rank_idx, dst_token_idx, dst_topk_idx] = cached_src_metadata[j];
+                        const auto& [dst_rank_idx, dst_token_idx, tagged_topk_idx] = cached_src_metadata[j];
+                        const uint32_t dst_topk_idx = tagged_topk_idx & ~kSentinelBit;
 
                         // Read from shared memory
                         const auto smem_ptr = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l2[epilogue_wg_idx]) +
@@ -2980,6 +3020,13 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 for (uint32_t q = 0; q < 4; ++ q)
                                     out_pairs[q] = __float22bfloat162_rn(__fmul2_rn(__bfloat1622float2(in_pairs[q]), expert_gains[q]));
                                 *sym_buffer.map(dst_ptr, dst_rank_idx) = gained;
+                            } else if (tagged_topk_idx & kSentinelBit) {
+                                const auto ptr = sym_buffer.map(combine_slot(dst_token_idx, dst_topk_idx) +
+                                    n_idx / 8 + lane_idx % 16, dst_rank_idx);
+                                const auto v = *reinterpret_cast<const uint4*>(&packed);
+                                asm volatile("st.relaxed.sys.global.v4.u32 [%0], {%1, %2, %3, %4};"
+                                             :: "l"(ptr), "r"(encode_pair(v.x)), "r"(encode_pair(v.y)),
+                                                "r"(encode_pair(v.z)), "r"(encode_pair(v.w)) : "memory");
                             } else if constexpr (kUseInKernelCombine) {
                                 auto* const accum_u4 = reinterpret_cast<uint4*>(
                                     buffer.combine_token_buffer.get_rank_buffer(workspace.dispatch_parity)
@@ -3101,6 +3148,18 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         }
         DG_STATIC_ASSERT(kNumRanks <= kNumEpilogueThreads, "Insufficient threads for combine readiness");
 
+        // Read the peer's protocol before the grid sync lets other CTAs clear the counts.
+        // The per-rank word may arrive after the sum, even for an expert with no tokens.
+        bool notify_peer = sm_idx == 0 and epilogue_thread_idx < kNumRanks;
+        if constexpr (kCanUseSentinel) {
+            if (notify_peer) {
+                const auto ptr = workspace.get_expert_recv_count_ptr(epilogue_thread_idx, 0);
+                uint64_t value;
+                while (((value = ptx::ld_volatile(ptr)) >> 32) == 0);
+                notify_peer = value < kSentinelCountTag;
+            }
+        }
+
         // All local L2 writes are done after this grid sync
         comm::grid_sync<kNumSMs, kEpilogueGridSyncIndex>(
             workspace, sm_idx, epilogue_thread_idx,
@@ -3108,7 +3167,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         );
 
         // Notify remote ranks; ordered before the cleanup barrier by the dispatch/epilogue sync below
-        if (sm_idx == 0 and epilogue_thread_idx < kNumRanks)
+        if (notify_peer)
             ptx::red_add_rel_sys(sym_buffer.map(workspace.get_combine_ready_count_ptr(sym_buffer.rank_idx), epilogue_thread_idx), uint64_t(1));
 
         // Post norm: wait for this thread's weight copies; the barrier below makes them visible to the other warps
@@ -3137,6 +3196,55 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     y_u4[u] = accum_u4[u];
                     accum_u4[u] = zero4;
                 }
+            }
+        } else if constexpr (kUseSentinel) {
+            // One warp per 256 columns. Each lane polls its own four 32-bit words per route:
+            // a vector store need not arrive atomically. Consume in slot order to match the
+            // TMA combine, then reset before the next launch can publish this rank's routes.
+            constexpr uint32_t kStripes = kHidden / 256;
+            for (uint32_t stripe = epilogue_warp_idx * kNumSMs + sm_idx; stripe < num_tokens * kStripes;
+                 stripe += kNumSMs * kNumEpilogueWarps) {
+                const uint32_t token = stripe / kStripes;
+                const uint32_t col = stripe % kStripes * 32 + lane_idx;
+                const auto ids = buffer.input_topk_idx_buffer.get_base_ptr<int64_t>() + token * kNumTopk;
+                const uint32_t mask = __ballot_sync(0xffffffff, lane_idx < kNumTopk and ids[lane_idx] >= 0);
+
+                uint4 values[kNumTopk];
+                comm::wait_until([&]() {
+                    #pragma unroll
+                    for (uint32_t s = 0; s < kNumTopk; ++ s) {
+                        auto& v = values[s];
+                        asm volatile("ld.relaxed.sys.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+                                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                                     : "l"(combine_slot(token, s) + col) : "memory");
+                    }
+                    bool ready = true;
+                    #pragma unroll
+                    for (uint32_t s = 0; s < kNumTopk; ++ s) {
+                        const auto& v = values[s];
+                        ready &= ((mask & (1u << s)) == 0 or (v.x != 0 and v.y != 0 and v.z != 0 and v.w != 0));
+                    }
+                    return ready;
+                }, [&]() { printf("DeepGEMM sentinel combine timeout: rank=%u, token=%u\n", sym_buffer.rank_idx, token); });
+
+                float2 acc[4] = {};
+                #pragma unroll
+                for (uint32_t s = 0; s < kNumTopk; ++ s) {
+                    if (mask & (1u << s)) {
+                        combine_slot(token, s)[col] = make_uint4(0, 0, 0, 0);
+                        const auto v = values[s];
+                        const uint4 decoded = make_uint4(v.x ^ kSentinelXor, v.y ^ kSentinelXor,
+                                                         v.z ^ kSentinelXor, v.w ^ kSentinelXor);
+                        #pragma unroll
+                        for (uint32_t j = 0; j < 4; ++ j)
+                            ptx::accumulate(acc[j], reinterpret_cast<const nv_bfloat162*>(&decoded)[j]);
+                    }
+                }
+                uint4 out;
+                #pragma unroll
+                for (uint32_t j = 0; j < 4; ++ j)
+                    reinterpret_cast<nv_bfloat162*>(&out)[j] = __float22bfloat162_rn(acc[j]);
+                ptx::st_evict_first(reinterpret_cast<uint4*>(y) + stripe * 32 + lane_idx, out);
             }
         } else {
 

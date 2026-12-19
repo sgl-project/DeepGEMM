@@ -18,6 +18,8 @@ static constexpr int kMaxCandidateBlockM = 256;
 static constexpr int kMinCandidateBlockM = 8;
 static constexpr int kLCMCandidateBlockM = 1920;
 static constexpr int kLCMCandidateBlockMWith256 = 3840;
+// Shared by the dispatch policy and the workspace bound for the SM107 decode combine.
+static constexpr int kMaxFastDispatchTokens = 64;
 
 // Routed L1/L2 activation maps with fewer rows than `LOAD_BLOCK_M`, indexed `[phase - 1][rows / kRowStep - 1]`
 struct MegaMoEPartialActMaps {
@@ -104,6 +106,7 @@ struct alignas(128) MegaMoESignals {
 
     // Expert token counts (recv counts are 2-parity so trailing nvlink_barrier can be omitted safely)
     alignas(128) uint64_t expert_send_count[kNumMaxExperts];
+    // High word: 0 pending, 1 ordinary combine, 2 sentinel combine. Low word: token count.
     uint64_t expert_recv_count[2 * kNumMaxExperts];
     uint64_t expert_recv_count_sum[2 * kNumMaxExpertsPerRank];
 
@@ -111,7 +114,8 @@ struct alignas(128) MegaMoESignals {
     // 64 blocks, or a cumulative completion counter for wider intermediates.
     uint32_t l1_full_count[kNumMaxRingBlocks];
     uint32_t l1_empty_count[kNumMaxRingBlocks];
-    uint64_t l2_full_mask[kNumMaxRingBlocks];
+    // SM107 can reuse the unused tail for BF16 partials. Keep vector stores aligned.
+    alignas(16) uint64_t l2_full_mask[kNumMaxRingBlocks];
     uint32_t l2_empty_count[kNumMaxRingBlocks];
 
     // Shared-expert signals

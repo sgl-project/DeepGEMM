@@ -602,7 +602,7 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
 
     // Small-B tail-SM fast dispatch: 1 = 1-SM tail, 2 = per-rank parallel tail, 0 = default
     const int fast_dispatch_mode =
-        ((num_ranks > 1) and (num_tokens <= 64) and (not with_post_expert_norm))
+        ((num_ranks > 1) and (num_tokens <= layout::kMaxFastDispatchTokens) and (not with_post_expert_norm))
             ? ((num_tokens <= (num_dispatch_threads / 32) * (32 / num_topk)) ? 1 : 2)
             : 0;
 
