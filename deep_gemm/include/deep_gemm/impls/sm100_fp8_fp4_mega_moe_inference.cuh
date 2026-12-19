@@ -227,6 +227,12 @@ template <
     bool kIsOutputMXFP8 = false,
     // Non-blocking L1 -> L2 readiness release (`get_mega_moe_config`)
     bool kUseAsyncL2Release = false,
+    // Small-B fast dispatch: 0 = default, 1 = 1-SM tail dispatch, 2 = per-rank parallel tail dispatch
+    int kFastDispatchMode = 0,
+    // 2-parity workspace metadata eliminates the trailing cross-rank nvlink_barrier
+    bool kDropTrailingBarrier = false,
+    // Small-B in-kernel FP32 vector red_add combine into 2-parity combine_token_buffer slots
+    bool kUseInKernelCombine = false,
     bool kHasShared = (kNumSharedExperts > 0),
     bool kIsGated = is_gated_activation(kActivation),
     uint32_t L1_SHAPE_N = kIsGated ? kIntermediateHidden * 2 : kIntermediateHidden,
@@ -631,6 +637,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     const uint32_t tmem_base = ptx::ld_shared(&shared_storage.tmem_ptr_in_smem);
 
     // Task scheduler
+    if constexpr (kDropTrailingBarrier or kUseInKernelCombine)
+        workspace.dispatch_parity = workspace.signals->dispatch_parity & 1u;
     auto scheduler = sched::MegaMoEScheduler<
         BLOCK_M, BLOCK_N, BLOCK_K,
         L1_SHAPE_N, L1_SHAPE_K,
@@ -782,6 +790,113 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 ptx::red_add(workspace.get_sched_cluster_count_ptr() + sm_locality_domains[ptx::get_sm_idx()], 1u);
         }
 
+        if constexpr (kFastDispatchMode == 1) {
+            // Single-SM tail dispatch (zero global atomics, 1 sys-fence, 4-warp parallel publish):
+            // Issue `src_token_topk_idx` stores FIRST (after fence) so they land before counts arrive.
+            if (sm_idx == kNumSMs - 1u) {
+                const auto topk_ptr = buffer.input_topk_idx_buffer.get_base_ptr<int64_t>();
+                const uint32_t total_topk = num_tokens * kNumTopk;
+                for (uint32_t idx = thread_idx; idx < total_topk; idx += kNumDispatchThreads) {
+                    const int e = static_cast<int>(topk_ptr[idx]);
+                    if (e >= 0)
+                        atomicAdd_block(shared_storage.expert_token_count + e, 1);
+                }
+                ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+                if (thread_idx == 0)
+                    ptx::fence_acq_rel_sys();
+                constexpr uint32_t kNumExpertsPerDispatchThread = math::constexpr_ceil_div(kNumExperts, kNumDispatchThreads);
+                uint32_t send_counts[kNumExpertsPerDispatchThread] = {};
+                #pragma unroll
+                for (uint32_t j = 0; j < kNumExpertsPerDispatchThread; ++ j) {
+                    if (const uint32_t i = j * kNumDispatchThreads + thread_idx; i < kNumExperts) {
+                        send_counts[j] = shared_storage.expert_token_count[i];
+                        shared_storage.expert_token_count[i] = 0;
+                    }
+                }
+                ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+                for (uint32_t idx = thread_idx; idx < total_topk; idx += kNumDispatchThreads) {
+                    const int e = static_cast<int>(topk_ptr[idx]);
+                    if (e >= 0) {
+                        const uint32_t dst_rank = static_cast<uint32_t>(e) / kNumExpertsPerRank;
+                        const uint32_t local_e = static_cast<uint32_t>(e) % kNumExpertsPerRank;
+                        const uint32_t dst_slot_idx = atomicAdd_block(shared_storage.expert_token_count + e, 1);
+                        const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
+                            local_e, sym_buffer.rank_idx, dst_slot_idx);
+                        ptx::st_relaxed_sys(sym_buffer.map(dst_ptr, dst_rank), idx + 1);
+                    }
+                }
+                #pragma unroll
+                for (uint32_t j = 0; j < kNumExpertsPerDispatchThread; ++ j) {
+                    if (const uint32_t i = j * kNumDispatchThreads + thread_idx; i < kNumExperts) {
+                        const uint32_t dst_rank = i / kNumExpertsPerRank;
+                        const uint32_t local_e = i % kNumExpertsPerRank;
+                        const uint32_t count = send_counts[j];
+                        ptx::st_relaxed_sys(sym_buffer.map(
+                            workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, local_e), dst_rank),
+                            (1ull << 32) | count);
+                        ptx::red_add_relaxed_sys(
+                            sym_buffer.map(workspace.get_expert_recv_count_sum_ptr(local_e), dst_rank),
+                            (static_cast<uint64_t>(kNumSMs) << 32) | count);
+                    }
+                }
+            }
+        } else if constexpr (kFastDispatchMode == 2) {
+            // Per-rank parallel tail dispatch (zero global atomics, zero inter-SM sync):
+            // Issue `src_token_topk_idx` stores FIRST (after fence) so they land before counts arrive.
+            const uint32_t rev_sm_idx = kNumSMs - 1u - sm_idx;
+            constexpr uint32_t kNumLocalExpertsPerThread = math::constexpr_ceil_div(kNumExpertsPerRank, kNumDispatchThreads);
+            for (uint32_t dst_rank = rev_sm_idx; dst_rank < kNumRanks; dst_rank += kNumSMs) {
+                const int e_begin = static_cast<int>(dst_rank * kNumExpertsPerRank);
+                const int e_end = e_begin + static_cast<int>(kNumExpertsPerRank);
+                const auto topk_ptr = buffer.input_topk_idx_buffer.get_base_ptr<int64_t>();
+                const uint32_t total_topk = num_tokens * kNumTopk;
+                for (uint32_t idx = thread_idx; idx < total_topk; idx += kNumDispatchThreads) {
+                    const int e = static_cast<int>(topk_ptr[idx]);
+                    if (e >= e_begin and e < e_end)
+                        atomicAdd_block(shared_storage.expert_token_count + static_cast<uint32_t>(e - e_begin), 1);
+                }
+                ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+                if (thread_idx == 0)
+                    ptx::fence_acq_rel_sys();
+                uint32_t local_counts[kNumLocalExpertsPerThread] = {};
+                #pragma unroll
+                for (uint32_t j = 0; j < kNumLocalExpertsPerThread; ++ j) {
+                    if (const uint32_t local_e = j * kNumDispatchThreads + thread_idx; local_e < kNumExpertsPerRank) {
+                        local_counts[j] = shared_storage.expert_token_count[local_e];
+                        shared_storage.expert_token_count[local_e] = 0;
+                    }
+                }
+                ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+                for (uint32_t idx = thread_idx; idx < total_topk; idx += kNumDispatchThreads) {
+                    const int e = static_cast<int>(topk_ptr[idx]);
+                    if (e >= e_begin and e < e_end) {
+                        const uint32_t local_e = static_cast<uint32_t>(e - e_begin);
+                        const uint32_t dst_slot_idx = atomicAdd_block(shared_storage.expert_token_count + local_e, 1);
+                        const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
+                            local_e, sym_buffer.rank_idx, dst_slot_idx);
+                        ptx::st_relaxed_sys(sym_buffer.map(dst_ptr, dst_rank), idx + 1);
+                    }
+                }
+                #pragma unroll
+                for (uint32_t j = 0; j < kNumLocalExpertsPerThread; ++ j) {
+                    if (const uint32_t local_e = j * kNumDispatchThreads + thread_idx; local_e < kNumExpertsPerRank) {
+                        const uint32_t count = local_counts[j];
+                        ptx::st_relaxed_sys(sym_buffer.map(
+                            workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, local_e), dst_rank),
+                            (1ull << 32) | count);
+                        ptx::red_add_relaxed_sys(
+                            sym_buffer.map(workspace.get_expert_recv_count_sum_ptr(local_e), dst_rank),
+                            (static_cast<uint64_t>(kNumSMs) << 32) | count);
+                    }
+                }
+                if constexpr (kNumRanks > kNumSMs) {
+                    ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+                    for (uint32_t local_e = thread_idx; local_e < kNumExpertsPerRank; local_e += kNumDispatchThreads)
+                        shared_storage.expert_token_count[local_e] = 0;
+                    ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+                }
+            }
+        } else {
         // Count experts' tokens
         read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
            atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
@@ -861,6 +976,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 expert_idx % kNumExpertsPerRank, sym_buffer.rank_idx, dst_slot_idx);
             ptx::st_relaxed_sys(sym_buffer.map(dst_ptr, dst_rank_idx), token_topk_idx + 1);
         });
+        }
 
         // Wait for every source rank's token count before releasing epilogue/cleanup
         scheduler.fetch_expert_recv_count();
@@ -1364,14 +1480,19 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             }
         }
 
-        // Wait for all ranks to finish cleaning
-        comm::nvlink_barrier<kNumRanks, kNumSMs, kNumDispatchThreads,
-                             kDispatchGridSyncIndex, kAfterWorkspaceCleanBarrierTag>(
-            workspace, sym_buffer, sm_idx, thread_idx,
-            [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); },
-            /* All SMs must finish cleaning before SM 0 signals */ true,
-            /* At the end of kernel does not need to sync */ false
-        );
+        // Wait for all ranks to finish cleaning (or flip device-side 2-parity and exit immediately)
+        if constexpr (kDropTrailingBarrier) {
+            if (sm_idx == 0 and thread_idx == 0)
+                workspace.signals->dispatch_parity ^= 1u;
+        } else {
+            comm::nvlink_barrier<kNumRanks, kNumSMs, kNumDispatchThreads,
+                                 kDispatchGridSyncIndex, kAfterWorkspaceCleanBarrierTag>(
+                workspace, sym_buffer, sm_idx, thread_idx,
+                [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); },
+                /* All SMs must finish cleaning before SM 0 signals */ true,
+                /* At the end of kernel does not need to sync */ false
+            );
+        }
     } else if (warp_idx == kNumDispatchWarps) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
@@ -2859,6 +2980,15 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 for (uint32_t q = 0; q < 4; ++ q)
                                     out_pairs[q] = __float22bfloat162_rn(__fmul2_rn(__bfloat1622float2(in_pairs[q]), expert_gains[q]));
                                 *sym_buffer.map(dst_ptr, dst_rank_idx) = gained;
+                            } else if constexpr (kUseInKernelCombine) {
+                                auto* const accum_u4 = reinterpret_cast<uint4*>(
+                                    buffer.combine_token_buffer.get_rank_buffer(workspace.dispatch_parity)
+                                          .get_data_buffer(dst_token_idx).get_base_ptr());
+                                auto* const remote_dst = sym_buffer.map(
+                                    accum_u4 + n_idx / 8u + (lane_idx % 16), dst_rank_idx);
+                                const auto* const words = reinterpret_cast<const uint32_t*>(&packed);
+                                asm volatile("red.relaxed.sys.global.add.noftz.v4.bf16x2 [%0], {%1, %2, %3, %4};"
+                                             :: "l"(remote_dst), "r"(words[0]), "r"(words[1]), "r"(words[2]), "r"(words[3]));
                             } else {
                                 *sym_buffer.map(dst_ptr, dst_rank_idx) = packed;
                             }
@@ -2987,6 +3117,28 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
         // Barrier with dispatch warps, so that they can do clean workspace
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+
+        if constexpr (kUseInKernelCombine) {
+            const uint32_t total_u4 = num_tokens * (kHidden / 8u);
+            const uint32_t num_comb_sms = math::ceil_div(total_u4, kNumEpilogueThreads);
+            if (sm_idx < num_comb_sms) {
+                if (epilogue_thread_idx < kNumRanks) {
+                    const auto ready_ptr = workspace.get_combine_ready_count_ptr(epilogue_thread_idx);
+                    while (ptx::ld_acq_sys(ready_ptr) != 0);
+                }
+                ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
+                auto* const accum_u4 = reinterpret_cast<uint4*>(
+                    buffer.combine_token_buffer.get_rank_buffer(workspace.dispatch_parity)
+                          .get_data_buffer(0).get_base_ptr());
+                auto* const y_u4 = reinterpret_cast<uint4*>(y);
+                const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+                for (uint32_t u = sm_idx * kNumEpilogueThreads + epilogue_thread_idx;
+                     u < total_u4; u += kNumSMs * kNumEpilogueThreads) {
+                    y_u4[u] = accum_u4[u];
+                    accum_u4[u] = zero4;
+                }
+            }
+        } else {
 
         // Cache RMSNorm weights once as FP32 in shared memory only when not using direct L1-cached uint4 loads
         constexpr bool kDirectRMSWeightLoad = kWithRMSNorm and not kIsOutputFP32 and not kUseFp8Combine;
@@ -3618,6 +3770,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     __syncwarp();
                 }
             }
+        }
         }
 
         if constexpr (kBroadcastY) {
