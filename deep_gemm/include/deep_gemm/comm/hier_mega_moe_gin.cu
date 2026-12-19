@@ -369,6 +369,89 @@ __device__ __forceinline__ void fp8_dequant_add_rows_v4(
 // ---------------------------------------------------------------------------
 // High-CTA vectorized compute kernels (run on cur_stream)
 // ---------------------------------------------------------------------------
+__global__ void split_and_pack_fwd_kernel(
+    uint8_t* __restrict__ dst_base,
+    void* dst_loc_ids_ptr,
+    bool dst_loc_ids_is_i64,
+    const void* src_ids_ptr,
+    bool src_ids_is_i64,
+    const uint8_t* __restrict__ x_fp8,
+    const uint8_t* __restrict__ x_sf,
+    const uint8_t* __restrict__ topk_w,
+    int local_lo,
+    int local_hi,
+    int remote_lo,
+    int remote_hi,
+    int src_row_start,
+    int dst_row_start,
+    int count,
+    int hidden,
+    int sf_row_bytes,
+    int num_topk,
+    int fwd_row_bytes) {
+  const int b = blockIdx.x;
+  const int nblk = gridDim.x;
+  const int row_lo = (count * b) / nblk;
+  const int row_hi = (count * (b + 1)) / nblk;
+  if (row_lo >= row_hi) return;
+
+  const int tid = threadIdx.x;
+  const int nthreads = blockDim.x;
+  const int ids_row_bytes = num_topk * 2;
+  const int w_row_bytes = num_topk * 4;
+  const int off_sf = hidden;
+  const int off_ids = off_sf + sf_row_bytes;
+  const int off_w = off_ids + ids_row_bytes;
+
+  const int n_x_v4 = hidden >> 4;
+  const int n_sf_v4 = sf_row_bytes >> 4;
+  const int n_w_v4 = w_row_bytes >> 4;
+
+  for (int r = row_lo; r < row_hi; ++r) {
+    const int sr = src_row_start + r;
+    uint8_t* dst_r = dst_base + static_cast<size_t>(dst_row_start + r) * fwd_row_bytes;
+
+    const uint4* sx = reinterpret_cast<const uint4*>(x_fp8 + static_cast<size_t>(sr) * hidden);
+    uint4* dx = reinterpret_cast<uint4*>(dst_r);
+    for (int i = tid; i < n_x_v4; i += nthreads) {
+      dx[i] = sx[i];
+    }
+
+    const uint4* ssf = reinterpret_cast<const uint4*>(x_sf + static_cast<size_t>(sr) * sf_row_bytes);
+    uint4* dsf = reinterpret_cast<uint4*>(dst_r + off_sf);
+    for (int i = tid; i < n_sf_v4; i += nthreads) {
+      dsf[i] = ssf[i];
+    }
+
+    int16_t* dst_rem16 = reinterpret_cast<int16_t*>(dst_r + off_ids);
+    for (int k = tid; k < num_topk; k += nthreads) {
+      const int64_t idx = static_cast<int64_t>(sr) * num_topk + k;
+      const int v = src_ids_is_i64 ? static_cast<int>(reinterpret_cast<const int64_t*>(src_ids_ptr)[idx])
+                                   : reinterpret_cast<const int32_t*>(src_ids_ptr)[idx];
+      const int loc_v = (v >= local_lo && v < local_hi) ? (v - local_lo) : -1;
+      const int16_t rem_v = (v >= remote_lo && v < remote_hi) ? static_cast<int16_t>(v - remote_lo) : int16_t{-1};
+      if (dst_loc_ids_is_i64) {
+        reinterpret_cast<int64_t*>(dst_loc_ids_ptr)[idx] = static_cast<int64_t>(loc_v);
+      } else {
+        reinterpret_cast<int32_t*>(dst_loc_ids_ptr)[idx] = loc_v;
+      }
+      dst_rem16[k] = rem_v;
+    }
+
+    if ((w_row_bytes & 15) == 0) {
+      const uint4* sw = reinterpret_cast<const uint4*>(topk_w + static_cast<size_t>(sr) * w_row_bytes);
+      uint4* dw = reinterpret_cast<uint4*>(dst_r + off_w);
+      for (int i = tid; i < n_w_v4; i += nthreads) {
+        dw[i] = sw[i];
+      }
+    } else {
+      for (int i = tid; i < w_row_bytes; i += nthreads) {
+        dst_r[off_w + i] = topk_w[static_cast<size_t>(sr) * w_row_bytes + i];
+      }
+    }
+  }
+}
+
 __global__ void pack_fwd_only_kernel(
     uint8_t* __restrict__ dst_base,
     const uint8_t* __restrict__ x_fp8,
@@ -566,6 +649,303 @@ __global__ void gin_put_wait_kernel(
   gin.flush(ncclCoopCta{});
 }
 
+__global__ void gin_fwd_put_wait_unpack_kernel(
+    ncclDevComm dev_comm,
+    int peer,
+    ncclWindow_t dst_win,
+    ncclWindow_t src_win,
+    const uint8_t* __restrict__ fwd_recv_base,
+    uint8_t* __restrict__ dst_x,
+    uint8_t* __restrict__ dst_sf,
+    void* __restrict__ dst_ids_ptr,
+    bool dst_ids_is_i64,
+    uint8_t* __restrict__ dst_w,
+    int send_row_start,
+    int recv_row_start,
+    int dst_row_start,
+    int send_rows,
+    int recv_rows,
+    int hidden,
+    int sf_row_bytes,
+    int num_topk,
+    int fwd_row_bytes,
+    int sig_base) {
+  const int b = blockIdx.x;
+  const int num_ctas = gridDim.x;
+  const int s_lo = (send_rows * b) / num_ctas;
+  const int s_hi = (send_rows * (b + 1)) / num_ctas;
+
+  ncclGin gin(dev_comm, b);
+  const ncclGinSignal_t sig = static_cast<ncclGinSignal_t>(sig_base + b);
+  const size_t nbytes = static_cast<size_t>(s_hi - s_lo) * fwd_row_bytes;
+  if (nbytes > 0) {
+    const size_t dst_off = static_cast<size_t>(recv_row_start + s_lo) * fwd_row_bytes;
+    const size_t src_off = static_cast<size_t>(send_row_start + s_lo) * fwd_row_bytes;
+    gin.put(
+        ncclTeamRail(dev_comm),
+        peer,
+        dst_win,
+        dst_off,
+        src_win,
+        src_off,
+        nbytes,
+        ncclGin_StrongSignalInc{sig},
+        ncclGin_None{},
+        ncclCoopCta{});
+  } else {
+    gin.signal(ncclTeamRail(dev_comm), peer, ncclGin_StrongSignalInc{sig}, ncclCoopCta{});
+  }
+  if (threadIdx.x == 0) {
+    gin.increaseSignalShadow(sig, 1);
+  }
+  __syncthreads();
+  gin.waitSignalMeetShadow(ncclCoopCta{}, sig);
+  gin.flush(ncclCoopCta{});
+  __syncthreads();
+
+  // Peer CTA b sent rows [r_lo, r_hi) on signal (sig_base + b), so those rows
+  // are guaranteed visible in fwd_recv_base without any cross-CTA barrier.
+  if (recv_rows > 0) {
+    const int r_lo = (recv_rows * b) / num_ctas;
+    const int r_hi = (recv_rows * (b + 1)) / num_ctas;
+    if (r_lo < r_hi) {
+      unpack_fwd_rows(
+          fwd_recv_base,
+          dst_x,
+          dst_sf,
+          dst_ids_ptr,
+          dst_ids_is_i64,
+          dst_w,
+          recv_row_start,
+          dst_row_start,
+          r_lo,
+          r_hi,
+          hidden,
+          sf_row_bytes,
+          num_topk,
+          fwd_row_bytes);
+    }
+  } else if (dst_row_start == 0 && b == 0 && threadIdx.x < num_topk) {
+    if (dst_ids_is_i64) {
+      reinterpret_cast<int64_t*>(dst_ids_ptr)[threadIdx.x] = -1;
+    } else {
+      reinterpret_cast<int32_t*>(dst_ids_ptr)[threadIdx.x] = -1;
+    }
+    reinterpret_cast<float*>(dst_w)[threadIdx.x] = 0.0f;
+  }
+}
+
+__global__ void gin_split_pack_fwd_put_wait_unpack_kernel(
+    ncclDevComm dev_comm,
+    int peer,
+    ncclWindow_t dst_win,
+    ncclWindow_t src_win,
+    uint8_t* __restrict__ fwd_send_base,
+    const uint8_t* __restrict__ fwd_recv_base,
+    uint8_t* buf_x,
+    uint8_t* buf_sf,
+    void* buf_ids_ptr,
+    bool buf_ids_is_i64,
+    uint8_t* buf_w,
+    const void* src_ids_ptr,
+    bool src_ids_is_i64,
+    int local_lo,
+    int local_hi,
+    int remote_lo,
+    int remote_hi,
+    int send_row_start,
+    int recv_row_start,
+    int dst_row_start,
+    int send_rows,
+    int recv_rows,
+    int hidden,
+    int sf_row_bytes,
+    int num_topk,
+    int fwd_row_bytes,
+    int sig_base) {
+  const int b = blockIdx.x;
+  const int num_ctas = gridDim.x;
+  const int s_lo = (send_rows * b) / num_ctas;
+  const int s_hi = (send_rows * (b + 1)) / num_ctas;
+
+  const int tid = threadIdx.x;
+  const int nthreads = blockDim.x;
+  const int ids_row_bytes = num_topk * 2;
+  const int w_row_bytes = num_topk * 4;
+  const int off_sf = hidden;
+  const int off_ids = off_sf + sf_row_bytes;
+  const int off_w = off_ids + ids_row_bytes;
+  const int n_x_v4 = hidden >> 4;
+  const int n_sf_v4 = sf_row_bytes >> 4;
+  const int n_w_v4 = w_row_bytes >> 4;
+
+  // Phase 1: Split local/remote expert IDs and pack CTA b's send slice [s_lo, s_hi)
+  // directly into fwd_send_base before issuing CTA b's RDMA put.
+  if (s_lo < s_hi) {
+    for (int r = s_lo; r < s_hi; ++r) {
+      uint8_t* dst_r = fwd_send_base + static_cast<size_t>(send_row_start + r) * fwd_row_bytes;
+
+      const uint4* sx = reinterpret_cast<const uint4*>(buf_x + static_cast<size_t>(r) * hidden);
+      uint4* dx = reinterpret_cast<uint4*>(dst_r);
+      for (int i = tid; i < n_x_v4; i += nthreads) {
+        dx[i] = sx[i];
+      }
+
+      const uint4* ssf = reinterpret_cast<const uint4*>(buf_sf + static_cast<size_t>(r) * sf_row_bytes);
+      uint4* dsf = reinterpret_cast<uint4*>(dst_r + off_sf);
+      for (int i = tid; i < n_sf_v4; i += nthreads) {
+        dsf[i] = ssf[i];
+      }
+
+      int16_t* dst_rem16 = reinterpret_cast<int16_t*>(dst_r + off_ids);
+      for (int k = tid; k < num_topk; k += nthreads) {
+        const int64_t idx = static_cast<int64_t>(r) * num_topk + k;
+        const int v = src_ids_is_i64 ? static_cast<int>(reinterpret_cast<const int64_t*>(src_ids_ptr)[idx])
+                                     : reinterpret_cast<const int32_t*>(src_ids_ptr)[idx];
+        const int loc_v = (v >= local_lo && v < local_hi) ? (v - local_lo) : -1;
+        const int16_t rem_v = (v >= remote_lo && v < remote_hi) ? static_cast<int16_t>(v - remote_lo) : int16_t{-1};
+        if (buf_ids_is_i64) {
+          reinterpret_cast<int64_t*>(buf_ids_ptr)[idx] = static_cast<int64_t>(loc_v);
+        } else {
+          reinterpret_cast<int32_t*>(buf_ids_ptr)[idx] = loc_v;
+        }
+        dst_rem16[k] = rem_v;
+      }
+
+      if ((w_row_bytes & 15) == 0) {
+        const uint4* sw = reinterpret_cast<const uint4*>(buf_w + static_cast<size_t>(r) * w_row_bytes);
+        uint4* dw = reinterpret_cast<uint4*>(dst_r + off_w);
+        for (int i = tid; i < n_w_v4; i += nthreads) {
+          dw[i] = sw[i];
+        }
+      } else {
+        for (int i = tid; i < w_row_bytes; i += nthreads) {
+          dst_r[off_w + i] = buf_w[static_cast<size_t>(r) * w_row_bytes + i];
+        }
+      }
+    }
+    // Ensure NIC DMA observes all packed writes in fwd_send_base before gin.put.
+    __threadfence_system();
+    __syncthreads();
+  }
+
+  ncclGin gin(dev_comm, b);
+  const ncclGinSignal_t sig = static_cast<ncclGinSignal_t>(sig_base + b);
+  const size_t nbytes = static_cast<size_t>(s_hi - s_lo) * fwd_row_bytes;
+  if (nbytes > 0) {
+    const size_t dst_off = static_cast<size_t>(recv_row_start + s_lo) * fwd_row_bytes;
+    const size_t src_off = static_cast<size_t>(send_row_start + s_lo) * fwd_row_bytes;
+    gin.put(
+        ncclTeamRail(dev_comm),
+        peer,
+        dst_win,
+        dst_off,
+        src_win,
+        src_off,
+        nbytes,
+        ncclGin_StrongSignalInc{sig},
+        ncclGin_None{},
+        ncclCoopCta{});
+  } else {
+    gin.signal(ncclTeamRail(dev_comm), peer, ncclGin_StrongSignalInc{sig}, ncclCoopCta{});
+  }
+  if (tid == 0) {
+    gin.increaseSignalShadow(sig, 1);
+  }
+  __syncthreads();
+  gin.waitSignalMeetShadow(ncclCoopCta{}, sig);
+  gin.flush(ncclCoopCta{});
+  __syncthreads();
+
+  // Phase 2: Unpack CTA b's received slice [r_lo, r_hi) directly into buf[dst_row_start:].
+  if (recv_rows > 0) {
+    const int r_lo = (recv_rows * b) / num_ctas;
+    const int r_hi = (recv_rows * (b + 1)) / num_ctas;
+    if (r_lo < r_hi) {
+      unpack_fwd_rows(
+          fwd_recv_base,
+          buf_x,
+          buf_sf,
+          buf_ids_ptr,
+          buf_ids_is_i64,
+          buf_w,
+          recv_row_start,
+          dst_row_start,
+          r_lo,
+          r_hi,
+          hidden,
+          sf_row_bytes,
+          num_topk,
+          fwd_row_bytes);
+    }
+  } else if (dst_row_start == 0 && b == 0 && tid < num_topk) {
+    if (buf_ids_is_i64) {
+      reinterpret_cast<int64_t*>(buf_ids_ptr)[tid] = -1;
+    } else {
+      reinterpret_cast<int32_t*>(buf_ids_ptr)[tid] = -1;
+    }
+    reinterpret_cast<float*>(buf_w)[tid] = 0.0f;
+  }
+}
+
+__global__ void gin_bwd_bf16_put_wait_add_kernel(
+    ncclDevComm dev_comm,
+    int peer,
+    ncclWindow_t dst_win,
+    ncclWindow_t src_win,
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ src_loc,
+    const __nv_bfloat16* __restrict__ src_rem_base,
+    const __nv_bfloat16* __restrict__ src_sh,
+    int send_row_start,
+    int recv_row_start,
+    int send_rows,
+    int recv_rows,
+    int hidden,
+    int sig_base) {
+  const int b = blockIdx.x;
+  const int num_ctas = gridDim.x;
+  const int row_bytes = hidden * 2;
+  const int s_lo = (send_rows * b) / num_ctas;
+  const int s_hi = (send_rows * (b + 1)) / num_ctas;
+
+  ncclGin gin(dev_comm, b);
+  const ncclGinSignal_t sig = static_cast<ncclGinSignal_t>(sig_base + b);
+  const size_t nbytes = static_cast<size_t>(s_hi - s_lo) * row_bytes;
+  if (nbytes > 0) {
+    const size_t dst_off = static_cast<size_t>(recv_row_start + s_lo) * row_bytes;
+    const size_t src_off = static_cast<size_t>(send_row_start + s_lo) * row_bytes;
+    gin.put(
+        ncclTeamRail(dev_comm),
+        peer,
+        dst_win,
+        dst_off,
+        src_win,
+        src_off,
+        nbytes,
+        ncclGin_StrongSignalInc{sig},
+        ncclGin_None{},
+        ncclCoopCta{});
+  } else {
+    gin.signal(ncclTeamRail(dev_comm), peer, ncclGin_StrongSignalInc{sig}, ncclCoopCta{});
+  }
+  if (threadIdx.x == 0) {
+    gin.increaseSignalShadow(sig, 1);
+  }
+  __syncthreads();
+  gin.waitSignalMeetShadow(ncclCoopCta{}, sig);
+  gin.flush(ncclCoopCta{});
+  __syncthreads();
+
+  if (recv_rows > 0) {
+    const int r_lo = (recv_rows * b) / num_ctas;
+    const int r_hi = (recv_rows * (b + 1)) / num_ctas;
+    if (r_lo < r_hi) {
+      bf16_add_rows_v4(out, src_loc, src_rem_base, src_sh, 0, 0, recv_row_start, 0, r_lo, r_hi, hidden);
+    }
+  }
+}
+
 // Device-side t_loc / t_twin exchange via ncclGin::putValue
 __global__ void gin_exchange_count_kernel(
     ncclDevComm dev_comm,
@@ -596,14 +976,16 @@ class GinTwinExchange {
       int hidden,
       int sf_row_bytes,
       int num_topk,
-      int num_ctas)
+      int num_ctas,
+      bool alloc_fp8_bwd = true)
       : my_rank_(my_rank),
         peer_(1 - my_rank),
         max_tokens_(max_tokens),
         hidden_(hidden),
         sf_row_bytes_(sf_row_bytes),
         num_topk_(num_topk),
-        num_ctas_(num_ctas) {
+        num_ctas_(num_ctas),
+        alloc_fp8_bwd_(alloc_fp8_bwd) {
     if (uid_bytes.size() != sizeof(ncclUniqueId)) {
       throw std::runtime_error("Invalid ncclUniqueId size");
     }
@@ -655,11 +1037,13 @@ class GinTwinExchange {
     alloc_and_register(&fwd_recv_ptr_, &fwd_recv_win_, fwd_bytes);
     alloc_and_register(&y_for_twin_ptr_, &y_for_twin_win_, y_bytes);
     alloc_and_register(&y_from_twin_ptr_, &y_from_twin_win_, y_bytes);
-    alloc_and_register(&bwd_fp8_send_ptr_, &bwd_fp8_send_win_, bwd_fp8_bytes);
-    alloc_and_register(&bwd_fp8_recv_ptr_, &bwd_fp8_recv_win_, bwd_fp8_bytes);
+    if (alloc_fp8_bwd_) {
+      alloc_and_register(&bwd_fp8_send_ptr_, &bwd_fp8_send_win_, bwd_fp8_bytes);
+      alloc_and_register(&bwd_fp8_recv_ptr_, &bwd_fp8_recv_win_, bwd_fp8_bytes);
+    }
     alloc_and_register(&meta_recv_ptr_, &meta_recv_win_, meta_bytes);
 
-    total_win_bytes_ = fwd_bytes * 2 + y_bytes * 2 + bwd_fp8_bytes * 2 + meta_bytes;
+    total_win_bytes_ = fwd_bytes * 2 + y_bytes * 2 + (alloc_fp8_bwd_ ? bwd_fp8_bytes * 2 : 0) + meta_bytes;
 
     auto bf16_opts = torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA, device_);
     y_for_twin_tensor_ = torch::from_blob(y_for_twin_ptr_, {static_cast<int64_t>(max_tokens), hidden}, bf16_opts);
@@ -707,6 +1091,158 @@ class GinTwinExchange {
   }
 
   // --- Forward building blocks ---
+  void split_and_pack_fwd(
+      torch::Tensor src_ids,
+      torch::Tensor dst_loc_ids,
+      torch::Tensor x_fp8,
+      torch::Tensor x_sf,
+      torch::Tensor topk_w,
+      int local_lo,
+      int local_hi,
+      int remote_lo,
+      int remote_hi,
+      int src_row_start,
+      int dst_row_start,
+      int count,
+      int compute_ctas = 64) {
+    if (count <= 0) return;
+    const bool src_is_i64 = (src_ids.scalar_type() == torch::kInt64);
+    const bool dst_is_i64 = (dst_loc_ids.scalar_type() == torch::kInt64);
+    if (!src_is_i64 && src_ids.scalar_type() != torch::kInt32) {
+      throw std::runtime_error("split_and_pack_fwd expects int32 or int64 src_ids");
+    }
+    if (!dst_is_i64 && dst_loc_ids.scalar_type() != torch::kInt32) {
+      throw std::runtime_error("split_and_pack_fwd expects int32 or int64 dst_loc_ids");
+    }
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(device_);
+    split_and_pack_fwd_kernel<<<pick_grid(count, compute_ctas), 256, 0, stream>>>(
+        reinterpret_cast<uint8_t*>(fwd_send_ptr_),
+        dst_loc_ids.data_ptr(),
+        dst_is_i64,
+        src_ids.data_ptr(),
+        src_is_i64,
+        reinterpret_cast<const uint8_t*>(x_fp8.data_ptr()),
+        reinterpret_cast<const uint8_t*>(x_sf.data_ptr()),
+        reinterpret_cast<const uint8_t*>(topk_w.data_ptr()),
+        local_lo,
+        local_hi,
+        remote_lo,
+        remote_hi,
+        src_row_start,
+        dst_row_start,
+        count,
+        hidden_,
+        sf_row_bytes_,
+        num_topk_,
+        fwd_row_bytes_);
+    CHECK_CUDA(cudaGetLastError());
+  }
+
+  void fwd_rdma_exchange_and_unpack(
+      torch::Tensor dst_x,
+      torch::Tensor dst_sf,
+      torch::Tensor dst_ids,
+      torch::Tensor dst_w,
+      int send_row_start,
+      int recv_row_start,
+      int dst_row_start,
+      int send_rows,
+      int recv_rows,
+      int sig_base) {
+    const bool is_i64 = (dst_ids.scalar_type() == torch::kInt64);
+    if (!is_i64 && dst_ids.scalar_type() != torch::kInt32) {
+      throw std::runtime_error("fwd_rdma_exchange_and_unpack expects int32 or int64 dst_ids");
+    }
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(device_);
+    gin_fwd_put_wait_unpack_kernel<<<num_ctas_, 256, 0, stream>>>(
+        dev_comm_,
+        peer_,
+        fwd_recv_win_,
+        fwd_send_win_,
+        reinterpret_cast<const uint8_t*>(fwd_recv_ptr_),
+        reinterpret_cast<uint8_t*>(dst_x.data_ptr()),
+        reinterpret_cast<uint8_t*>(dst_sf.data_ptr()),
+        dst_ids.data_ptr(),
+        is_i64,
+        reinterpret_cast<uint8_t*>(dst_w.data_ptr()),
+        send_row_start,
+        recv_row_start,
+        dst_row_start,
+        send_rows,
+        recv_rows,
+        hidden_,
+        sf_row_bytes_,
+        num_topk_,
+        fwd_row_bytes_,
+        sig_base);
+    CHECK_CUDA(cudaGetLastError());
+  }
+
+  void split_pack_fwd_rdma_unpack(
+      c10::optional<torch::Tensor> src_ids,
+      torch::Tensor buf_x,
+      torch::Tensor buf_sf,
+      torch::Tensor buf_ids,
+      torch::Tensor buf_w,
+      int local_lo,
+      int local_hi,
+      int remote_lo,
+      int remote_hi,
+      int send_row_start,
+      int recv_row_start,
+      int dst_row_start,
+      int send_rows,
+      int recv_rows,
+      int sig_base) {
+    const bool buf_is_i64 = (buf_ids.scalar_type() == torch::kInt64);
+    if (!buf_is_i64 && buf_ids.scalar_type() != torch::kInt32) {
+      throw std::runtime_error("split_pack_fwd_rdma_unpack expects int32 or int64 buf_ids");
+    }
+    const void* src_ids_ptr = nullptr;
+    bool src_is_i64 = false;
+    if (send_rows > 0) {
+      if (!src_ids.has_value()) {
+        throw std::runtime_error("split_pack_fwd_rdma_unpack requires src_ids when send_rows > 0");
+      }
+      const auto& s = src_ids.value();
+      src_is_i64 = (s.scalar_type() == torch::kInt64);
+      if (!src_is_i64 && s.scalar_type() != torch::kInt32) {
+        throw std::runtime_error("split_pack_fwd_rdma_unpack expects int32 or int64 src_ids");
+      }
+      src_ids_ptr = s.data_ptr();
+    }
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(device_);
+    gin_split_pack_fwd_put_wait_unpack_kernel<<<num_ctas_, 256, 0, stream>>>(
+        dev_comm_,
+        peer_,
+        fwd_recv_win_,
+        fwd_send_win_,
+        reinterpret_cast<uint8_t*>(fwd_send_ptr_),
+        reinterpret_cast<const uint8_t*>(fwd_recv_ptr_),
+        reinterpret_cast<uint8_t*>(buf_x.data_ptr()),
+        reinterpret_cast<uint8_t*>(buf_sf.data_ptr()),
+        buf_ids.data_ptr(),
+        buf_is_i64,
+        reinterpret_cast<uint8_t*>(buf_w.data_ptr()),
+        src_ids_ptr,
+        src_is_i64,
+        local_lo,
+        local_hi,
+        remote_lo,
+        remote_hi,
+        send_row_start,
+        recv_row_start,
+        dst_row_start,
+        send_rows,
+        recv_rows,
+        hidden_,
+        sf_row_bytes_,
+        num_topk_,
+        fwd_row_bytes_,
+        sig_base);
+    CHECK_CUDA(cudaGetLastError());
+  }
+
   void pack_fwd(
       torch::Tensor x_fp8,
       torch::Tensor x_sf,
@@ -782,6 +1318,36 @@ class GinTwinExchange {
   }
 
   // --- Backward BF16 building blocks (zero-copy from y_for_twin -> y_from_twin) ---
+  void bwd_bf16_rdma_exchange_and_add(
+      torch::Tensor out,
+      torch::Tensor src_loc,
+      c10::optional<torch::Tensor> src_sh,
+      int send_row_start,
+      int recv_row_start,
+      int send_rows,
+      int recv_rows,
+      int sig_base) {
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(device_);
+    const __nv_bfloat16* sh_ptr =
+        src_sh.has_value() ? reinterpret_cast<const __nv_bfloat16*>(src_sh.value().data_ptr()) : nullptr;
+    gin_bwd_bf16_put_wait_add_kernel<<<num_ctas_, 256, 0, stream>>>(
+        dev_comm_,
+        peer_,
+        y_from_twin_win_,
+        y_for_twin_win_,
+        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16*>(src_loc.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16*>(y_from_twin_ptr_),
+        sh_ptr,
+        send_row_start,
+        recv_row_start,
+        send_rows,
+        recv_rows,
+        hidden_,
+        sig_base);
+    CHECK_CUDA(cudaGetLastError());
+  }
+
   void bwd_bf16_rdma_exchange(int src_row_start, int dst_row_start, int send_rows, int sig_base) {
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(device_);
     const int row_bytes = hidden_ * 2;
@@ -912,6 +1478,7 @@ class GinTwinExchange {
   int sf_row_bytes_ = 0;
   int num_topk_ = 0;
   int num_ctas_ = 4;
+  bool alloc_fp8_bwd_ = true;
   int fwd_row_bytes_ = 0;
   int fp8_row_bytes_ = 0;
   size_t total_win_bytes_ = 0;
@@ -957,7 +1524,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("get_unique_id", &get_unique_id);
   pybind11::class_<GinTwinExchange>(m, "GinTwinExchange")
       .def(
-          pybind11::init<const std::string&, int, int, int, int, int, int, int>(),
+          pybind11::init<const std::string&, int, int, int, int, int, int, int, bool>(),
           pybind11::arg("uid_bytes"),
           pybind11::arg("my_rank"),
           pybind11::arg("n_ranks"),
@@ -965,12 +1532,71 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("hidden"),
           pybind11::arg("sf_row_bytes"),
           pybind11::arg("num_topk"),
-          pybind11::arg("num_ctas") = 4)
+          pybind11::arg("num_ctas") = 4,
+          pybind11::arg("alloc_fp8_bwd") = true)
       .def("info", &GinTwinExchange::info)
       .def("total_win_bytes", &GinTwinExchange::total_win_bytes)
       .def("y_for_twin", &GinTwinExchange::y_for_twin)
       .def("y_from_twin", &GinTwinExchange::y_from_twin)
       .def("meta_recv", &GinTwinExchange::meta_recv)
+      .def(
+          "split_and_pack_fwd",
+          &GinTwinExchange::split_and_pack_fwd,
+          pybind11::arg("src_ids"),
+          pybind11::arg("dst_loc_ids"),
+          pybind11::arg("x_fp8"),
+          pybind11::arg("x_sf"),
+          pybind11::arg("topk_w"),
+          pybind11::arg("local_lo"),
+          pybind11::arg("local_hi"),
+          pybind11::arg("remote_lo"),
+          pybind11::arg("remote_hi"),
+          pybind11::arg("src_row_start"),
+          pybind11::arg("dst_row_start"),
+          pybind11::arg("count"),
+          pybind11::arg("compute_ctas") = 64)
+      .def(
+          "fwd_rdma_exchange_and_unpack",
+          &GinTwinExchange::fwd_rdma_exchange_and_unpack,
+          pybind11::arg("dst_x"),
+          pybind11::arg("dst_sf"),
+          pybind11::arg("dst_ids"),
+          pybind11::arg("dst_w"),
+          pybind11::arg("send_row_start"),
+          pybind11::arg("recv_row_start"),
+          pybind11::arg("dst_row_start"),
+          pybind11::arg("send_rows"),
+          pybind11::arg("recv_rows"),
+          pybind11::arg("sig_base"))
+      .def(
+          "split_pack_fwd_rdma_unpack",
+          &GinTwinExchange::split_pack_fwd_rdma_unpack,
+          pybind11::arg("src_ids"),
+          pybind11::arg("buf_x"),
+          pybind11::arg("buf_sf"),
+          pybind11::arg("buf_ids"),
+          pybind11::arg("buf_w"),
+          pybind11::arg("local_lo"),
+          pybind11::arg("local_hi"),
+          pybind11::arg("remote_lo"),
+          pybind11::arg("remote_hi"),
+          pybind11::arg("send_row_start"),
+          pybind11::arg("recv_row_start"),
+          pybind11::arg("dst_row_start"),
+          pybind11::arg("send_rows"),
+          pybind11::arg("recv_rows"),
+          pybind11::arg("sig_base"))
+      .def(
+          "bwd_bf16_rdma_exchange_and_add",
+          &GinTwinExchange::bwd_bf16_rdma_exchange_and_add,
+          pybind11::arg("out"),
+          pybind11::arg("src_loc"),
+          pybind11::arg("src_sh"),
+          pybind11::arg("send_row_start"),
+          pybind11::arg("recv_row_start"),
+          pybind11::arg("send_rows"),
+          pybind11::arg("recv_rows"),
+          pybind11::arg("sig_base"))
       .def(
           "pack_fwd",
           &GinTwinExchange::pack_fwd,
