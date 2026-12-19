@@ -106,7 +106,8 @@ struct alignas(128) MegaMoESignals {
 
     // Expert token counts (recv counts are 2-parity so trailing nvlink_barrier can be omitted safely)
     alignas(128) uint64_t expert_send_count[kNumMaxExperts];
-    // High word: 0 pending, 1 ordinary combine, 2 sentinel combine. Low word: token count.
+    // Low word holds the count. Bits 32–33 indicate pending (0), ordinary (1) or sentinel (2)
+    // combine. For singleton routes the sender may inline the one-based source slot in bits 34–63.
     uint64_t expert_recv_count[2 * kNumMaxExperts];
     uint64_t expert_recv_count_sum[2 * kNumMaxExpertsPerRank];
 

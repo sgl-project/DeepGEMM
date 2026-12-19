@@ -224,6 +224,7 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t kNumSharedExperts = 0,
           bool kEnableLPTSwizzle = false,
           bool kL1Lead = false,
+          bool kDecode = false,
           uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExpertsPerRank, 32u),
           uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N,
           uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N,
@@ -359,6 +360,25 @@ struct MegaMoEScheduler {
 
     CUTLASS_DEVICE void fetch_expert_recv_count() {
         const uint32_t lane_idx = ptx::get_lane_idx();
+        if constexpr (kDecode) {
+            // Issue independent groups of 32 loads before retrying any pending count.
+            bool waiting;
+            do {
+                waiting = false;
+                #pragma unroll
+                for (uint32_t i = 0; i < kNumExpertsPerLane; ++ i) {
+                    const auto expert = i * 32 + lane_idx;
+                    if (expert < kNumExpertsPerRank) {
+                        const auto value = ptx::ld_volatile(workspace.get_expert_recv_count_sum_ptr(expert));
+                        waiting |= (value >> 32) != kNumSMs * kNumRanks;
+                        stored_num_tokens_per_expert[i] = static_cast<uint32_t>(value);
+                    }
+                }
+            } while (waiting);
+            __syncwarp();
+            num_total_m_blocks = get_num_total_pool_blocks();
+            return;
+        }
         uint32_t raw_tokens[kNumExpertsPerLane] = {};
         uint32_t num_m_blocks[kNumExpertsPerLane] = {};
         uint32_t lane_max_nb = 0u;
@@ -467,11 +487,11 @@ struct MegaMoEScheduler {
         }
     }
 
-    CUTLASS_DEVICE void init_l1_schedule() {
+    CUTLASS_DEVICE void init_l1_schedule(uint32_t clusters) {
         // Each domain claims L1 tasks from its own queue, one per CTA pair and wave. Size the waves by this domain's
         // CTA pairs: with the even-split count, the smaller domain's L2 claims can catch up with its unclaimed L1
         // tasks, and every scheduler then waits in `get_next_task` with none left to claim them.
-        const uint32_t num_wave_clusters = get_num_domain_clusters() * kNumLocalityDomains;
+        const uint32_t num_wave_clusters = clusters * kNumLocalityDomains;
         const uint32_t num_total_l1_tasks = num_total_m_blocks * kNumL1Clusters;
         const uint32_t num_total_l1_waves = math::ceil_div(num_total_l1_tasks, num_wave_clusters);
         const uint32_t min_l1_warmup_waves = get_num_l1_warmup_waves(
@@ -718,8 +738,9 @@ struct MegaMoEScheduler {
         }
 
         // Wait dispatch's results
+        const auto clusters = kDecode ? get_num_domain_clusters() : 0u;
         fetch_expert_recv_count();
-        init_l1_schedule();
+        init_l1_schedule(kDecode ? clusters : get_num_domain_clusters());
 
         // Generate routed tasks. Keep the original wait -> claim -> publish ordering:
         // `get_next_task()` advances global task counters and must not run before the

@@ -40,7 +40,7 @@ def check_decode_combine():
     ref = torch.empty((capacity, hidden), dtype=torch.bfloat16, device='cuda')
     ref_counts = torch.empty(local_experts, dtype=torch.int32, device='cuda')
     counts = torch.empty_like(ref_counts)
-    for batch in (1, 16, 17, 64, 65 if rank % 2 else 4, 0 if rank % 2 else 64):
+    for batch in (1, 16, 17, 64, 65 if rank % 2 else 4, 0 if rank % 2 else 64, 1 if rank % 2 else 64):
         out = torch.empty_like(ref[:batch])
         buf.topk_idx.fill_(-1)
         launch(out, counts)
@@ -57,7 +57,12 @@ def check_decode_combine():
             buf.x[:capacity].copy_(q)
             buf.x_sf[:capacity].copy_(sf)
             ids = torch.rand(batch, experts, device='cuda').topk(topk, dim=-1).indices
-            if step % 2:
+            if step == 6:
+                # Exercise the largest one-based source index with just one live route per sender.
+                ids.fill_(-1)
+                if batch:
+                    ids[-1, -1] = experts - 1
+            elif step % 2:
                 # Move all the work to one peer and leave entire rows or individual slots inactive.
                 ids.copy_(torch.arange(topk, device='cuda') + (step // 2 % ranks) * local_experts)
                 ids[::3] = -1

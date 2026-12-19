@@ -554,6 +554,21 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         .has_tile_override = has_tile_override,
     });
 
+    // Opt-in in-kernel v4.bf16x2 combine (not bitwise exact with FP32 combine)
+    const bool use_in_kernel_combine =
+        allow_in_kernel_combine and (num_ranks > 1) and (num_tokens <= 128) and (num_topk >= 2) and
+        (not has_shared) and (not use_fp8_combine) and (not with_post_expert_norm) and
+        (deep_jit::get_env<int>("DG_MEGA_MOE_IN_KERNEL_COMBINE", 0) != 0);
+
+    const bool sm107_decode = policy.mainloop == MegaMoEMainloop::SM107PackedK64 and policy.use_simt_pull and
+        allow_in_kernel_combine and not use_in_kernel_combine and not has_shared and not use_fp8_combine and
+        not with_post_expert_norm and num_ranks > 1 and num_ranks <= 16 and num_topk <= 16 and
+        num_tokens <= layout::kMaxFastDispatchTokens;
+    // One warpgroup handles both 8-row stores on a 16-row tile. Keep the second
+    // warpgroup for larger batches, where combine needs more parallelism.
+    if (sm107_decode and not has_tile_override and block_m == 16 and num_tokens <= 16)
+        num_epilogue_threads = 128;
+
     // Opt-in: whole tokens of one pull chunk batch into one TMA transaction (not the SIMT pull, nor the one-shot full-pool pull).
     // A batch must not wait on its own unpublished tokens, so require the ring to cover the full pool.
     const bool ring_covers_full_pool =
@@ -598,19 +613,13 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
     // Async L1 -> L2 release: gated by measured perf, `DG_MEGA_MOE_L2_ASYNC_RELEASE=0/1` overrides
     const int async_l2_release_env = deep_jit::get_env<int>("DG_MEGA_MOE_L2_ASYNC_RELEASE", -1);
     const bool use_async_l2_release = async_l2_release_env >= 0 ? async_l2_release_env != 0 :
-        hidden < 2 * intermediate_hidden or (hidden == 2 * intermediate_hidden and sm10x_arch != SM10xArch::SM107);
+        sm107_decode or hidden < 2 * intermediate_hidden or (hidden == 2 * intermediate_hidden and sm10x_arch != SM10xArch::SM107);
 
     // Small-B tail-SM fast dispatch: 1 = 1-SM tail, 2 = per-rank parallel tail, 0 = default
     const int fast_dispatch_mode =
         ((num_ranks > 1) and (num_tokens <= layout::kMaxFastDispatchTokens) and (not with_post_expert_norm))
             ? ((num_tokens <= (num_dispatch_threads / 32) * (32 / num_topk)) ? 1 : 2)
             : 0;
-
-    // Opt-in in-kernel v4.bf16x2 combine (not bitwise exact with FP32 combine)
-    const bool use_in_kernel_combine =
-        allow_in_kernel_combine and (num_ranks > 1) and (num_tokens <= 128) and (num_topk >= 2) and
-        (not has_shared) and (not use_fp8_combine) and (not with_post_expert_norm) and
-        (deep_jit::get_env<int>("DG_MEGA_MOE_IN_KERNEL_COMBINE", 0) != 0);
 
     const auto config = MegaMoEConfig {
         block_m, block_n, block_k,
