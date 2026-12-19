@@ -182,6 +182,13 @@ static void sm100_fp8_fp4_mega_moe(
         .has_shared = num_shared_experts > 0,
         .is_gated = is_gated,
         .use_fp8_combine = use_fp8_combine,
+        .with_post_expert_norm = with_post_expert_norm,
+        .allow_in_kernel_combine =
+            (not broadcast_y) and (y.scalar_type() == torch::kBFloat16) and
+            (combine_epilogue.rms_weights == nullptr) and
+            (combine_epilogue.residual == nullptr) and
+            (combine_epilogue.extra_residual == nullptr) and
+            (activation != MegaMoEActivation::PowLU3p5),
     });
 
     if (use_shuffled_weights or use_interleaved_weights) {
@@ -371,7 +378,7 @@ static void __instantiate_kernel() {{
         {}, {},
         {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, {}, {}, {}, {},
-        {}, {}, {}, {}, {}
+        {}, {}, {}, {}, {}, {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -415,7 +422,9 @@ static void __instantiate_kernel() {{
     combine_epilogue.extra_residual != nullptr ? "true" : "false",
     combine_epilogue.residual_out != nullptr ? "true" : "false",
     y.scalar_type() == torch::kFloat8_e4m3fn ? "true" : "false",
-    config.use_async_l2_release ? "true" : "false"));
+    config.use_async_l2_release ? "true" : "false",
+    config.fast_dispatch_mode,
+    config.use_in_kernel_combine ? "true" : "false"));
     // Launch
     launch_with_shared_memory_mode(
         get_smem_mode_for_mega_moe(config.smem_size), kernel, {
