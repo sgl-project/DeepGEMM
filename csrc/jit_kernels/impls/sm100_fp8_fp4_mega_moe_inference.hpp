@@ -182,6 +182,13 @@ static void sm100_fp8_fp4_mega_moe(
         .has_shared = num_shared_experts > 0,
         .is_gated = is_gated,
         .use_fp8_combine = use_fp8_combine,
+        .with_post_expert_norm = with_post_expert_norm,
+        .allow_in_kernel_combine =
+            (not broadcast_y) and (y.scalar_type() == torch::kBFloat16) and
+            (combine_epilogue.rms_weights == nullptr) and
+            (combine_epilogue.residual == nullptr) and
+            (combine_epilogue.extra_residual == nullptr) and
+            (activation != MegaMoEActivation::PowLU3p5),
     });
 
     if (use_shuffled_weights or use_interleaved_weights) {
@@ -341,17 +348,6 @@ static void sm100_fp8_fp4_mega_moe(
         cumulative_local_expert_recv_stats_ptr = cumulative_local_expert_recv_stats->data_ptr<int>();
 
     const auto num_sms = get_num_sms_for_mega_moe();
-    const int fast_dispatch_mode =
-        ((num_ranks > 1) and (num_tokens <= 64) and (not with_post_expert_norm))
-            ? ((num_tokens <= (config.num_dispatch_threads / 32) * (32 / num_topk)) ? 1 : 2)
-            : 0;
-    const bool use_in_kernel_combine =
-        (num_ranks > 1) and (num_tokens <= 128) and (num_topk >= 2) and (num_shared_experts == 0) and
-        (not use_fp8_combine) and (not with_post_expert_norm) and (not broadcast_y) and
-        (combine_epilogue.rms_weights == nullptr) and (combine_epilogue.residual == nullptr) and
-        (combine_epilogue.extra_residual == nullptr) and (y.scalar_type() == torch::kBFloat16) and
-        (activation != MegaMoEActivation::PowLU3p5) and
-        (deep_jit::get_env<int>("DG_MEGA_MOE_IN_KERNEL_COMBINE", 0) != 0);
 
     // Compile
     const auto kernel = jit->compile("sm100_fp8_fp4_mega_moe", std::format(R"(
@@ -427,8 +423,8 @@ static void __instantiate_kernel() {{
     combine_epilogue.residual_out != nullptr ? "true" : "false",
     y.scalar_type() == torch::kFloat8_e4m3fn ? "true" : "false",
     config.use_async_l2_release ? "true" : "false",
-    fast_dispatch_mode,
-    use_in_kernel_combine ? "true" : "false"));
+    config.fast_dispatch_mode,
+    config.use_in_kernel_combine ? "true" : "false"));
     // Launch
     launch_with_shared_memory_mode(
         get_smem_mode_for_mega_moe(config.smem_size), kernel, {
