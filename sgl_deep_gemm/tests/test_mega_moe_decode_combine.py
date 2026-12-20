@@ -1,4 +1,4 @@
-"""Check exact FP32 combine across decode and prefill on one symmetric buffer.
+"""Check default FP32 and opt-in atomic combine across decode and prefill.
 
 Run with torchrun --standalone --nproc-per-node=8 sgl_deep_gemm/tests/test_mega_moe_decode_combine.py
 """
@@ -96,10 +96,81 @@ def check_decode_combine(hidden):
     buf.destroy()
 
 
+def check_atomic_combine():
+    rank, ranks = dist.get_rank(), dist.get_world_size()
+    torch.manual_seed(4321 + rank)
+    hidden, intermediate, local_experts, topk = 2048, 1024, 16, 8
+    capacity = 129
+    w1, w2 = deep_gemm.transform_weights_for_mega_moe(
+        make_weights(local_experts, intermediate * 2, hidden),
+        make_weights(local_experts, hidden, intermediate), 'swiglu', 'fp8xfp4')
+    buf = deep_gemm.get_symm_buffer_for_mega_moe(
+        dist.group.WORLD, ranks * local_experts, capacity, topk, hidden, intermediate, mma_type='fp8xfp4')
+    ref = torch.empty((capacity, hidden), dtype=torch.bfloat16, device='cuda')
+    x, sf = per_token_cast_to_fp8(torch.randn_like(ref), use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
+    buf.x[:capacity].copy_(x)
+    buf.x_sf[:capacity].copy_(sf)
+    buf.topk_weights[:capacity].fill_(1)
+    peer = (rank + 1) % ranks
+
+    def launch(out):
+        deep_gemm.fp8_fp4_mega_moe(out, w1, w2, buf, recipe=(1, 1, 32))
+
+    # A single live route gives the same BF16 result for atomic and FP32 combine.
+    # Put it outside slots 0 and 1 so writing to a parity slot cannot pass by accident.
+    buf.topk_idx.fill_(-1)
+    buf.topk_idx[:capacity, -1] = peer * local_experts
+    launch(ref)
+    assert torch.count_nonzero(ref).item() > 0
+    for batch in (128, 1 if rank % 2 else 129, 129 if rank % 2 else 128, 65 if rank % 2 else 129):
+        out = torch.empty_like(ref[:batch])
+        launch(out)
+        torch.cuda.synchronize()
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            launch(out)
+        for _ in range(3):
+            out.fill_(float('nan'))
+            graph.replay()
+            assert torch.equal(out, ref[:batch]), (rank, batch)
+        del graph
+
+    # Two BF16 contributions round once in either mode. Every producer
+    # now serves both destinations, one atomic and one ordinary on EP8.
+    buf.topk_idx[:capacity, -2] = rank * local_experts + 1
+    launch(ref)
+    batch = 129 if rank % 2 else 64
+    out = torch.empty_like(ref[:batch])
+    for _ in range(3):
+        launch(out)
+        assert torch.equal(out, ref[:batch]), (rank, batch)
+
+    # Dirty both ordinary route slots before an empty decode. Repeat on both parities.
+    out = torch.empty_like(ref[:128])
+    for _ in range(2):
+        buf.topk_idx.fill_(-1)
+        buf.topk_idx[:capacity, 0] = peer * local_experts
+        buf.topk_idx[:capacity, 1] = peer * local_experts + 1
+        launch(ref)
+        buf.topk_idx.fill_(-1)
+        launch(out)
+        assert torch.count_nonzero(out).item() == 0, rank
+        launch(out)
+        assert torch.count_nonzero(out).item() == 0, rank
+    dist.barrier()
+    buf.destroy()
+    if rank == 0:
+        print('Passed atomic combine with mixed batches and reused workspace', flush=True)
+
+
 if __name__ == '__main__':
     os.environ['DG_MEGA_MOE_IN_KERNEL_COMBINE'] = '0'
     torch.cuda.set_device(int(os.environ['LOCAL_RANK']))
     dist.init_process_group('nccl', device_id=torch.device('cuda', torch.cuda.current_device()))
     for hidden in (2048, 7168):
         check_decode_combine(hidden)
+    if torch.cuda.get_device_capability()[0] == 10:
+        os.environ['DG_MEGA_MOE_IN_KERNEL_COMBINE'] = '1'
+        check_atomic_combine()
     dist.destroy_process_group()

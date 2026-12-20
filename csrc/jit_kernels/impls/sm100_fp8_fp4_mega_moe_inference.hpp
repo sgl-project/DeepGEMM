@@ -378,7 +378,7 @@ static void __instantiate_kernel() {{
         {}, {},
         {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, {}, {}, {}, {},
-        {}, {}, {}, {}, {}, {}, {}
+        {}, {}, {}, {}, {}, {}, {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -424,6 +424,7 @@ static void __instantiate_kernel() {{
     y.scalar_type() == torch::kFloat8_e4m3fn ? "true" : "false",
     config.use_async_l2_release ? "true" : "false",
     config.fast_dispatch_mode,
+    config.allow_atomic_peers ? "true" : "false",
     config.use_in_kernel_combine ? "true" : "false"));
     // Launch
     launch_with_shared_memory_mode(

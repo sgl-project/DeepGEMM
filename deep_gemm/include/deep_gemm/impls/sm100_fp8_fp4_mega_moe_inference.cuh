@@ -229,7 +229,8 @@ template <
     bool kUseAsyncL2Release = false,
     // Small-B fast dispatch: 0 = default, 1 = 1-SM tail dispatch, 2 = per-rank parallel tail dispatch
     int kFastDispatchMode = 0,
-    // Small-B in-kernel 128-bit v4.bf16x2 red_add combine into 2-parity combine_token_buffer slots
+    // Support atomic replies independently of this rank's receive protocol.
+    bool kAllowAtomicPeers = false,
     bool kUseInKernelCombine = false,
     // 2-parity workspace metadata eliminates the trailing cross-rank nvlink_barrier
     bool kDropTrailingBarrier = (kNumRanks > 1) and (not kBroadcastY),
@@ -377,13 +378,13 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     // The source advertises its choice in the high word of each count, including zero counts. Peers
     // can run different dispatch modes (e.g. 1 and 65 tokens) and still reply in the requested format.
     constexpr uint32_t kMaxRingBlocks = layout::MegaMoESignals::kNumMaxRingBlocks;
-    constexpr uint64_t kCombineBlocks = static_cast<uint64_t>(layout::kMaxFastDispatchTokens) *
-        kNumTopk * kHidden * sizeof(nv_bfloat16) / sizeof(uint64_t);
+    constexpr uint32_t kCombineRows = layout::kMaxFastDispatchTokens * kNumTopk;
+    constexpr uint64_t kCombineBlocks = layout::combine_mask_words(kCombineRows, kHidden);
     constexpr bool kCanUseSentinel = kMainloop == MegaMoEMainloop::SM107PackedK64 and kUseSimtPull and
         kNumRanks > 1 and kNumRanks <= 16 and kNumTopk <= 16 and kHidden % 256 == 0 and
         not kHasShared and not kUsePowLU and not kBroadcastY and not kWithPostExpertNorm and
         not kUseFp8Combine and not kIsOutputFP32 and not kIsOutputMXFP8 and not kWithResidual and not kWithRMSNorm and
-        kNumRingTokens / layout::kMinCandidateBlockM + kCombineBlocks <= kMaxRingBlocks;
+        not kAllowAtomicPeers and layout::has_combine_space(kNumRingTokens, kCombineRows, kHidden);
     constexpr bool kUseSentinel = kCanUseSentinel and kFastDispatchMode != 0 and not kUseInKernelCombine;
     // Keep the tail CTAs dedicated to sending. The remaining dispatch warps stride over
     // all received tokens, including when a peer has a much larger batch.
@@ -403,12 +404,37 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint64_t kRankArrival = 1ull << 32;
     constexpr uint64_t kNormalCountTag = 1ull << 32;
     constexpr uint64_t kSentinelCountTag = 2ull << 32;
-    constexpr uint64_t kCountTag = kUseSentinel ? kSentinelCountTag : kNormalCountTag;
+    constexpr uint64_t kAtomicCountTag = 3ull << 32;
+    constexpr uint64_t kCountTag = kUseInKernelCombine ? kAtomicCountTag :
+                                   kUseSentinel ? kSentinelCountTag : kNormalCountTag;
     constexpr uint32_t kSentinelBit = kCanUseSentinel ? 1u << 31 : 0u;
     const auto combine_slots = reinterpret_cast<uint4*>(workspace.get_l2_full_mask_ptr(
         kCanUseSentinel ? kMaxRingBlocks - kCombineBlocks : 0));
     const auto combine_slot = [&](uint32_t token, uint32_t slot) {
         return combine_slots + (token * kNumTopk + slot) * (kHidden / 8);
+    };
+
+    // Ordinary top-k slots retain partials after prefill. Keep both atomic
+    // parities in the zero-initialized mask tail instead. Each receiver clears
+    // its live rows after consuming them, before publishing the next dispatch.
+    constexpr uint32_t kAtomicRows = 2 * layout::kMaxAtomicCombineTokens;
+    DG_STATIC_ASSERT(not kUseInKernelCombine or kAllowAtomicPeers, "Atomic receiver needs atomic peer support");
+    DG_STATIC_ASSERT(not kAllowAtomicPeers or layout::has_combine_space(kNumRingTokens, kAtomicRows, kHidden),
+                     "Atomic combine overlaps the ring");
+    const auto atomic_buffer = [&]() {
+        constexpr auto words = layout::combine_mask_words(kAtomicRows, kHidden);
+        const auto base = workspace.get_l2_full_mask_ptr(kAllowAtomicPeers ? kMaxRingBlocks - words : 0);
+        return reinterpret_cast<uint4*>(base) + workspace.dispatch_parity * layout::kMaxAtomicCombineTokens * (kHidden / 8);
+    };
+
+    // Dispatch acquired this source's count before making the row available.
+    // Cleanup cannot reset it until every FC2 epilogue has finished.
+    const auto wants_atomic_reply = [&](uint32_t peer, uint32_t expert) {
+        if constexpr (kAllowAtomicPeers) {
+            const auto count = ptx::ld_volatile(workspace.get_expert_recv_count_ptr(peer, expert));
+            return (count >> 32) == (kAtomicCountTag >> 32);
+        }
+        return false;
     };
 
     // XOR a pair of signaling NaNs into each 32-bit word so zero means pending. Quiet that
@@ -1165,7 +1191,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 for_each_expert([&](const uint32_t& i, const uint32_t& dst_rank_idx, const uint32_t& dst_local_expert_idx, const uint32_t& count) {
                     ptx::st_relaxed_sys(sym_buffer.map(
                         workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, dst_local_expert_idx), dst_rank_idx),
-                        kNormalCountTag | count);
+                        kCountTag | count);
                 });
                 for_each_expert([&](const uint32_t& i, const uint32_t& dst_rank_idx, const uint32_t& dst_local_expert_idx, const uint32_t& count) {
                     ptx::red_add_relaxed_sys(
@@ -1343,7 +1369,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         if constexpr (kExpertPull) {
             current_expert_idx = pull_group / kGroupsPerExpert;
             expert_end_idx = __reduce_add_sync(0xffffffff, rank_count);
-            expert_pool_block_offset = scheduler.get_pool_block_offset(current_expert_idx);
+            if (current_expert_idx < kNumExpertsPerRank)
+                expert_pool_block_offset = scheduler.get_pool_block_offset(current_expert_idx);
             single_slot = static_cast<uint32_t>(source_count >> 34);
             sentinel_ranks = __ballot_sync(0xffffffff, source_count >= kSentinelCountTag);
             rank_end = math::warp_inclusive_sum(rank_count, lane_idx);
@@ -1533,12 +1560,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     const uint32_t j = i * 32 + lane_idx;
                     pulled_sf[i] = j < kNumSFUint32 ? remote_sf_ptr[sf_offset + j] : 0;
                 }
-                const auto weight = kUsePowLU ? 0.0f : *sym_buffer.map(
-                    buffer.input_topk_weights_buffer.get_base_ptr<float>() + src_token_topk_idx,
-                    current_rank_in_expert_idx);
-                if constexpr (kUseXScales) {
-                    pulled_x_scale = *sym_buffer.map(
-                        buffer.input_x_scales_buffer.get_base_ptr<float>() + src_token_idx, current_rank_in_expert_idx);
+                float weight = 0.0f;
+                if (pull_part == 0) {
+                    if constexpr (not kUsePowLU)
+                        weight = *sym_buffer.map(buffer.input_topk_weights_buffer.get_base_ptr<float>() + src_token_topk_idx,
+                                                 current_rank_in_expert_idx);
+                    if constexpr (kUseXScales)
+                        pulled_x_scale = *sym_buffer.map(
+                            buffer.input_x_scales_buffer.get_base_ptr<float>() + src_token_idx, current_rank_in_expert_idx);
                 }
 
                 // Store SF and the token locally
@@ -1780,7 +1809,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             __syncwarp();
         } else {
             // Other SMs: clean blocks (walk LPT-sorted slots -> physical expert IDs)
-            for (uint32_t i = sm_idx - 1; sm_idx < kNumPullSMs and i < kNumExpertsPerRank; i += kNumPullSMs - 1) {
+            for (uint32_t i = sm_idx - 1; i < kNumExpertsPerRank; i += kNumSMs - 1) {
                 const uint32_t phys_expert_idx = scheduler.get_expert_id(i);
                 const auto num_recv_tokens = scheduler.get_num_tokens(i);
                 const auto num_recv_m_blocks = math::ceil_div(num_recv_tokens, BLOCK_M);
@@ -3337,12 +3366,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 asm volatile("st.relaxed.sys.global.v4.u32 [%0], {%1, %2, %3, %4};"
                                              :: "l"(ptr), "r"(encode_pair(v.x)), "r"(encode_pair(v.y)),
                                                 "r"(encode_pair(v.z)), "r"(encode_pair(v.w)) : "memory");
-                            } else if constexpr (kUseInKernelCombine) {
-                                auto* const accum_u4 = reinterpret_cast<uint4*>(
-                                    buffer.combine_token_buffer.get_rank_buffer(workspace.dispatch_parity)
-                                          .get_data_buffer(dst_token_idx).get_base_ptr());
+                            } else if (wants_atomic_reply(dst_rank_idx, task_info.local_expert_idx)) {
                                 auto* const remote_dst = sym_buffer.map(
-                                    accum_u4 + n_idx / 8u + (lane_idx % 16), dst_rank_idx);
+                                    atomic_buffer() + dst_token_idx * (kHidden / 8) + n_idx / 8u + (lane_idx % 16), dst_rank_idx);
                                 const auto* const words = reinterpret_cast<const uint32_t*>(&packed);
                                 asm volatile("red.relaxed.sys.global.add.noftz.v4.bf16x2 [%0], {%1, %2, %3, %4};"
                                              :: "l"(remote_dst), "r"(words[0]), "r"(words[1]), "r"(words[2]), "r"(words[3]));
@@ -3486,9 +3512,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     while (ptx::ld_acq_sys(ready_ptr) != 0);
                 }
                 ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
-                auto* const accum_u4 = reinterpret_cast<uint4*>(
-                    buffer.combine_token_buffer.get_rank_buffer(workspace.dispatch_parity)
-                          .get_data_buffer(0).get_base_ptr());
+                auto* const accum_u4 = atomic_buffer();
                 auto* const y_u4 = reinterpret_cast<uint4*>(y);
                 const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
                 for (uint32_t u = sm_idx * kNumEpilogueThreads + epilogue_thread_idx;

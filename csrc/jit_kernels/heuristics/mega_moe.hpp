@@ -76,6 +76,7 @@ struct MegaMoEConfig {
     int fast_dispatch_mode;
 
     // Opt-in small-B in-kernel v4.bf16x2 combine (`DG_MEGA_MOE_IN_KERNEL_COMBINE=1`)
+    bool allow_atomic_peers;
     bool use_in_kernel_combine;
 
     friend std::ostream& operator << (std::ostream& os, const MegaMoEConfig& config) {
@@ -99,6 +100,7 @@ struct MegaMoEConfig {
            << ", use_l1_lead=" << config.use_l1_lead
            << ", use_async_l2_release=" << config.use_async_l2_release
            << ", fast_dispatch_mode=" << config.fast_dispatch_mode
+           << ", allow_atomic_peers=" << config.allow_atomic_peers
            << ", use_in_kernel_combine=" << config.use_in_kernel_combine << ")";
         return os;
     }
@@ -563,16 +565,20 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         .has_tile_override = has_tile_override,
     });
 
-    // Opt-in in-kernel v4.bf16x2 combine (not bitwise exact with FP32 combine)
-    const bool use_in_kernel_combine =
-        allow_in_kernel_combine and (num_ranks > 1) and (num_tokens <= 128) and (num_topk >= 2) and
-        (not has_shared) and (not use_fp8_combine) and (not with_post_expert_norm) and
-        (deep_jit::get_env<int>("DG_MEGA_MOE_IN_KERNEL_COMBINE", 0) != 0);
+    // The opt-in is collective. Even a prefill rank must be able to return
+    // BF16 atomics to a small peer. Only the receiver applies the batch limit.
+    const bool allow_atomic_peers =
+        allow_in_kernel_combine and num_ranks > 1 and num_topk >= 2 and
+        not has_shared and not use_fp8_combine and not with_post_expert_norm and
+        layout::has_combine_space(num_ring_tokens, 2 * layout::kMaxAtomicCombineTokens, hidden) and
+        deep_jit::get_env<int>("DG_MEGA_MOE_IN_KERNEL_COMBINE", 0) != 0;
+    const bool use_in_kernel_combine = allow_atomic_peers and num_tokens <= layout::kMaxAtomicCombineTokens;
 
     const bool sm107_decode = policy.mainloop == MegaMoEMainloop::SM107PackedK64 and policy.use_simt_pull and
         allow_in_kernel_combine and not use_in_kernel_combine and not has_shared and not use_fp8_combine and
         not with_post_expert_norm and num_ranks > 1 and num_ranks <= 16 and num_topk <= 16 and
-        num_tokens <= layout::kMaxFastDispatchTokens;
+        num_tokens <= layout::kMaxFastDispatchTokens and hidden % 256 == 0 and
+        layout::has_combine_space(num_ring_tokens, layout::kMaxFastDispatchTokens * num_topk, hidden);
     // Use one warpgroup for the two stores of a small tile. Larger batches
     // keep both warpgroups for combine, with shorter stores on 32-row tiles.
     if (sm107_decode and not has_tile_override and block_m <= 32) {
@@ -652,7 +658,7 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         num_sms, num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads,
         num_bytes_per_pull, num_pull_tokens,
         policy.mainloop, policy.use_simt_pull, use_l1_lead,
-        use_async_l2_release, fast_dispatch_mode, use_in_kernel_combine
+        use_async_l2_release, fast_dispatch_mode, allow_atomic_peers, use_in_kernel_combine
     };
 
     // Print configs for the first time

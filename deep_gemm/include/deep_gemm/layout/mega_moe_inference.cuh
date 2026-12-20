@@ -20,6 +20,7 @@ static constexpr int kLCMCandidateBlockM = 1920;
 static constexpr int kLCMCandidateBlockMWith256 = 3840;
 // Shared by the dispatch policy and the workspace bound for the SM107 decode combine.
 static constexpr int kMaxFastDispatchTokens = 64;
+static constexpr int kMaxAtomicCombineTokens = 128;
 
 // Routed L1/L2 activation maps with fewer rows than `LOAD_BLOCK_M`, indexed `[phase - 1][rows / kRowStep - 1]`
 struct MegaMoEPartialActMaps {
@@ -106,7 +107,7 @@ struct alignas(128) MegaMoESignals {
 
     // Expert token counts (recv counts are 2-parity so trailing nvlink_barrier can be omitted safely)
     alignas(128) uint64_t expert_send_count[kNumMaxExperts];
-    // Low word holds the count. Bits 32–33 indicate pending (0), ordinary (1) or sentinel (2)
+    // Low word holds the count. Bits 32–33 indicate pending (0), ordinary (1), sentinel (2) or atomic (3)
     // combine. For singleton routes the sender may inline the one-based source slot in bits 34–63.
     uint64_t expert_recv_count[2 * kNumMaxExperts];
     uint64_t expert_recv_count_sum[2 * kNumMaxExpertsPerRank];
@@ -115,7 +116,7 @@ struct alignas(128) MegaMoESignals {
     // 64 blocks, or a cumulative completion counter for wider intermediates.
     uint32_t l1_full_count[kNumMaxRingBlocks];
     uint32_t l1_empty_count[kNumMaxRingBlocks];
-    // SM107 can reuse the unused tail for BF16 partials. Keep vector stores aligned.
+    // Sentinel and atomic combine reuse the unused tail. Keep vector stores aligned.
     alignas(16) uint64_t l2_full_mask[kNumMaxRingBlocks];
     uint32_t l2_empty_count[kNumMaxRingBlocks];
 
@@ -123,6 +124,16 @@ struct alignas(128) MegaMoESignals {
     uint32_t shared_l2_full_count[kNumMaxSharedL2Blocks];
 };
 DG_STATIC_ASSERT(offsetof(MegaMoESignals, combine_ready_count) == 128, "Invalid control signal layout");
+
+// The front must fit the smallest ring tile used by any peer. Each mask
+// word left at the back holds four BF16 values and is zero between launches.
+CUTLASS_HOST_DEVICE constexpr uint64_t combine_mask_words(uint32_t rows, uint32_t hidden) {
+    return static_cast<uint64_t>(rows) * hidden / 4;
+}
+
+CUTLASS_HOST_DEVICE constexpr bool has_combine_space(uint32_t ring_tokens, uint32_t rows, uint32_t hidden) {
+    return ring_tokens / kMinCandidateBlockM + combine_mask_words(rows, hidden) <= MegaMoESignals::kNumMaxRingBlocks;
+}
 
 struct Workspace {
     MegaMoESignals* signals;

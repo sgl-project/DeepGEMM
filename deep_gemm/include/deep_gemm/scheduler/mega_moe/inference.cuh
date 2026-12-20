@@ -625,6 +625,7 @@ struct MegaMoEScheduler {
         auto task = get_next_local_task_idx(workspace.get_l1_task_count_ptr(), domain);
         // A restricted SM launch can leave one domain empty. Interleave both
         // weight slices on the single populated queue in that case.
+        DG_STATIC_ASSERT(kNumLocalityDomains <= 2, "Empty-domain detection assumes at most two locality domains");
         if (kNumLocalityDomains > 1 and clusters == kNumSMs / 2) {
             domain = task % kNumLocalityDomains;
             task /= kNumLocalityDomains;
