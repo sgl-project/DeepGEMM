@@ -40,7 +40,10 @@ def check_decode_combine(hidden):
     ref = torch.empty((capacity, hidden), dtype=torch.bfloat16, device='cuda')
     ref_counts = torch.empty(local_experts, dtype=torch.int32, device='cuda')
     counts = torch.empty_like(ref_counts)
-    for batch in (1, 16, 17, 64, 65 if rank % 2 else 4, 0 if rank % 2 else 64, 1 if rank % 2 else 64):
+    # With eight routes and sixteen local experts, batches 8/9 and 32/33
+    # straddle the two SM107 decode tile transitions. Mix tiles across ranks too.
+    for batch in (1, 8, 9, 16, 17, 32, 33, 64, 33 if rank % 2 else 8,
+                  65 if rank % 2 else 4, 0 if rank % 2 else 64, 1 if rank % 2 else 64):
         out = torch.empty_like(ref[:batch])
         buf.topk_idx.fill_(-1)
         launch(out, counts)

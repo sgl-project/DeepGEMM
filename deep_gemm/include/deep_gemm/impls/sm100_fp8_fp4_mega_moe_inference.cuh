@@ -388,7 +388,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr bool kUseSentinel = kCanUseSentinel and kFastDispatchMode != 0 and not kUseInKernelCombine;
     // Keep the tail CTAs dedicated to sending. The remaining dispatch warps stride over
     // all received tokens, including when a peer has a much larger batch.
-    constexpr uint32_t kSendSMs = kFastDispatchMode == 1 ? 1 : kNumRanks;
+    // One CTA can publish a compact histogram in two rounds. Avoid having
+    // every rank's sender reread the same routes for these larger batches.
+    constexpr bool kCompactHistogram = kNumExperts <= 2 * kNumDispatchThreads;
+    constexpr uint32_t kSendSMs = kFastDispatchMode == 1 or kCompactHistogram ? 1 : kNumRanks;
     constexpr bool kDecode = kUseSentinel and kDropTrailingBarrier and kNumSMs > kSendSMs + 1;
     constexpr uint32_t kNumPullSMs = kDecode ? kNumSMs - kSendSMs : kNumSMs;
     constexpr uint64_t kNormalCountTag = 1ull << 32;
@@ -626,6 +629,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     // the input while they count, then joins them before any peer sees a count.
     if constexpr (kDecode) {
         cudaGridDependencySynchronize();
+        // Register each CTA pair while the dispatch warps are still publishing
+        // routes. Use a warp outside both the histogram and its fence.
+        if constexpr (kNumLocalityDomains > 1) {
+            if (is_leader_cta and thread_idx == kNumDispatchThreads + 32)
+                ptx::red_add(workspace.get_sched_cluster_count_ptr() + sm_locality_domains[ptx::get_sm_idx()], 1u);
+        }
         workspace.dispatch_parity = workspace.signals->dispatch_parity & 1u;
         const uint32_t part = kNumSMs - sm_idx - 1;
         if (part < kSendSMs) {
@@ -927,7 +936,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         }
 
         // Count the launched CTA pairs per locality domain, which the scheduler reads to size its L1 warmup
-        if constexpr (kNumLocalityDomains > 1) {
+        if constexpr (not kDecode and kNumLocalityDomains > 1) {
             if (is_leader_cta and thread_idx == 0)
                 ptx::red_add(workspace.get_sched_cluster_count_ptr() + sm_locality_domains[ptx::get_sm_idx()], 1u);
         }
@@ -1762,6 +1771,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             }
 
             L2KBlockDependency l2_k_block_dependency(workspace.get_l2_full_mask_ptr(ring_block_idx), pool_block_idx / kNumRingBlocks);
+            // Issue activation loads in pairs on decode. Each stage still waits
+            // on its own FC1 dependency and on the consumer's empty barrier.
+            #pragma unroll (kDecode ? 2 : 1)
             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
                 if (task_info.block_phase == sched::BlockPhase::Linear2) {
                     l2_k_block_dependency.wait(k_block_idx);

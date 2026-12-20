@@ -349,13 +349,13 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
     // Start with 64 rows for decode to avoid splitting hot experts over
     // several M blocks. At most two expected tokens use 16 rows.
     int block_m = num_expected_tokens <= 2 ? 16 : 64;
-    // On SM107 a 32-row tile cuts activation traffic for sparse FP8 x FP4
-    // decode. Leave room for hot experts and keep the 64-row tile above ten
-    // expected rows. Use the same choice for shared scale layout queries.
+    // SM107 FP8 x FP4 decode benefits from smaller activation tiles. Allow
+    // extra rows for routing skew before an expert needs a second weight load.
+    // Use the same choice for shared scale layout queries.
     if (mma_kind == MmaKind::MXFP8FP4 and num_ranks > 1 and num_ranks <= 16 and num_topk <= 16 and
-        num_tokens <= layout::kMaxFastDispatchTokens and num_expected_tokens > 2 and num_expected_tokens <= 10 and
+        num_tokens <= layout::kMaxFastDispatchTokens and num_expected_tokens > 2 and num_expected_tokens <= 16 and
         get_sm10x_arch() == SM10xArch::SM107)
-        block_m = 32;
+        block_m = num_expected_tokens <= 4 ? 16 : 32;
     if (num_expected_tokens > 24) {
         int num_blocks = static_cast<int>(std::ceil(num_covered_tokens / 240));
         if (num_blocks == 1 and num_covered_tokens > 192 and num_experts / num_ranks < 14)
