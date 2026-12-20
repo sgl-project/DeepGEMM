@@ -326,7 +326,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
     // Thread indices
     const bool is_leader_cta = cute::block_rank_in_cluster() == 0;
-    const uint32_t sm_idx = blockIdx.x;
     const uint32_t thread_idx = threadIdx.x;
     const uint32_t warp_idx = cutlass::canonical_warp_idx_sync();
     const uint32_t lane_idx = ptx::get_lane_idx();
@@ -393,6 +392,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr bool kCompactHistogram = kNumExperts <= 2 * kNumDispatchThreads;
     constexpr uint32_t kSendSMs = kFastDispatchMode == 1 or kCompactHistogram ? 1 : kNumRanks;
     constexpr bool kDecode = kUseSentinel and kDropTrailingBarrier and kNumSMs > kSendSMs + 1;
+    // Map the single sender to block zero on small decode batches. Only
+    // logical dispatch and combine indices change, never the cluster ranks.
+    const uint32_t sm_idx = kDecode and kFastDispatchMode == 1 ? kNumSMs - 1 - blockIdx.x : blockIdx.x;
     constexpr uint32_t kNumPullSMs = kDecode ? kNumSMs - kSendSMs : kNumSMs;
     constexpr uint64_t kNormalCountTag = 1ull << 32;
     constexpr uint64_t kSentinelCountTag = 2ull << 32;
@@ -898,6 +900,23 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     // squares, so that weight must be identical on every rank.
     constexpr bool kFusedPostNormPartials = kWithPostExpertNorm and not kPostNormInCombine and
         (not kUseFp8Combine or kPostNormPerExpertWeight);
+
+    // Decode has no shared experts. Select FC1 or FC2 outside the TMA loops
+    // so each has a fixed K trip count and tensor maps. Keep the general
+    // path dynamic and consume exactly one scheduler entry per task.
+    const auto for_each_tma_task = [&](auto&& issue) {
+        task_info_t task;
+        while (scheduler.get_next_task(task)) {
+            if constexpr (kDecode) {
+                if (task.block_phase == sched::BlockPhase::Linear1)
+                    issue(task, sched::BlockPhase::Linear1, L1_SHAPE_K, L1_SHAPE_N);
+                else
+                    issue(task, sched::BlockPhase::Linear2, L2_SHAPE_K, L2_SHAPE_N);
+            } else {
+                issue(task, task.block_phase, task.shape_k, task.shape_n);
+            }
+        }
+    };
 
     // Different warp roles
     if (warp_idx < kNumDispatchWarps) {
@@ -1731,26 +1750,25 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
         // GEMM TMA load warp for tokens with SFA
-        task_info_t task_info;
-        while (scheduler.get_next_task(task_info)) {
-            auto tensor_map_a_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_acts :
-                                    task_info.block_phase == sched::BlockPhase::Linear2 ? &tensor_map_l2_acts :
-                                    task_info.block_phase == sched::BlockPhase::SharedLinear1 ? &tensor_map_shared_l1_acts :
-                                  /*task_info.block_phase == sched::BlockPhase::SharedLinear2*/ &tensor_map_shared_l2_acts;
+        for_each_tma_task([&](const task_info_t& task_info, sched::BlockPhase block_phase, uint32_t shape_k, uint32_t /*shape_n*/) {
+            auto tensor_map_a_ptr = block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_acts :
+                                    block_phase == sched::BlockPhase::Linear2 ? &tensor_map_l2_acts :
+                                    block_phase == sched::BlockPhase::SharedLinear1 ? &tensor_map_shared_l1_acts :
+                                  /*block_phase == sched::BlockPhase::SharedLinear2*/ &tensor_map_shared_l2_acts;
             // Routed blocks load only their valid (UMMA-aligned) rows
             // NOTES: shared blocks keep full-row loads; add their maps if shared experts show up in decode
             const uint32_t num_tma_rows = task_info.get_umma_aligned_valid_m() / 2;
             const bool is_partial_load = not task_info.is_shared() and num_tma_rows < LOAD_BLOCK_M;
             if (is_partial_load) {
-                tensor_map_a_ptr = &partial_act_maps.maps[static_cast<uint32_t>(task_info.block_phase) - 1]
+                tensor_map_a_ptr = &partial_act_maps.maps[static_cast<uint32_t>(block_phase) - 1]
                     [num_tma_rows / layout::MegaMoEPartialActMaps::kRowStep - 1];
             }
-            const auto tensor_map_sfa_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_acts_sf :
-                                            task_info.block_phase == sched::BlockPhase::Linear2 ? &tensor_map_l2_acts_sf :
-                                            task_info.block_phase == sched::BlockPhase::SharedLinear1 ? &tensor_map_shared_l1_acts_sf :
-                                          /*task_info.block_phase == sched::BlockPhase::SharedLinear2*/ &tensor_map_shared_l2_acts_sf;
+            const auto tensor_map_sfa_ptr = block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_acts_sf :
+                                            block_phase == sched::BlockPhase::Linear2 ? &tensor_map_l2_acts_sf :
+                                            block_phase == sched::BlockPhase::SharedLinear1 ? &tensor_map_shared_l1_acts_sf :
+                                          /*block_phase == sched::BlockPhase::SharedLinear2*/ &tensor_map_shared_l2_acts_sf;
             const bool is_split_k = kSplitSharedK and task_info.is_shared();
-            const auto num_k_blocks = math::ceil_div(task_info.shape_k, is_split_k ? SHARED_BLOCK_K : BLOCK_K);
+            const auto num_k_blocks = math::ceil_div(shape_k, is_split_k ? SHARED_BLOCK_K : BLOCK_K);
 
             // Compute pool block offset for this expert
             const uint32_t pool_block_idx = task_info.pool_block_idx;
@@ -1758,12 +1776,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             const uint32_t block_idx = task_info.is_shared() ? pool_block_idx : ring_block_idx;
 
             // Wait the entire token arrival
-            if (task_info.block_phase == sched::BlockPhase::Linear1) {
+            if (block_phase == sched::BlockPhase::Linear1) {
                 const auto ptr = workspace.get_l1_full_count_ptr(block_idx);
                 const auto expected_arrivals = kWarpsPerPull * BLOCK_M * (pool_block_idx / kNumRingBlocks + 1);
                 while (ptx::ld_acq(ptr) != expected_arrivals);
                 asm volatile("fence.proxy.async.global;" ::: "memory");
-            } else if (task_info.block_phase == sched::BlockPhase::SharedLinear2) {
+            } else if (block_phase == sched::BlockPhase::SharedLinear2) {
                 const auto ptr = workspace.get_shared_l2_full_count_ptr(block_idx);
                 const auto num_expected_blocks = (SHARED_L2_SHAPE_K / BLOCK_N) * 2;
                 while (ptx::ld_acq(ptr) != num_expected_blocks);
@@ -1775,7 +1793,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             // on its own FC1 dependency and on the consumer's empty barrier.
             #pragma unroll (kDecode ? 2 : 1)
             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
-                if (task_info.block_phase == sched::BlockPhase::Linear2) {
+                if (block_phase == sched::BlockPhase::Linear2) {
                     l2_k_block_dependency.wait(k_block_idx);
                     // Blockwise-128 reuses one SF word across `kNumSFStagesPerLoad` K blocks, but its later
                     // bytes are produced by those blocks' L1 epilogue: wait for all of them or they are stale.
@@ -1832,25 +1850,22 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 }
                 __syncwarp();
             }
-        }
+        });
     } else if (warp_idx == kNumDispatchWarps + 1) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
         // GEMM TMA load warp for weights with SF
-        task_info_t task_info;
-        while (scheduler.get_next_task(task_info)) {
-            const auto tensor_map_b_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_weights :
-                                          task_info.block_phase == sched::BlockPhase::Linear2 ? &tensor_map_l2_weights :
-                                          task_info.block_phase == sched::BlockPhase::SharedLinear1 ? &tensor_map_shared_l1_weights :
-                                        /*task_info.block_phase == sched::BlockPhase::SharedLinear2*/ &tensor_map_shared_l2_weights;
-            const auto tensor_map_sfb_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_weights_sf :
-                                            task_info.block_phase == sched::BlockPhase::Linear2 ? &tensor_map_l2_weights_sf :
-                                            task_info.block_phase == sched::BlockPhase::SharedLinear1 ? &tensor_map_shared_l1_weights_sf :
-                                          /*task_info.block_phase == sched::BlockPhase::SharedLinear2*/ &tensor_map_shared_l2_weights_sf;
+        for_each_tma_task([&](const task_info_t& task_info, sched::BlockPhase block_phase, uint32_t shape_k, uint32_t shape_n) {
+            const auto tensor_map_b_ptr = block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_weights :
+                                          block_phase == sched::BlockPhase::Linear2 ? &tensor_map_l2_weights :
+                                          block_phase == sched::BlockPhase::SharedLinear1 ? &tensor_map_shared_l1_weights :
+                                        /*block_phase == sched::BlockPhase::SharedLinear2*/ &tensor_map_shared_l2_weights;
+            const auto tensor_map_sfb_ptr = block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_weights_sf :
+                                            block_phase == sched::BlockPhase::Linear2 ? &tensor_map_l2_weights_sf :
+                                            block_phase == sched::BlockPhase::SharedLinear1 ? &tensor_map_shared_l1_weights_sf :
+                                          /*block_phase == sched::BlockPhase::SharedLinear2*/ &tensor_map_shared_l2_weights_sf;
 
-            const auto shape_k = task_info.shape_k;
-            const auto shape_n = task_info.shape_n;
             const auto shape_sfb_k = math::ceil_div(shape_k, kSFChunkK);
             const auto n_block_idx = task_info.n_cluster_idx * 2 + (is_leader_cta ? 0u : 1u);
             const bool is_split_k = kSplitSharedK and task_info.is_shared();
@@ -1863,6 +1878,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             const bool reuse_weights_in_l2 = not task_info.is_shared() and task_info.num_m_blocks >= 2;
             const uint64_t weight_cache_hint = reuse_weights_in_l2 ? kWeightEvictLast : kWeightEvictFirst;
 
+            #pragma unroll 1
             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
                 // Wait consumer release
                 shared_storage.empty_barriers[stage_idx].wait(phase ^ 1);
@@ -1908,7 +1924,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     // Gate/up interleaved weights: L1 rows reordered into the `megamoe` SMEM order by the
                     // descriptor; L2 rows are plain. SFs are CUTLASS 128x4 atoms (TRT SMEM order).
                     const uint32_t expert_n_idx = task_info.local_expert_idx * shape_n + n_idx;
-                    const bool is_l1 = task_info.block_phase == sched::BlockPhase::Linear1;
+                    const bool is_l1 = block_phase == sched::BlockPhase::Linear1;
                     auto* full = reinterpret_cast<uint64_t*>(&shared_storage.full_barriers[stage_idx]);
                     if (is_l1) {
                         #pragma unroll
@@ -2022,7 +2038,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 }
                 __syncwarp();
             }
-        }
+        });
     } else if (warp_idx == kNumDispatchWarps + 2) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
