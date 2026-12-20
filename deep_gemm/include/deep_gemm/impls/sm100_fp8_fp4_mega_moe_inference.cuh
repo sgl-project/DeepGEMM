@@ -392,9 +392,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr bool kCompactHistogram = kNumExperts <= 2 * kNumDispatchThreads;
     constexpr uint32_t kSendSMs = kFastDispatchMode == 1 or kCompactHistogram ? 1 : kNumRanks;
     constexpr bool kDecode = kUseSentinel and kDropTrailingBarrier and kNumSMs > kSendSMs + 1;
-    // Map the single sender to block zero on small decode batches. Only
-    // logical dispatch and combine indices change, never the cluster ranks.
-    const uint32_t sm_idx = kDecode and kFastDispatchMode == 1 ? kNumSMs - 1 - blockIdx.x : blockIdx.x;
+    // Start the single sender at block zero for small batches and compact
+    // 64-row decode tiles. Cluster ranks still use the physical block index.
+    constexpr bool kCompactDecodeTile = kDecode and kSendSMs == 1 and BLOCK_M == 64 and kNumExpertsPerRank <= 16;
+    constexpr bool kSenderFirst = (kDecode and kFastDispatchMode == 1) or kCompactDecodeTile;
+    const uint32_t sm_idx = kSenderFirst ? kNumSMs - 1 - blockIdx.x : blockIdx.x;
     constexpr uint32_t kNumPullSMs = kDecode ? kNumSMs - kSendSMs : kNumSMs;
     // Every dispatch mode publishes each expert sum once per rank. Count
     // those arrivals independently of the grid size chosen by each peer.
