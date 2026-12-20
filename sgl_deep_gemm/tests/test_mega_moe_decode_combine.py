@@ -49,7 +49,7 @@ def check_decode_combine(hidden):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             launch(out, counts)
-        for step in range(8):
+        for step in range(10):
             x = torch.randn_like(ref)
             if step == 0:
                 x.zero_()
@@ -57,7 +57,16 @@ def check_decode_combine(hidden):
             buf.x[:capacity].copy_(q)
             buf.x_sf[:capacity].copy_(sf)
             ids = torch.rand(batch, experts, device='cuda').topk(topk, dim=-1).indices
-            if step == 6:
+            if step == 9:
+                # Exercise a completely empty task queue after a busy replay.
+                ids.fill_(-1)
+            elif step == 8:
+                # Force repeated pulls for the last expert after a partially filled
+                # first block, with different source counts on every rank.
+                ids.fill_(-1)
+                ids[:, -1] = local_experts - 1
+                ids[:rank, 0] = 0
+            elif step == 6:
                 # Exercise the largest one-based source index with just one live route per sender.
                 ids.fill_(-1)
                 if batch:

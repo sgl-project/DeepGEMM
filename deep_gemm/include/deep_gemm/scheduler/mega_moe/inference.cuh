@@ -612,6 +612,32 @@ struct MegaMoEScheduler {
                get_next_task_idx<kNumClusters>(task_count_ptr, sm_locality_domain_idx ^ 1, num_m_blocks, m_block_idx, local_n_cluster_idx, domain_idx);
     }
 
+    // One queue per locality domain, with all L1 tiles followed by all L2 tiles.
+    // When the pool fits, L1 never waits for L2 to free a ring slot. Each domain
+    // can therefore finish issuing its own L1 prefix independently. The L2
+    // activation loader still waits for the actual L1 writes from both domains.
+    CUTLASS_DEVICE task_info_t get_decode_task(const uint32_t& clusters) const {
+        constexpr uint32_t kLocalL1 = kNumL1Clusters / kNumLocalityDomains;
+        constexpr uint32_t kLocalL2 = kNumL2Clusters / kNumLocalityDomains;
+        uint32_t domain = sm_locality_domain_idx;
+        auto task = get_next_local_task_idx(workspace.get_l1_task_count_ptr(), domain);
+        // A restricted SM launch can leave one domain empty. Interleave both
+        // weight slices on the single populated queue in that case.
+        if (kNumLocalityDomains > 1 and clusters == kNumSMs / 2) {
+            domain = task % kNumLocalityDomains;
+            task /= kNumLocalityDomains;
+        }
+        const auto num_l1 = num_total_m_blocks * kLocalL1;
+        if (task < num_l1)
+            return create_task<kNumL1Clusters>(BlockPhase::Linear1, task / kLocalL1, task % kLocalL1,
+                                               domain, L1_SHAPE_N, L1_SHAPE_K);
+        task -= num_l1;
+        if (task < num_total_m_blocks * kLocalL2)
+            return create_task<kNumL2Clusters>(BlockPhase::Linear2, task / kLocalL2, task % kLocalL2,
+                                               domain, L2_SHAPE_N, L2_SHAPE_K);
+        return task_info_t(BlockPhase::None, 0, 0, 0, 0, 0, 0, 0, 0);
+    }
+
     CUTLASS_DEVICE task_info_t get_next_task() {
         uint32_t m_block_idx, local_n_cluster_idx, domain_idx;
         while (true) {
@@ -740,7 +766,9 @@ struct MegaMoEScheduler {
         // Wait dispatch's results
         const auto clusters = kDecode ? get_num_domain_clusters() : 0u;
         fetch_expert_recv_count();
-        init_l1_schedule(kDecode ? clusters : get_num_domain_clusters());
+        const bool use_decode_queue = kDecode and num_total_m_blocks <= kNumRingBlocks;
+        if (not use_decode_queue)
+            init_l1_schedule(kDecode ? clusters : get_num_domain_clusters());
 
         // Generate routed tasks. Keep the original wait -> claim -> publish ordering:
         // `get_next_task()` advances global task counters and must not run before the
@@ -748,7 +776,7 @@ struct MegaMoEScheduler {
         task_info_t task_info;
         do {
             task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
-            task_info = get_next_task();
+            task_info = use_decode_queue ? get_decode_task(clusters) : get_next_task();
             if (task_info.is_valid()) publish_task(task_info, lane_idx);
         } while (task_info.is_valid());
 

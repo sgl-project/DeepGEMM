@@ -346,9 +346,16 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
     // per expert and the smallest tile covering them: one block up to 192 rows, then blocks of up to 240 rows
     // (NVFP4 caps them at 192 rows). A single 240-row block per expert only pays off with many local experts
     // (about 14 or more blocks per rank).
-    // Decode-sized loads use 64 rows: real routing concentrates on a few hot experts, which smaller tiles split
-    // into several M blocks. At most 2 expected tokens keep 16, where 64 rows lose under any routing.
+    // Start with 64 rows for decode to avoid splitting hot experts over
+    // several M blocks. At most two expected tokens use 16 rows.
     int block_m = num_expected_tokens <= 2 ? 16 : 64;
+    // On SM107 a 32-row tile cuts activation traffic for sparse FP8 x FP4
+    // decode. Leave room for hot experts and keep the 64-row tile above ten
+    // expected rows. Use the same choice for shared scale layout queries.
+    if (mma_kind == MmaKind::MXFP8FP4 and num_ranks > 1 and num_ranks <= 16 and num_topk <= 16 and
+        num_tokens <= layout::kMaxFastDispatchTokens and num_expected_tokens > 2 and num_expected_tokens <= 10 and
+        get_sm10x_arch() == SM10xArch::SM107)
+        block_m = 32;
     if (num_expected_tokens > 24) {
         int num_blocks = static_cast<int>(std::ceil(num_covered_tokens / 240));
         if (num_blocks == 1 and num_covered_tokens > 192 and num_experts / num_ranks < 14)
@@ -564,10 +571,14 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         allow_in_kernel_combine and not use_in_kernel_combine and not has_shared and not use_fp8_combine and
         not with_post_expert_norm and num_ranks > 1 and num_ranks <= 16 and num_topk <= 16 and
         num_tokens <= layout::kMaxFastDispatchTokens;
-    // One warpgroup handles both 8-row stores on a 16-row tile. Keep the second
-    // warpgroup for larger batches, where combine needs more parallelism.
-    if (sm107_decode and not has_tile_override and block_m == 16 and num_tokens <= 16)
-        num_epilogue_threads = 128;
+    // Use one warpgroup for the two stores of a small tile. Larger batches
+    // keep both warpgroups for combine, with shorter stores on 32-row tiles.
+    if (sm107_decode and not has_tile_override and block_m <= 32) {
+        if (num_tokens <= 16)
+            num_epilogue_threads = 128;
+        else if (block_m == 32)
+            policy.store_block_m_l1 = policy.store_block_m_l2 = 8;
+    }
 
     // Opt-in: whole tokens of one pull chunk batch into one TMA transaction (not the SIMT pull, nor the one-shot full-pool pull).
     // A batch must not wait on its own unpublished tokens, so require the ring to cover the full pool.
