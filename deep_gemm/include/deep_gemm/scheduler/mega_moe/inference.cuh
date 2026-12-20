@@ -225,6 +225,8 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           bool kEnableLPTSwizzle = false,
           bool kL1Lead = false,
           bool kDecode = false,
+          // BF16 contributes once per SM. FP8 dispatch aggregates on the sender.
+          uint32_t kArrivalsPerRank = kNumSMs,
           uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExpertsPerRank, 32u),
           uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N,
           uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N,
@@ -370,7 +372,7 @@ struct MegaMoEScheduler {
                     const auto expert = i * 32 + lane_idx;
                     if (expert < kNumExpertsPerRank) {
                         const auto value = ptx::ld_volatile(workspace.get_expert_recv_count_sum_ptr(expert));
-                        waiting |= (value >> 32) != kNumSMs * kNumRanks;
+                        waiting |= (value >> 32) != kArrivalsPerRank * kNumRanks;
                         stored_num_tokens_per_expert[i] = static_cast<uint32_t>(value);
                     }
                 }
@@ -389,7 +391,7 @@ struct MegaMoEScheduler {
             if (expert_idx < kNumExpertsPerRank) {
                 do {
                     value = ptx::ld_volatile(workspace.get_expert_recv_count_sum_ptr(expert_idx));
-                } while (static_cast<uint32_t>(value >> 32) != kNumSMs * kNumRanks);
+                } while (static_cast<uint32_t>(value >> 32) != kArrivalsPerRank * kNumRanks);
             }
             raw_tokens[i] = static_cast<uint32_t>(value);
             stored_num_tokens_per_expert[i] = raw_tokens[i];

@@ -43,7 +43,8 @@ def check_decode_combine(hidden):
     # With eight routes and sixteen local experts, batches 8/9 and 32/33
     # straddle the two SM107 decode tile transitions. Mix tiles across ranks too.
     for batch in (1, 8, 9, 16, 17, 32, 33, 64, 33 if rank % 2 else 8,
-                  65 if rank % 2 else 4, 0 if rank % 2 else 64, 1 if rank % 2 else 64):
+                  65 if rank % 2 else 4, 0 if rank % 2 else 64, 1 if rank % 2 else 64,
+                  65 if rank % 2 else 1):
         out = torch.empty_like(ref[:batch])
         buf.topk_idx.fill_(-1)
         launch(out, counts)

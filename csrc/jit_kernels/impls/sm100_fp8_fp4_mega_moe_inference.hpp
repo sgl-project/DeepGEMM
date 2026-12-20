@@ -347,7 +347,7 @@ static void sm100_fp8_fp4_mega_moe(
     if (cumulative_local_expert_recv_stats.has_value())
         cumulative_local_expert_recv_stats_ptr = cumulative_local_expert_recv_stats->data_ptr<int>();
 
-    const auto num_sms = get_num_sms_for_mega_moe();
+    const auto num_sms = config.num_sms;
 
     // Compile
     const auto kernel = jit->compile("sm100_fp8_fp4_mega_moe", std::format(R"(

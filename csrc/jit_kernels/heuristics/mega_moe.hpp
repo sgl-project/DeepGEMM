@@ -54,7 +54,8 @@ struct MegaMoEConfig {
     // Pipeline stages and shared memory
     int num_stages, smem_size;
 
-    // Thread layout
+    // Launch geometry
+    int num_sms;
     int num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads;
 
     // Dispatch pull config
@@ -88,6 +89,7 @@ struct MegaMoEConfig {
            << ", num_sf_ring_tokens=" << config.num_sf_ring_tokens
            << ", swizzle_acts_mode=" << config.swizzle_acts_mode << ", swizzle_weights_mode=" << config.swizzle_weights_mode
            << ", num_stages=" << config.num_stages << ", smem_size=" << config.smem_size
+           << ", num_sms=" << config.num_sms
            << ", num_dispatch_threads=" << config.num_dispatch_threads
            << ", num_non_epilogue_threads=" << config.num_non_epilogue_threads
            << ", num_epilogue_threads=" << config.num_epilogue_threads
@@ -632,6 +634,14 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
             ? ((num_tokens <= (num_dispatch_threads / 32) * (32 / num_topk)) ? 1 : 2)
             : 0;
 
+    // A single wide decode row has little work per expert. On full SM107
+    // EP8 grids, fewer CTA pairs reduce polling and queue contention.
+    int num_sms = get_num_sms_for_mega_moe();
+    if (sm107_decode and not has_tile_override and num_ranks == 8 and
+        num_sms == 212 and num_sms == jit->device.get_num_sms() and
+        num_tokens == 1 and block_m == 16 and hidden >= 7168)
+        num_sms = 194;
+
     const auto config = MegaMoEConfig {
         block_m, block_n, block_k,
         load_block_m, load_block_n, store_block_m_l1, store_block_m_l2,
@@ -639,7 +649,7 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         num_ring_tokens, is_mma_with_sf(mma_kind) ? num_sf_ring_tokens : 0,
         swizzle_acts_mode, swizzle_weights_mode,
         num_stages, smem_size,
-        num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads,
+        num_sms, num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads,
         num_bytes_per_pull, num_pull_tokens,
         policy.mainloop, policy.use_simt_pull, use_l1_lead,
         use_async_l2_release, fast_dispatch_mode, use_in_kernel_combine

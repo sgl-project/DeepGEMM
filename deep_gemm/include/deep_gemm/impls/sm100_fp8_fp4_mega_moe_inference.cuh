@@ -396,6 +396,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     // logical dispatch and combine indices change, never the cluster ranks.
     const uint32_t sm_idx = kDecode and kFastDispatchMode == 1 ? kNumSMs - 1 - blockIdx.x : blockIdx.x;
     constexpr uint32_t kNumPullSMs = kDecode ? kNumSMs - kSendSMs : kNumSMs;
+    // Every dispatch mode publishes each expert sum once per rank. Count
+    // those arrivals independently of the grid size chosen by each peer.
+    constexpr uint64_t kRankArrival = 1ull << 32;
     constexpr uint64_t kNormalCountTag = 1ull << 32;
     constexpr uint64_t kSentinelCountTag = 2ull << 32;
     constexpr uint64_t kCountTag = kUseSentinel ? kSentinelCountTag : kNormalCountTag;
@@ -717,7 +720,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         if constexpr (kIndicesFirst)
                             send_count();
                         ptx::red_add_relaxed_sys(sym_buffer.map(workspace.get_expert_recv_count_sum_ptr(local_e), rank),
-                                                (static_cast<uint64_t>(kNumSMs) << 32) | n);
+                                                kRankArrival | n);
                         if constexpr (not kIndicesFirst)
                             send_count();
                     }
@@ -811,7 +814,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         kNumSharedExperts,
         /*kEnableLPTSwizzle=*/not kDecode and not kHasShared and not kUseL1Lead,
         /*kL1Lead=*/kUseL1Lead,
-        /*kDecode=*/kDecode>(
+        /*kDecode=*/kDecode,
+        /*kArrivalsPerRank=*/1>(
             workspace,
             shared_storage.task_info_full_barriers,
             shared_storage.task_info_empty_barriers,
@@ -819,13 +823,20 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     );
 
     // MMA pipeline and TMA phases
-    uint32_t stage_idx = 0, phase = 0;
+    uint32_t stage_idx = 0, phase = 0, sequence = 0;
     auto advance_pipeline = [&](uint32_t& k_block_idx) {
         ++ k_block_idx;
 
-        // Flip phases only if reach the next first stage
-        stage_idx = stage_idx == kNumStages - 1 ? 0 : stage_idx + 1;
-        phase ^= stage_idx == 0;
+        if constexpr (kDecode and kFastDispatchMode == 2 and kNumExpertsPerRank <= 16) {
+            // Derive both indices from one counter so the phase update
+            // does not depend on the previous stage comparison.
+            ++ sequence;
+            stage_idx = sequence % kNumStages;
+            phase = sequence / kNumStages & 1u;
+        } else {
+            stage_idx = stage_idx == kNumStages - 1 ? 0 : stage_idx + 1;
+            phase ^= stage_idx == 0;
+        }
     };
 
     // Epilogue barrier indices
@@ -1032,7 +1043,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             kCountTag | count);
                         ptx::red_add_relaxed_sys(
                             sym_buffer.map(workspace.get_expert_recv_count_sum_ptr(local_e), dst_rank),
-                            (static_cast<uint64_t>(kNumSMs) << 32) | count);
+                            kRankArrival | count);
                     }
                 }
             }
@@ -1082,7 +1093,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             kCountTag | count);
                         ptx::red_add_relaxed_sys(
                             sym_buffer.map(workspace.get_expert_recv_count_sum_ptr(local_e), dst_rank),
-                            (static_cast<uint64_t>(kNumSMs) << 32) | count);
+                            kRankArrival | count);
                     }
                 }
                 if constexpr (kNumRanks > kNumSMs) {
@@ -1155,10 +1166,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         kNormalCountTag | count);
                 });
                 for_each_expert([&](const uint32_t& i, const uint32_t& dst_rank_idx, const uint32_t& dst_local_expert_idx, const uint32_t& count) {
-                    // The receiver waits for `kNumSMs` per rank in the upper half
                     ptx::red_add_relaxed_sys(
                         sym_buffer.map(workspace.get_expert_recv_count_sum_ptr(dst_local_expert_idx), dst_rank_idx),
-                        (static_cast<uint64_t>(kNumSMs) << 32) | count);
+                        kRankArrival | count);
                 });
             }
             __syncwarp();
