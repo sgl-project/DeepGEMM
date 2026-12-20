@@ -726,6 +726,15 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     send_indices();
             }
         }
+
+        // Warm the local input while senders publish the route counts. Each CTA
+        // prefetches up to 4 KiB for the subsequent peer reads.
+        if (warp_idx == kNumDispatchWarps + kNumMMANonEpilogueWarps) {
+            const auto input = buffer.input_token_buffer.get_data_buffer(0).get_base_ptr<uint4>();
+            const uint32_t line = blockIdx.x * 32 + lane_idx;
+            if (line < num_tokens * (kNumHiddenTokenBytes / 128))
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(input + line * 8) : "memory");
+        }
     }
 
     // A cluster sync is essential for 2CTA tensor memory allocation
@@ -916,6 +925,23 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 issue(task, task.block_phase, task.shape_k, task.shape_n);
             }
         }
+    };
+
+    // A peer can be using the general path even when this rank uses sentinel combine.
+    // Read its protocol before the grid arrival lets another CTA reset the count.
+    const auto needs_combine_signal = [&](uint32_t peer) {
+        if (sm_idx != 0 or peer >= kNumRanks)
+            return false;
+        if constexpr (kCanUseSentinel) {
+            const auto ptr = workspace.get_expert_recv_count_ptr(peer, 0);
+            uint64_t value;
+            while (((value = ptx::ld_volatile(ptr)) >> 32) == 0);
+            return value < kSentinelCountTag;
+        }
+        return true;
+    };
+    const auto signal_peer = [&](uint32_t peer) {
+        ptx::red_add_rel_sys(sym_buffer.map(workspace.get_combine_ready_count_ptr(sym_buffer.rank_idx), peer), uint64_t(1));
     };
 
     // Different warp roles
@@ -1485,8 +1511,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     current_rank_in_expert_idx);
                 uint4 pulled[kNumPullUint4PerLane];
                 #pragma unroll
-                for (uint32_t j = 0; j < kNumPullUint4PerLane; ++ j)
-                    pulled[j] = __ldcs(reinterpret_cast<const uint4*>(src_base_ptr) + data_offset + j * 32);
+                for (uint32_t j = 0; j < kNumPullUint4PerLane; ++ j) {
+                    const auto ptr = reinterpret_cast<const uint4*>(src_base_ptr) + data_offset + j * 32;
+                    pulled[j] = kDecode ? __ldcg(ptr) : __ldcs(ptr);
+                }
                 uint32_t pulled_sf[kNumSFUint32PerLane];
                 #pragma unroll
                 for (uint32_t i = 0; i < kNumSFUint32PerLane; ++ i) {
@@ -1655,18 +1683,77 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             __syncwarp();
         }
 
-        // Clean workspace for the next usage, and also do cumulative stats
-        // NOTES: it is overlapped with combine reduction epilogue
-        ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
-
+        // Every CTA hands off its FC2 stores to dispatch. Decode epilogues can
+        // start polling individual slots as soon as they arrive at this barrier.
         DG_STATIC_ASSERT(kNumSMs > 1, "Invalid SM count");
-        if (sm_idx == 0) {
-            // SM 0: clear expert send count and schedule task counters
-            if constexpr (not kDecode) {
-                #pragma unroll
-                for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads)
-                    *workspace.get_expert_send_count_ptr(i) = 0;
+        const bool notify_peer = kDecode and needs_combine_signal(thread_idx);
+        ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+        if constexpr (kDecode) {
+            // CTA 0 resets the scheduler and ring. Use a few more CTAs to clear
+            // source indices, with 4 lanes per (expert, rank) instead of a warp.
+            constexpr uint32_t kLanesPerPair = 4;
+            constexpr uint32_t kPairsPerCTA = kNumDispatchThreads / kLanesPerPair;
+            constexpr uint32_t kCleanCTAs = math::constexpr_min(
+                kNumSMs - 1u, math::constexpr_ceil_div(kNumExperts, kPairsPerCTA));
+            if (sm_idx <= kCleanCTAs) {
+                // The local barrier above covers the producers. Only dispatch needs the acquire below.
+                comm::grid_sync<kNumSMs, kEpilogueGridSyncIndex>(workspace, sm_idx, thread_idx, []() {});
+                ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+            } else if (thread_idx == 0) {
+                ptx::red_add_rel(workspace.get_grid_sync_count_ptr<kEpilogueGridSyncIndex>(), 1u);
             }
+            if (notify_peer)
+                signal_peer(thread_idx);
+
+            if (sm_idx == 0) {
+                if (thread_idx < kNumDeviceLocalityDomains) {
+                    workspace.get_l1_task_count_ptr()[thread_idx] = 0;
+                    workspace.get_l2_task_count_ptr()[thread_idx] = 0;
+                    workspace.get_sched_cluster_count_ptr()[thread_idx] = 0;
+                }
+                for (uint32_t i = thread_idx; i < kNumExpertsPerRank; i += kNumDispatchThreads)
+                    *workspace.get_expert_recv_count_sum_ptr(i) = 0;
+                // Decode counts are in physical order and SM 0 always participates in pull.
+                if (warp_idx == 0 and cumulative_local_expert_recv_stats != nullptr) {
+                    #pragma unroll
+                    for (uint32_t i = 0; i < math::constexpr_ceil_div(kNumExpertsPerRank, 32u); ++ i) {
+                        const uint32_t expert = i * 32 + lane_idx;
+                        if (expert < kNumExpertsPerRank)
+                            ptx::red_add(cumulative_local_expert_recv_stats + expert,
+                                         static_cast<int>(scheduler.stored_num_tokens_per_expert[i]));
+                    }
+                }
+                const auto blocks = scheduler.get_num_total_pool_blocks();
+                for (uint32_t i = thread_idx; i < blocks and i < kNumRingBlocks; i += kNumDispatchThreads) {
+                    *workspace.get_l1_full_count_ptr(i) = 0;
+                    *workspace.get_l1_empty_count_ptr(i) = 0;
+                    *workspace.get_l2_full_mask_ptr(i) = 0;
+                    *workspace.get_l2_empty_count_ptr(i) = 0;
+                }
+            } else if (sm_idx <= kCleanCTAs) {
+                constexpr uint32_t kLaneMask = 0xffffffffu >> (32 - kLanesPerPair);
+                const uint32_t group_mask = kLaneMask << (lane_idx / kLanesPerPair * kLanesPerPair);
+                for (uint32_t i = (sm_idx - 1) * kPairsPerCTA + thread_idx / kLanesPerPair;
+                     i < kNumExperts; i += kCleanCTAs * kPairsPerCTA) {
+                    const auto rank = i % kNumRanks, expert = i / kNumRanks;
+                    const auto ptr = workspace.get_expert_recv_count_ptr(rank, expert);
+                    uint64_t count;
+                    while (((count = ptx::ld_volatile(ptr)) >> 32) == 0);
+                    // Singleton indices carried by the count never touched the source array.
+                    if ((count >> 34) == 0) {
+                        for (uint32_t j = lane_idx % kLanesPerPair; j < static_cast<uint32_t>(count); j += kLanesPerPair)
+                            *workspace.get_src_token_topk_idx_ptr(expert, rank, j) = 0;
+                    }
+                    __syncwarp(group_mask);
+                    if (lane_idx % kLanesPerPair == 0)
+                        *ptr = 0;
+                }
+            }
+        } else if (sm_idx == 0) {
+            // SM 0: clear expert send count and schedule task counters
+            #pragma unroll
+            for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads)
+                *workspace.get_expert_send_count_ptr(i) = 0;
             if (warp_idx == 0 and cute::elect_one_sync()) {
                 #pragma unroll
                 for (uint32_t i = 0; i < kNumDeviceLocalityDomains; ++ i) {
@@ -1676,10 +1763,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 }
             }
             __syncwarp();
-            if constexpr (not kDecode) {
-                for (uint32_t i = thread_idx; i < workspace.num_shared_l2_pool_blocks; i += kNumDispatchThreads)
-                    *workspace.get_shared_l2_full_count_ptr(i) = 0;
-            }
+            for (uint32_t i = thread_idx; i < workspace.num_shared_l2_pool_blocks; i += kNumDispatchThreads)
+                *workspace.get_shared_l2_full_count_ptr(i) = 0;
             __syncwarp();
         } else {
             // Other SMs: clean blocks (walk LPT-sorted slots -> physical expert IDs)
@@ -3361,34 +3446,24 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         }
         DG_STATIC_ASSERT(kNumRanks <= kNumEpilogueThreads, "Insufficient threads for combine readiness");
 
-        // Read the peer's protocol before the grid sync lets other CTAs clear the counts.
-        // The per-rank word may arrive after the sum, even for an expert with no tokens.
-        bool notify_peer = sm_idx == 0 and epilogue_thread_idx < kNumRanks;
-        if constexpr (kCanUseSentinel) {
-            if (notify_peer) {
-                const auto ptr = workspace.get_expert_recv_count_ptr(epilogue_thread_idx, 0);
-                uint64_t value;
-                while (((value = ptx::ld_volatile(ptr)) >> 32) == 0);
-                notify_peer = value < kSentinelCountTag;
-            }
+        if constexpr (kDecode) {
+            ptx::arrive_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+        } else {
+            const bool notify_peer = needs_combine_signal(epilogue_thread_idx);
+            comm::grid_sync<kNumSMs, kEpilogueGridSyncIndex>(
+                workspace, sm_idx, epilogue_thread_idx,
+                [&]() { ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx); }
+            );
+            if (notify_peer)
+                signal_peer(epilogue_thread_idx);
+
+            // Post norm: wait for this thread's weight copies; the barrier below makes them visible to the other warps
+            if constexpr (kPostNormInCombine and kPostNormHasWeight)
+                asm volatile("cp.async.wait_all;" ::: "memory");
+
+            // Barrier with dispatch warps, so that they can do clean workspace
+            ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
         }
-
-        // All local L2 writes are done after this grid sync
-        comm::grid_sync<kNumSMs, kEpilogueGridSyncIndex>(
-            workspace, sm_idx, epilogue_thread_idx,
-            [&]() { ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx); }
-        );
-
-        // Notify remote ranks; ordered before the cleanup barrier by the dispatch/epilogue sync below
-        if (notify_peer)
-            ptx::red_add_rel_sys(sym_buffer.map(workspace.get_combine_ready_count_ptr(sym_buffer.rank_idx), epilogue_thread_idx), uint64_t(1));
-
-        // Post norm: wait for this thread's weight copies; the barrier below makes them visible to the other warps
-        if constexpr (kPostNormInCombine and kPostNormHasWeight)
-            asm volatile("cp.async.wait_all;" ::: "memory");
-
-        // Barrier with dispatch warps, so that they can do clean workspace
-        ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
         if constexpr (kUseInKernelCombine) {
             const uint32_t total_u4 = num_tokens * (kHidden / 8u);
