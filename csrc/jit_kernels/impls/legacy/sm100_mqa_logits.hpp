@@ -320,18 +320,23 @@ static void sm100_paged_mqa_logits(const torch::Tensor& q,
                                    const int& split_kv,
                                    const int& splits_per_chunk,
                                    const bool& is_mx_sf,
-                                   const at::ScalarType& qk_dtype) {
+                                   const at::ScalarType& qk_dtype,
+                                   const bool& allow_wide_q) {
     const bool is_fp4 = qk_dtype == kPackedFP4;
 
     const int num_specialized_threads = 128;
     const int num_math_threads = 2 * 128;
     DG_HOST_ASSERT(split_kv == 256 and logits_stride % split_kv == 0);
 
-    const int num_q_stages = 3;
-    // Match contiguous-KV pipeline depth.
-    const int num_kv_stages = is_fp4 ? 10 : 5;
     DG_HOST_ASSERT(num_heads > 0 and num_heads <= 128 and num_heads % 4 == 0);
-    const int block_q = 128 / num_heads;
+    // One request per Q block when its tokens fill a 256-wide UMMA, so each KV split is loaded once
+    const bool wide_q = not is_mx_sf and not is_varlen and num_heads >= 32 and tokens_per_request * num_heads == 256 and
+        logits_dtype == torch::kFloat and weights.scalar_type() == torch::kFloat and allow_wide_q;
+    const int block_q = wide_q ? tokens_per_request : 128 / num_heads;
+    const int num_q_stages = wide_q ? 2 : 3;
+    // Match contiguous-KV pipeline depth.
+    const int num_kv_stages = is_fp4 ? 10 : (wide_q ? 4 : 5);
+    const int num_tmem_stages = math::align(block_q * num_heads, 8) * 3 <= 512 ? 3 : 2;
 
     // MX SF formats consume `sf_q`; FP8 fills that descriptor slot with KV scales
     CUtensorMap tensor_map_q, tensor_map_sf_q, tensor_map_kv, tensor_map_sf_kv;
@@ -370,7 +375,7 @@ static void sm100_paged_mqa_logits(const torch::Tensor& q,
 
     const int smem_size = get_mqa_logits_smem_size(
         num_heads, head_dim, is_mx_sf, qk_dtype, weights.scalar_type(),
-        block_q, split_kv, num_q_stages, num_kv_stages, 3);
+        block_q, split_kv, num_q_stages, num_kv_stages, num_tmem_stages);
     DG_HOST_ASSERT(smem_size <= SM100ArchSpec::smem_capacity);
 
     // Compile
@@ -380,7 +385,7 @@ static void sm100_paged_mqa_logits(const torch::Tensor& q,
 using namespace deep_gemm::legacy;
 
 static_assert(sizeof(layout::MQALogitsSharedStorage<
-    {}, {}, {}, {}, {}, {}, {}, 3, {}, {}
+    {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
 >) == {}, "Incorrect MQA logits shared-memory size");
 
 static void __instantiate_kernel() {{
@@ -391,12 +396,13 @@ static void __instantiate_kernel() {{
         {}, {},
         {}, {},
         {}, {},
-        {}, {}, {}
+        {}, {}, {},
+        {}, {}
     >);
 }};
 )",
     num_heads, head_dim, is_mx_sf ? "true" : "false",
-    block_q, split_kv, num_q_stages, num_kv_stages,
+    block_q, split_kv, num_q_stages, num_kv_stages, num_tmem_stages,
     qk_dtype == kPackedFP4 ? "cutlass::float_e2m1_t" : "cutlass::float_e4m3_t",
     weights.scalar_type() == torch::kBFloat16 ? "__nv_bfloat16" : "float",
     smem_size,
@@ -409,7 +415,8 @@ static void __instantiate_kernel() {{
     num_specialized_threads, num_math_threads,
     qk_dtype == kPackedFP4 ? "cutlass::float_e2m1_t" : "cutlass::float_e4m3_t",
     to_string(logits_dtype),
-    weights.scalar_type() == torch::kBFloat16 ? "__nv_bfloat16" : "float"));
+    weights.scalar_type() == torch::kBFloat16 ? "__nv_bfloat16" : "float",
+    num_math_threads / 128, block_q));
 
     // Launch
     jit->launch(
