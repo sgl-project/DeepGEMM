@@ -107,7 +107,8 @@ static torch::Tensor probe(const torch::Tensor& buf) {
     for (int d = 0; d < buf.size(0); ++ d)
         sm100_locality_domain_probe_chase(buf[d], latency[d]);
     DG_HOST_ASSERT(latency.gt(0).all().item<bool>());
-    return std::get<0>(latency.to(torch::kFloat).median(-1));
+    const auto sorted = std::get<0>(latency.to(torch::kFloat).sort(-1));
+    return sorted.select(-1, (sorted.size(-1) - 1) / 2);
 }
 
 // Make an attempt
