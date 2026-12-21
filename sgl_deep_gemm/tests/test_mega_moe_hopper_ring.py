@@ -39,7 +39,7 @@ AUTO_LAG_MIN_TOKENS = 1024
 CALL_WAVE_MAX_TOKENS = 256
 TOKEN_ALIGNMENT = 128
 # the host assertions the two rejections must come from (csrc/apis/sm90_mega.hpp: the sizer, the launch)
-SHAPE_ASSERTION = "hidden % 512 == 0 and intermediate_hidden % 256 == 0"
+SHAPE_ASSERTION = "hidden % 512 == 0 and intermediate_hidden % 128 == 0"
 BOUND_ASSERTION = "num_tokens_bound <= num_max_tokens_per_rank"
 
 
@@ -54,8 +54,9 @@ def _shapes(num_ranks):
     out.append(("ring.h1024.topk6.t5120", dict(hidden=1024, intermediate_hidden=1024, num_experts=8 * num_ranks, num_topk=6, num_tokens=5120)))
     # 64-token launches on a 65536-token capacity: more token stripes than the combine keeps bits for
     out.append(("ring.h1024.cap65536", dict(hidden=1024, intermediate_hidden=1024, num_experts=8 * num_ranks, num_topk=2, num_tokens=64, cap=65536)))
-    # intermediate_hidden % 256 != 0: no 256-wide tile divides the L1 output into an even number of N blocks, so the buffer is refused
-    out.append(("ring.h1024.ih384.reject", dict(hidden=1024, intermediate_hidden=384, num_experts=8 * num_ranks, num_topk=2, num_tokens=64,
+    # Three complete L1 tiles are valid with one CTA. A partial tile is still invalid.
+    out.append(("ring.h1024.ih384", dict(hidden=1024, intermediate_hidden=384, num_experts=8 * num_ranks, num_topk=2, num_tokens=64)))
+    out.append(("ring.h1024.ih448.reject", dict(hidden=1024, intermediate_hidden=448, num_experts=8 * num_ranks, num_topk=2, num_tokens=64,
                                                 reject=True)))
     # the two-rank shapes come last (see test()): the sub-group's buffers must not be followed by buffers of the full group
     # two ranks, 8 local experts: the sizer asks for a 12800-token lag ring, the full pool is 9216 tokens -> clamped to the pool
