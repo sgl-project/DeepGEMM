@@ -633,7 +633,7 @@ void dg_fp8_fp4_mega_moe(const Tensor& y, const Tensor& l1_weights, const Tensor
                          const OptTensor& rms_weights, std::optional<double> rms_eps,
                          double rms_weight_offset, const OptTensor& residual,
                          const OptTensor& extra_residual, const OptTensor& residual_out,
-                         const OptTensor& y_sf) {
+                         const OptTensor& y_sf, int64_t relu2_scale_mech) {
     DG_HOST_ASSERT(shared_l1_weights.has_value() == shared_l1_weights_sf.has_value());
     DG_HOST_ASSERT(shared_l2_weights.has_value() == shared_l2_weights_sf.has_value());
     const auto shared_l1 = shared_l1_weights.has_value()
@@ -651,7 +651,7 @@ void dg_fp8_fp4_mega_moe(const Tensor& y, const Tensor& l1_weights, const Tensor
         post_expert_norm, post_expert_norm_weight, static_cast<float>(post_expert_norm_eps),
         post_expert_norm_weight_first, weight_layout, global_num_tokens, broadcast_y,
         rms_weights, to_optional_float(rms_eps), static_cast<float>(rms_weight_offset),
-        residual, extra_residual, residual_out, y_sf);
+        residual, extra_residual, residual_out, y_sf, static_cast<int>(relu2_scale_mech));
 }
 
 void dg_bf16_mega_moe(const Tensor& y, const Tensor& l1_weights, const Tensor& l2_weights,
@@ -965,7 +965,7 @@ TORCH_LIBRARY(deep_gemm, m) {
           "bool post_expert_norm_weight_first, str weight_layout, "
           "int? global_num_tokens, bool broadcast_y, Tensor? rms_weights, float? rms_eps, "
           "float rms_weight_offset, Tensor? residual, Tensor? extra_residual, "
-          "Tensor(d!)? residual_out, Tensor(e!)? y_sf) -> ()");
+          "Tensor(d!)? residual_out, Tensor(e!)? y_sf, int relu2_scale_mech=0) -> ()");
     m.def("bf16_mega_moe(Tensor(a!) y, Tensor l1_weights, Tensor l2_weights, Tensor? shared_l1_weights, "
           "Tensor? shared_l2_weights, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, "
           "int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, "

@@ -71,7 +71,7 @@ get_symm_buffer_size_for_mega_moe(
     DG_HOST_ASSERT(num_shared_experts >= 0);
 
     // SiTU is implemented by the SM100 FP8xFP4/FP8xFP8/NVFP4 MegaMoE kernel;
-    // ReLU2 is implemented by the SM100 FP8xFP4/FP8xFP8 MegaMoE kernel without shared experts.
+    // ReLU2 is implemented by the SM100 FP8xFP4/FP8xFP8/NVFP4 MegaMoE kernel without shared experts.
     const auto mma_kind = parse_mma_kind(mma_type);
     const auto activation_kind = parse_activation(activation);
     const bool is_gated = is_gated_activation(activation_kind);
@@ -85,7 +85,7 @@ get_symm_buffer_size_for_mega_moe(
     }
     const bool use_relu2 = activation_kind == MegaMoEActivation::ReLU2;
     if (use_relu2) {
-        DG_HOST_ASSERT(mma_kind == MmaKind::MXFP8FP4 and num_shared_experts == 0);
+        DG_HOST_ASSERT((mma_kind == MmaKind::MXFP8FP4 or mma_kind == MmaKind::NVFP4) and num_shared_experts == 0);
         DG_HOST_ASSERT(hidden > 0 and hidden % 256 == 0);
         DG_HOST_ASSERT(intermediate_hidden > 0 and intermediate_hidden % 256 == 0);
     }
@@ -146,7 +146,9 @@ get_symm_buffer_size_for_mega_moe(
         get_granularities_for_mega_moe(recipe, recipe_a, recipe_b, mma_kind);
     DG_HOST_ASSERT(gran_m == 1 and gran_n == 1);
     DG_HOST_ASSERT(gran_k == get_sf_gran_k(mma_kind) or gran_k == 128);
-    DG_HOST_ASSERT((not use_powlu and not use_relu2) or gran_k == 32);
+    DG_HOST_ASSERT(not use_powlu or gran_k == 32);
+    // ReLU2 takes the MMA kind's native SF granularity (32 for MXFP8FP4, 16 for NVFP4), never blockwise-128
+    DG_HOST_ASSERT(not use_relu2 or gran_k == get_sf_gran_k(mma_kind));
     const auto mega_buffer = layout::MegaMoEBuffer(
         nullptr, hidden, intermediate_hidden,
         num_ranks, num_experts, num_max_tokens_per_rank,
@@ -272,7 +274,10 @@ static void fp8_fp4_mega_moe(
     const std::optional<torch::Tensor>& residual = std::nullopt,
     const std::optional<torch::Tensor>& extra_residual = std::nullopt,
     const std::optional<torch::Tensor>& residual_out = std::nullopt,
-    const std::optional<torch::Tensor>& y_sf = std::nullopt
+    const std::optional<torch::Tensor>& y_sf = std::nullopt,
+    // Non-gated NVFP4 ReLU2 only: how the L1 epilogue forms its two per-warp scale blocks (0 = none, 2 = mechanism B);
+    // the W1 rows must be permuted to match (`transform_weights_for_mega_moe(..., relu2_row_perm=...)`)
+    const int& relu2_scale_mech = 0
 ) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     // `y` is BF16, FP32, or FP8 E4M3 (MXFP8 with `y_sf`); RMSNorm weights match `y` (BF16 for FP8 `y`)
@@ -372,10 +377,15 @@ static void fp8_fp4_mega_moe(
         DG_HOST_ASSERT(not broadcast_y and not fast_math);
     }
     if (is_relu2) {
-        DG_HOST_ASSERT(mma_kind == MmaKind::MXFP8FP4 and gran_k == 32);
+        // MXFP8FP4 keeps its contract (no clamp); NVFP4 W4A4 quantizes the clamped L1 output to FP4 in the epilogue
+        DG_HOST_ASSERT((mma_kind == MmaKind::MXFP8FP4 or mma_kind == MmaKind::NVFP4) and gran_k == get_sf_gran_k(mma_kind));
         DG_HOST_ASSERT(weight_layout == MegaMoEWeightLayout::GateUpBlock8);
-        DG_HOST_ASSERT(not activation_clamp_opt.has_value() and not shared_l1_weights_tuple_opt.has_value());
+        DG_HOST_ASSERT(not shared_l1_weights_tuple_opt.has_value());
+        DG_HOST_ASSERT(mma_kind == MmaKind::NVFP4 or not activation_clamp_opt.has_value());
     }
+    // The scale mechanism exists exactly for the non-gated NVFP4 epilogue
+    DG_HOST_ASSERT(relu2_scale_mech == 0 or relu2_scale_mech == 2);
+    DG_HOST_ASSERT((relu2_scale_mech != 0) == (is_relu2 and mma_kind == MmaKind::NVFP4));
     // K3 SiTU config (activation_situ_{beta,linear_beta}). Passed to the kernel as template
     // parameters: it only takes its equal-transform shortcut for this pair, and computes the
     // literal SiTU for any other.
@@ -571,7 +581,8 @@ static void fp8_fp4_mega_moe(
                                    .y_sf = y_sf.has_value() ? y_sf->data_ptr<int32_t>() : nullptr,
                                    .y_sf_stride_i32 = static_cast<uint32_t>(y_sf_stride_i32),
                                    .y_sf_swizzled = y_sf_swizzled,
-                               });
+                               },
+                               relu2_scale_mech);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
