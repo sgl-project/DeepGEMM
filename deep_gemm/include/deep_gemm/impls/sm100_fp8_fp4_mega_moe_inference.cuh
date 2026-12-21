@@ -88,6 +88,14 @@ __forceinline__ __device__ float2 sm100_fp8_fp4_mega_moe_situ_up(float2 up) {
     }
 }
 
+// Max over the lanes `lane ^ 4` and `lane ^ 8` (the 4 lane groups that share one 16-unit NVFP4 scale block
+// of the non-gated ReLU2 epilogue); the token pair index `lane % 4` is preserved.
+__forceinline__ __device__ float sm100_fp8_fp4_mega_moe_xor4_xor8_max(float value) {
+    value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, 4));
+    value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, 8));
+    return value;
+}
+
 struct MegaMoEMainloopPlan {
     uint32_t max_tmem_cols;
     uint32_t k128_chunks_per_mma;
@@ -227,6 +235,10 @@ template <
     bool kIsOutputMXFP8 = false,
     // Non-blocking L1 -> L2 readiness release (`get_mega_moe_config`)
     bool kUseAsyncL2Release = false,
+    // Non-gated NVFP4 ReLU2 only: how the L1 epilogue forms the two 16-unit scale blocks of each warp and token.
+    // 0 = off (every other activation and MMA kind), 2 = mechanism B (a thread owns 4 consecutive hidden units). The host
+    // permutes the W1 rows and SF rows in groups of 32 to match (`relu2_row_perm` in `transform_weights_for_mega_moe`)
+    uint32_t kRelu2ScaleMech = 0,
     bool kHasShared = (kNumSharedExperts > 0),
     bool kIsGated = is_gated_activation(kActivation),
     uint32_t L1_SHAPE_N = kIsGated ? kIntermediateHidden * 2 : kIntermediateHidden,
@@ -304,11 +316,15 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                      (kWithPostExpertNorm and kPostNormHasWeight and not kPostNormWeightFirst),
                      "Per-expert post-expert norm weight requires post-norm weight without weight-first");
     DG_STATIC_ASSERT(not kUseReLU2 or
-                     (kMmaKind == MmaKind::MXFP8FP4 and kGranK == 32 and
-                      kWeightLayout == MegaMoEWeightLayout::GateUpBlock8 and
-                      not kHasShared and not kWithL1Alphas and not kUseXScales and
-                      kActivationClamp == cute::numeric_limits<float>::infinity()),
-                     "ReLU2 requires MXFP8FP4 (gran_k=32), gate_up_block8 weights, no shared experts, and no clamp");
+                     (((kMmaKind == MmaKind::MXFP8FP4 and kGranK == 32 and kRelu2ScaleMech == 0 and
+                        not kWithL1Alphas and not kUseXScales and
+                        kActivationClamp == cute::numeric_limits<float>::infinity()) or
+                       (kMmaKind == MmaKind::NVFP4 and kGranK == 16 and kRelu2ScaleMech == 2 and BLOCK_N == 128)) and
+                      kWeightLayout == MegaMoEWeightLayout::GateUpBlock8 and not kHasShared),
+                     "ReLU2 requires MXFP8FP4 (gran_k=32, no clamp or scales) or NVFP4 (gran_k=16, scale mechanism 2, "
+                     "block_n=128), gate_up_block8 weights, and no shared experts");
+    DG_STATIC_ASSERT(kUseReLU2 or kRelu2ScaleMech == 0, "The ReLU2 scale mechanism requires the ReLU2 activation");
+    constexpr bool kNonGatedNVFP4 = kUseReLU2 and kMmaKind == MmaKind::NVFP4;
     DG_STATIC_ASSERT(not kUseShuffledWeights or
                      (kMmaKind == MmaKind::NVFP4 and kNumSharedExperts == 0),
                      "TRT weight layout requires routed NVFP4 experts");
@@ -2383,7 +2399,21 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             const auto raw = reinterpret_cast<const float2*>(store_block_raw_values[i]);
                             #pragma unroll
                             for (uint32_t k = 0; k < 4; ++ k) {
-                                const float2 r = {fmaxf(raw[k].x, 0.0f), fmaxf(raw[k].y, 0.0f)};
+                                float2 v = raw[k];
+                                if constexpr (kNonGatedNVFP4 and (kUseXScales or kWithL1Alphas))
+                                    v = __fmul2_rn(v, gate_scales);
+                                float2 r = {fmaxf(v.x, 0.0f), fmaxf(v.y, 0.0f)};
+                                if constexpr (kNonGatedNVFP4 and kActivationClamp != cute::numeric_limits<float>::infinity()) {
+                                    // Clamped ReLU2: relu(L * tanh(x / L)) ^ 2 = (L * tanh(relu(x) / L)) ^ 2
+                                    constexpr float kInvClamp = 1.0f / kActivationClamp;
+                                    if constexpr (kFastMath) {
+                                        r = {kActivationClamp * __tanhf(r.x * kInvClamp),
+                                             kActivationClamp * __tanhf(r.y * kInvClamp)};
+                                    } else {
+                                        r = {kActivationClamp * tanhf(r.x * kInvClamp),
+                                             kActivationClamp * tanhf(r.y * kInvClamp)};
+                                    }
+                                }
                                 act[k] = __fmul2_rn(__fmul2_rn(r, r), weights);
                             }
                         }
@@ -2397,7 +2427,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         }
 
                         // Amax reduction (warp-level)
-                        const float2 amax = {
+                        // Mechanism B: the 4 lane groups `lane / 4 = 4b .. 4b + 3` own one 16-unit block (xor 4, xor 8)
+                        const float2 amax = kNonGatedNVFP4 ? float2{
+                            sm100_fp8_fp4_mega_moe_xor4_xor8_max(thread_local_amax.x),
+                            sm100_fp8_fp4_mega_moe_xor4_xor8_max(thread_local_amax.y)
+                        } : float2{
                             math::warp_reduce<4, true>(thread_local_amax.x, math::ReduceMax<float>()),
                             math::warp_reduce<4, true>(thread_local_amax.y, math::ReduceMax<float>())
                         };
@@ -2408,6 +2442,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             // Reduce amax (warp-pair-level)
                             if (not kIsNVFP4 and lane_idx < 4)
                                 shared_storage.amax_reduction[epilogue_warp_idx][i * (ATOM_M / 2) + lane_idx] = amax;
+                        } else if constexpr (kNonGatedNVFP4) {
+                            // Slot pairs (0, 1) and (2, 3) are units (4r, 4r + 1) and (4r + 2, 4r + 3): two FP4 bytes per token
+                            float2 sf, sf_inv;
+                            uint2 sf_bits;
+                            math::get_nvfp4_sf_and_sf_inv(amax, sf, sf_inv, sf_bits);
+                            non_gated_fp8[i][0] = math::cast_into_e2m1x2_pairs(__fmul2_rn(act[0], sf_inv), __fmul2_rn(act[1], sf_inv));
+                            non_gated_fp8[i][1] = math::cast_into_e2m1x2_pairs(__fmul2_rn(act[2], sf_inv), __fmul2_rn(act[3], sf_inv));
+                            non_gated_sf[i] = sf_bits;
                         } else {
                             float2 sf, sf_inv;
                             math::get_e4m3_sf_and_sf_inv(amax, sf, sf_inv);
@@ -2474,7 +2516,22 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     #pragma unroll
                     for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
                         uint2 sf_bits;
-                        if constexpr (not kIsGated) {
+                        if constexpr (kNonGatedNVFP4) {
+                            // 64 B rows (128 FP4 units), 64B swizzle: 16 B chunk ^= (row / 2) & 3, and `row / 2 = lane % 4`.
+                            // A lane owns bytes `2 * (lane / 4) + {0, 1}` of its warp's 16 B chunk; one STS.16 per token
+                            DG_STATIC_ASSERT(L1_OUT_BLOCK_N_BYTES == 64, "Non-gated NVFP4 L1 output rows are 64 B");
+                            const auto smem_base = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx])
+                                + i * ATOM_M * L1_OUT_BLOCK_N_BYTES;
+                            const uint32_t byte_in_row = (warp_idx_in_wg ^ (lane_idx % 4)) * kNumBankGroupBytes + (lane_idx / 4) * 2;
+                            #pragma unroll
+                            for (uint32_t t = 0; t < 2; ++ t) {
+                                const uint32_t row = (lane_idx % 4) * 2 + t;
+                                const uint32_t pair = __byte_perm(non_gated_fp8[i][0], non_gated_fp8[i][1], t | ((4 + t) << 4));
+                                *reinterpret_cast<uint16_t*>(smem_base + row * L1_OUT_BLOCK_N_BYTES + byte_in_row) =
+                                    static_cast<uint16_t>(pair);
+                            }
+                            sf_bits = non_gated_sf[i];
+                        } else if constexpr (not kIsGated) {
                             const auto smem_base = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx]);
                             const uint32_t row = lane_idx % 8;
                             const uint32_t col = warp_idx_in_wg * 2 + lane_idx / 8;
@@ -2536,8 +2593,19 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             }
                         }
 
-                        // These paths own all four SF bytes; the preceding barrier protects the previous flush.
-                        if constexpr (kIsNVFP4 or not kIsGated) {
+                        // These paths own all their SF bytes; the preceding barrier protects the previous flush.
+                        if constexpr (kNonGatedNVFP4) {
+                            // 8 SF bytes per token (natural 16-unit block order 2 * warp + block), written by the 8 lanes
+                            // whose lane group is the first of its block
+                            if (lane_idx % 16u < 4u) {
+                                auto* sf_smem = reinterpret_cast<uint8_t*>(
+                                    shared_storage.amax_reduction[epilogue_wg_idx * 4]);
+                                const uint32_t row0 = i * ATOM_M + (lane_idx % 4u) * 2u;
+                                const uint32_t byte = warp_idx_in_wg * 2u + lane_idx / 16u;
+                                sf_smem[row0 * 8u + byte] = static_cast<uint8_t>(sf_bits.x);
+                                sf_smem[(row0 + 1u) * 8u + byte] = static_cast<uint8_t>(sf_bits.y);
+                            }
+                        } else if constexpr (kIsNVFP4 or not kIsGated) {
                             if (lane_idx < 4u) {
                                 auto* sf_smem = reinterpret_cast<uint8_t*>(
                                     shared_storage.amax_reduction[epilogue_wg_idx * 4]);
@@ -2570,7 +2638,22 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     }
                     ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
 
-                    if constexpr (kIsNVFP4 or not kIsGated) {
+                    if constexpr (kNonGatedNVFP4) {
+                        // Two SF words per token: words `2 * n_block_idx + {0, 1}` cover this block's 128 units
+                        if (warp_idx_in_wg == 0u) {
+                            const auto* sf_smem_u32 = reinterpret_cast<const uint32_t*>(
+                                shared_storage.amax_reduction[epilogue_wg_idx * 4]);
+                            const uint64_t mn_stride_u32 = task_info.is_shared() ? kNumSharedSFTokens : kNumSFRingTokens;
+                            auto* sf_u32_ptr = task_info.is_shared() ?
+                                buffer.shared_l2_sf_buffer.get_base_ptr<uint32_t>() : buffer.l2_sf_buffer.get_base_ptr<uint32_t>();
+                            const uint32_t row_base = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M_L1;
+                            #pragma unroll
+                            for (uint32_t w = lane_idx; w < STORE_BLOCK_M_L1 * 2u; w += 32u) {
+                                const uint32_t sf_token_idx = block_idx * SF_BLOCK_M + transform_sf_token_idx(row_base + w / 2u);
+                                sf_u32_ptr[(n_block_idx * 2u + (w & 1u)) * mn_stride_u32 + sf_token_idx] = sf_smem_u32[w];
+                            }
+                        }
+                    } else if constexpr (kIsNVFP4 or not kIsGated) {
                         if (warp_idx_in_wg == 0u) {
                             const auto* sf_smem_u32 = reinterpret_cast<const uint32_t*>(
                                 shared_storage.amax_reduction[epilogue_wg_idx * 4]);

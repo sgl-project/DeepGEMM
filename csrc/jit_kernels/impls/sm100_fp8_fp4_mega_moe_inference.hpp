@@ -150,7 +150,8 @@ static void sm100_fp8_fp4_mega_moe(
     const float& situ_linear_beta = 25.0f,
     const bool& broadcast_y = false,
     const bool& post_norm_per_expert_weight = false,
-    const layout::MegaMoECombineEpilogueArgs& combine_epilogue = {}
+    const layout::MegaMoECombineEpilogueArgs& combine_epilogue = {},
+    const int& relu2_scale_mech = 0
 ) {
     const bool use_shuffled_weights = weight_layout == MegaMoEWeightLayout::RowShuffled;
     const bool use_up_gate_block16 = weight_layout == MegaMoEWeightLayout::UpGateBlock16;
@@ -371,7 +372,8 @@ static void __instantiate_kernel() {{
         {}, {},
         {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, {}, {}, {}, {},
-        {}, {}, {}, {}, {}
+        {}, {}, {}, {}, {},
+        {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -415,7 +417,8 @@ static void __instantiate_kernel() {{
     combine_epilogue.extra_residual != nullptr ? "true" : "false",
     combine_epilogue.residual_out != nullptr ? "true" : "false",
     y.scalar_type() == torch::kFloat8_e4m3fn ? "true" : "false",
-    config.use_async_l2_release ? "true" : "false"));
+    config.use_async_l2_release ? "true" : "false",
+    relu2_scale_mech));
     // Launch
     launch_with_shared_memory_mode(
         get_smem_mode_for_mega_moe(config.smem_size), kernel, {
