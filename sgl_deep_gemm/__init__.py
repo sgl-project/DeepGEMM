@@ -311,13 +311,14 @@ def bf16_mega_gate(x, weight, num_topk, use_shared_as_routed, num_shared_experts
                      routed_scaling_factor, ep_rank, scoring_func='sqrtsoftplus', mask=None,
                      bias=None, image_bias=None, image_token_mask=None, fix_routing_mask=None,
                      to_physical_map=None, logical_count=None, unmapped_topk_idx=None,
-                     force_random=None, out=None):
+                     force_random=None, out=None, pre_dispatch_out=None):
+    pre_dispatch_x, pre_dispatch_sf = (None, None) if pre_dispatch_out is None else pre_dispatch_out
     out_idx, out_weights = (None, None) if out is None else out
     result = _C.bf16_mega_gate(
         x, weight, num_topk, use_shared_as_routed, num_shared_experts,
         routed_scaling_factor, ep_rank, scoring_func, mask, bias, image_bias,
         image_token_mask, fix_routing_mask, to_physical_map, logical_count,
-        unmapped_topk_idx, force_random, out_idx, out_weights)
+        unmapped_topk_idx, force_random, out_idx, out_weights, pre_dispatch_x, pre_dispatch_sf)
     return (out_idx, out_weights) if out is not None else result
 
 
@@ -334,6 +335,7 @@ def mega_mhc(x, residual, shifted_prev_mix, post_mix, comb_res_mix, fn, mix_scal
         new_residual, new_prev_mix, new_post_mix, new_comb_res_mix,
         y_bf16, y_fp8, y_gemm_sf, y_routed_sf, y_shared_sf, shared_sf_block_m)
 
+# Capability contract for callers selecting the ported SM90/SM100 boundary.
 mega_mhc.supported_architectures = (9, 10)
 
 # Mega kernels
@@ -529,6 +531,7 @@ def mega_moe_pre_dispatch_sm90(x: torch.Tensor,
         num_tokens, group_size, float(routed_scaling_factor),
     )
 
+get_bf16_mega_gate_config = _C.get_bf16_mega_gate_config
 # Locality domain helpers
 from . import locality_domain
 from .locality_domain import (

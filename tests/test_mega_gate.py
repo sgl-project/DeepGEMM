@@ -316,6 +316,97 @@ def test_mega_gate_api_contract() -> None:
         deep_gemm.use_deterministic_algorithms(False)
 
 
+@test_filter(lambda: get_arch_major() in (9, 10))
+@torch.no_grad()
+def test_mega_gate_graph_isolation() -> None:
+    torch.manual_seed(3)
+    capture = torch.cuda.Stream()
+
+    def make_work(tokens):
+        inputs = make_inputs(tokens, 5120, 384, with_image_bias=True, with_physical_map=False)
+        outputs = make_outputs(inputs)
+        expected = make_outputs(inputs)
+        return inputs, outputs, expected
+
+    def verify(work):
+        for inputs, outputs, expected in work:
+            run_mega_gate(inputs, expected, 'sqrtsoftplus')
+            for name in ('topk_idx', 'topk_weights'):
+                assert_bitwise_equal(outputs[name], expected[name], f'Graph replay: {name}')
+
+    for token_pair in ((32, 4096), (4096, 4097)):
+        work = [make_work(tokens) for tokens in token_pair]
+        capture.wait_stream(torch.cuda.current_stream())
+        # Warm both operators on the stream used for both captures. A cold
+        # auxiliary stream would miss reuse of an existing eager workspace.
+        with torch.cuda.stream(capture):
+            for inputs, outputs, _ in work:
+                run_mega_gate(inputs, outputs, 'sqrtsoftplus')
+        torch.cuda.synchronize()
+        graphs = [torch.cuda.CUDAGraph() for _ in work]
+        streams = [torch.cuda.Stream() for _ in work]
+        for graph, (inputs, outputs, _) in zip(graphs, work):
+            with torch.cuda.graph(graph, stream=capture):
+                run_mega_gate(inputs, outputs, 'sqrtsoftplus')
+        for _ in range(3):
+            for inputs, _, _ in work:
+                inputs['x'].neg_()
+            # Give the host time to enqueue both launches before either begins.
+            torch.cuda._sleep(2_000_000)
+            ready = torch.cuda.Event()
+            ready.record()
+            for stream, graph in zip(streams, graphs):
+                stream.wait_event(ready)
+                with torch.cuda.stream(stream):
+                    graph.replay()
+            torch.cuda.synchronize()
+            verify(work)
+
+    # A single capture may grow its workspace; earlier nodes must keep their
+    # original allocation alive instead of aliasing a later scratch allocation.
+    work = [make_work(tokens) for tokens in (32, 4096, 33)]
+    capture.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(capture):
+        for inputs, outputs, _ in work:
+            run_mega_gate(inputs, outputs, 'sqrtsoftplus')
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=capture):
+        for inputs, outputs, _ in work:
+            run_mega_gate(inputs, outputs, 'sqrtsoftplus')
+    for _ in range(3):
+        for inputs, _, _ in work:
+            inputs['x'].neg_()
+        graph.replay()
+        torch.cuda.synchronize()
+        verify(work)
+
+    # Parallel branches of one capture also need independent workspaces.
+    work = [make_work(tokens) for tokens in (4096, 4097)]
+    streams = [torch.cuda.Stream() for _ in work]
+    for stream, (inputs, outputs, _) in zip(streams, work):
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            run_mega_gate(inputs, outputs, 'sqrtsoftplus')
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=capture):
+        for stream in streams:
+            stream.wait_stream(capture)
+        for stream, (inputs, outputs, _) in zip(streams, work):
+            with torch.cuda.stream(stream):
+                run_mega_gate(inputs, outputs, 'sqrtsoftplus')
+        for stream in streams:
+            capture.wait_stream(stream)
+    for _ in range(3):
+        for inputs, _, _ in work:
+            inputs['x'].neg_()
+        graph.replay()
+        torch.cuda.synchronize()
+        verify(work)
+
+
 if __name__ == '__main__':
+    test_mega_gate_graph_isolation()
     test_mega_gate_api_contract()
     test_mega_gate()
