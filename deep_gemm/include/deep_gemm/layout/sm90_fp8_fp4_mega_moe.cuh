@@ -148,6 +148,9 @@ struct SM90FP8FP4Workspace {
     // bank of the words remote ranks write into THIS rank's workspace (recv counts, done flags, L2 tile counts): launch g
     // uses bank g & 1 and zeroes bank (g + 1) & 1 after its tag-1 barrier, so nothing of generation g is zeroed while a remote rank may still write it
     uint32_t t2_bank = 0;
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+    uint32_t* shared_native_src_ptr = nullptr;
+#endif
 
     static constexpr uint64_t kNumBarrierSignalBytes = 32;
 
@@ -184,6 +187,10 @@ struct SM90FP8FP4Workspace {
         // Ring full/empty semaphores (alias the arrival arrays for `*_full`)
         num_bytes += num_ring_blocks * sizeof(uint32_t) * 2;
         num_bytes += num_experts_per_rank * num_ranks * num_max_recv_tokens_per_expert * sizeof(int);
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+        if (shared_native_src_ptr)
+            num_bytes -= uint64_t(num_native_experts) * num_ranks * num_max_recv_tokens_per_expert * sizeof(int);
+#endif
         num_bytes += num_max_pool_tokens * sizeof(TokenSrcMetadata);
         // early-combine flags, tile counts and the launch-parity second bank; padded to 1 KiB so the data pools that follow keep their alignment
         num_bytes += math::align<uint64_t>(get_t2_bank1_bytes() + get_t2_bank1_offset_in_flags(), 1024);
@@ -302,6 +309,15 @@ struct SM90FP8FP4Workspace {
     uint32_t* get_src_token_topk_idx_ptr(
         const uint32_t& expert_idx = 0, const uint32_t& rank_idx = 0, const uint32_t& token_idx = 0) const {
         const auto base = get_l2_empty_count_ptr(num_ring_blocks);
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+        if (shared_native_src_ptr) {
+            const auto stride = uint64_t(num_ranks) * num_max_recv_tokens_per_expert;
+            auto* row = expert_idx < num_native_experts
+                ? shared_native_src_ptr + expert_idx * stride
+                : base + (expert_idx - num_native_experts) * stride;
+            return row + rank_idx * num_max_recv_tokens_per_expert + token_idx;
+        }
+#endif
         return reinterpret_cast<uint32_t*>(base) +
             expert_idx * (num_ranks * num_max_recv_tokens_per_expert) +
             rank_idx * num_max_recv_tokens_per_expert + token_idx;
@@ -309,6 +325,14 @@ struct SM90FP8FP4Workspace {
 
     CUTLASS_DEVICE
     TokenSrcMetadata* get_token_src_metadata_ptr(const uint32_t& pool_token_idx = 0) const {
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+        if (shared_native_src_ptr) {
+            auto* borrowed_src = get_l2_empty_count_ptr(num_ring_blocks);
+            const auto rows = uint64_t(num_experts_per_rank - num_native_experts);
+            return reinterpret_cast<TokenSrcMetadata*>(
+                borrowed_src + rows * num_ranks * num_max_recv_tokens_per_expert) + pool_token_idx;
+        }
+#endif
         const auto base = reinterpret_cast<TokenSrcMetadata*>(get_src_token_topk_idx_ptr(num_experts_per_rank));
         return base + pool_token_idx;
     }
@@ -347,6 +371,70 @@ struct SM90FP8FP4Workspace {
     CUTLASS_DEVICE
     uint32_t* get_hll_count_flag_ptr(const uint32_t& src_rank_idx = 0) const {
         return get_t2_flag_bank_ptr(t2_bank) + num_experts + num_experts_per_rank + src_rank_idx;
+    }
+};
+
+// Offsets from ONE symmetric base. The native prefix stays ABI-identical, including
+// the split-K flags which must remain zero between launches. Only the partials
+// behind them are write-before-read scratch. All quantities below are bytes.
+struct SM90FP8FP4SharedMigrationLayout {
+    uint64_t native_workspace_end, native_src_offset, native_splitk_flags_offset, native_total_bytes;
+    uint64_t combine_token, l1_token, l2_token, input_token, l1_sf, l2_sf, input_sf;
+    uint64_t input_topk_idx, input_topk_weights, l1_topk_weights;
+    uint64_t tail_workspace_offset, total_bytes;
+
+    CUTLASS_HOST_DEVICE
+    static uint64_t padded_sf_tokens(uint64_t tokens) {
+        // BM64 needs twice as many padded rows as BM128. Avoid referencing
+        // the host candidate array in device code.
+        return get_num_sf_ring_tokens(tokens, uint64_t(64));
+    }
+
+    CUTLASS_HOST_DEVICE
+    uint64_t place(uint64_t& cursor, uint64_t bytes) const {
+        auto start = math::align<uint64_t>(cursor, 1024);
+        const auto end = native_splitk_flags_offset + kSM90FP8FP4SplitKFlagBytes;
+        if (start < end && start + bytes > native_splitk_flags_offset)
+            start = math::align<uint64_t>(end, 1024);
+        cursor = start + bytes;
+        return start;
+    }
+
+    CUTLASS_HOST_DEVICE
+    SM90FP8FP4SharedMigrationLayout(uint32_t ranks, uint32_t experts, uint32_t capacity,
+                                   uint32_t topk, uint32_t hidden, uint32_t intermediate,
+                                   uint32_t native_ring, uint32_t mig_ring, uint32_t l2_gran,
+                                   uint32_t borrowed) {
+        const SM90FP8FP4Workspace native(nullptr, ranks, experts, capacity, topk, native_ring);
+        const SM90FP8FP4Workspace mig(nullptr, ranks, experts, capacity, topk, mig_ring, borrowed);
+        native_workspace_end = native.get_num_bytes();
+        native_src_offset = native.kNumBarrierSignalBytes +
+            (experts + native.num_recv_counts + native.num_native_experts) * sizeof(uint64_t) +
+            math::align(native.num_max_pool_blocks, 2u) * sizeof(uint32_t) +
+            native.num_max_pool_blocks * sizeof(uint64_t) + 2 * native.num_ring_blocks * sizeof(uint32_t);
+        const uint64_t n = native_ring ? native_ring : native.num_max_pool_tokens;
+        const uint64_t m = mig_ring ? mig_ring : mig.num_max_pool_tokens;
+        const uint64_t cap = capacity, h = hidden, i = intermediate;
+        const auto combine = cap * topk * h * 2;
+        native_splitk_flags_offset = native_workspace_end + cap * (h + h / 32 + topk * 12) +
+            n * (h + i + 4) + padded_sf_tokens(n) * (h / 32 + i * 4 / l2_gran) + combine;
+        native_total_bytes = native_splitk_flags_offset + kSM90FP8FP4SplitKBytes;
+
+        auto cursor = native_workspace_end;
+        combine_token = place(cursor, combine);
+        l1_token = place(cursor, m * h);
+        l2_token = place(cursor, m * i);
+        input_token = place(cursor, cap * h);
+        l1_sf = place(cursor, padded_sf_tokens(m) * h / 32);
+        l2_sf = place(cursor, padded_sf_tokens(m) * i * 4 / l2_gran);
+        input_sf = place(cursor, cap * h / 32);
+        input_topk_idx = place(cursor, cap * topk * 8);
+        input_topk_weights = place(cursor, cap * topk * 4);
+        l1_topk_weights = place(cursor, m * 4);
+        tail_workspace_offset = math::align<uint64_t>(cursor > native_total_bytes ? cursor : native_total_bytes, 1024);
+        // EP >= 2 and 128-aligned capacity make each removed row a multiple of 1 KiB.
+        const auto shared_bytes = uint64_t(native.num_native_experts) * ranks * native.num_max_recv_tokens_per_expert * sizeof(uint32_t);
+        total_bytes = tail_workspace_offset + mig.get_num_bytes() - shared_bytes;
     }
 };
 

@@ -845,21 +845,21 @@ void dg_sm90_mxfp4_mega_moe(
 std::tuple<int64_t, int64_t, int64_t> dg_get_sm90_migration_size(
     int64_t ranks, int64_t experts, int64_t capacity, int64_t topk,
     int64_t hidden, int64_t intermediate, bool fp8_dispatch,
-    const std::string& activation, int64_t wave, int64_t l2_gran, int64_t slots) {
+    const std::string& activation, int64_t wave, int64_t l2_gran, int64_t slots, int64_t native_ring) {
     const auto [bytes, slice, ring, lag] = sm90_fp8_fp4_mega::get_symm_buffer_size_for_sm90_fp8_fp4_mega_moe(
         ranks, experts, capacity, topk, hidden, intermediate, fp8_dispatch,
-        activation, wave, l2_gran, slots);
+        activation, wave, l2_gran, slots, native_ring);
     return {bytes, ring, lag};
 }
 
 std::vector<Tensor> dg_slice_sm90_migration_buffer(
     const Tensor& buffer, int64_t ranks, int64_t experts, int64_t capacity,
     int64_t topk, int64_t hidden, int64_t intermediate, bool fp8_dispatch,
-    const std::string& activation, int64_t ring, int64_t l2_gran, int64_t slots) {
+    const std::string& activation, int64_t ring, int64_t l2_gran, int64_t slots, int64_t native_ring) {
     const auto [bytes, slice] = sm90_fp8_fp4_mega::get_symm_buffer_layout_for_sm90_fp8_fp4_mega_moe(
         static_cast<int>(ranks), static_cast<int>(experts), static_cast<int>(capacity),
         static_cast<int>(topk), static_cast<int>(hidden), static_cast<int>(intermediate),
-        fp8_dispatch, activation, static_cast<int>(ring), static_cast<int>(l2_gran), slots);
+        fp8_dispatch, activation, static_cast<int>(ring), static_cast<int>(l2_gran), slots, native_ring);
     DG_HOST_ASSERT(buffer.nbytes() >= static_cast<size_t>(bytes));
     return std::apply([](const auto&... t) { return std::vector<Tensor>{t...}; }, slice(buffer));
 }
@@ -877,7 +877,7 @@ SM90MigrationLaunch migration_launch(
     int rank, int experts, int ranks, bool mx,
     const Tensor& banks, const Tensor& ready, at::IntArrayRef bank_ptrs, at::IntArrayRef ready_ptrs,
     const Tensor& fast, const Tensor& cuts, const Tensor& recv, const Tensor& meta, const Tensor& sent,
-    const Tensor& epoch, const Tensor& hist, const Tensor& secondary, int64_t block_m) {
+    const Tensor& epoch, const Tensor& hist, const Tensor& secondary, int64_t block_m, int64_t native_ring) {
     using sm90_migration::check;
     SM90MigrationLaunch launch{};
     auto& p = launch.params;
@@ -899,6 +899,8 @@ SM90MigrationLaunch migration_launch(
     check(secondary, dev, at::kFloat, {2, 2, q});
     launch.slots = q;
     launch.block_m = block_m;
+    DG_HOST_ASSERT(native_ring >= 0 && native_ring <= INT_MAX && native_ring % 128 == 0);
+    launch.native_ring_tokens = static_cast<int>(native_ring);
     const Tensor* planes[] = {&l1, &l1_sf, &l2, &l2_sf};
     for (int i = 0; i < 4; ++i) {
         const auto& t = *planes[i];
@@ -936,10 +938,10 @@ void dg_sm90_fp8_migration(
     bool fast_math, int64_t ring, int64_t bound, int64_t lag, int64_t l2_gran,
     const Tensor& banks, const Tensor& ready, at::IntArrayRef bank_ptrs, at::IntArrayRef ready_ptrs,
     const Tensor& fast, const Tensor& cuts, const Tensor& recv, const Tensor& meta, const Tensor& sent,
-    const Tensor& epoch, const Tensor& hist, const Tensor& secondary, int64_t block_m) {
+    const Tensor& epoch, const Tensor& hist, const Tensor& secondary, int64_t block_m, int64_t native_ring) {
     const c10::cuda::CUDAGuard guard(y.device());
     const auto launch = migration_launch(y, l1, l1_sf, l2, l2_sf, rank, experts, pointers.size(), false,
-        banks, ready, bank_ptrs, ready_ptrs, fast, cuts, recv, meta, sent, epoch, hist, secondary, block_m);
+        banks, ready, bank_ptrs, ready_ptrs, fast, cuts, recv, meta, sent, epoch, hist, secondary, block_m, native_ring);
     sm90_fp8_fp4_mega::sm90_fp8_fp4_mega_moe(
         y, std::make_tuple(l1, l1_sf), std::make_tuple(l2, l2_sf),
         stats, buffer, pointers.vec(), rank, capacity, experts, topk, to_tuple3(recipe),
@@ -955,10 +957,10 @@ void dg_sm90_mxfp4_migration(
     bool fast_math, int64_t ring, int64_t bound, int64_t lag, int64_t l2_gran,
     const Tensor& banks, const Tensor& ready, at::IntArrayRef bank_ptrs, at::IntArrayRef ready_ptrs,
     const Tensor& fast, const Tensor& cuts, const Tensor& recv, const Tensor& meta, const Tensor& sent,
-    const Tensor& epoch, const Tensor& hist, const Tensor& secondary, int64_t block_m) {
+    const Tensor& epoch, const Tensor& hist, const Tensor& secondary, int64_t block_m, int64_t native_ring) {
     const c10::cuda::CUDAGuard guard(y.device());
     const auto launch = migration_launch(y, l1, l1_sf, l2, l2_sf, rank, experts, pointers.size(), true,
-        banks, ready, bank_ptrs, ready_ptrs, fast, cuts, recv, meta, sent, epoch, hist, secondary, block_m);
+        banks, ready, bank_ptrs, ready_ptrs, fast, cuts, recv, meta, sent, epoch, hist, secondary, block_m, native_ring);
     sm90_fp8_fp4_mega::sm90_fp8_mxfp4_mega_moe(
         y, std::make_tuple(l1, l1_sf, l1_secondary), std::make_tuple(l2, l2_sf, l2_secondary),
         stats, buffer, pointers.vec(), rank, capacity, experts, topk, to_tuple3(recipe),
@@ -1146,22 +1148,22 @@ TORCH_LIBRARY(deep_gemm, m) {
           "bool fast_math, int ring, int bound, int lag, int l2_gran, bool split_k) -> ()");
 
     m.def("get_sm90_migration_buffer_size(" DG_SM90_SYMM_BUFFER_ARGS
-          ", int wave, int l2_gran, int slots) -> (int, int, int)", &dg_get_sm90_migration_size);
+          ", int wave, int l2_gran, int slots, int native_ring) -> (int, int, int)", &dg_get_sm90_migration_size);
     m.def("slice_sm90_migration_buffer(Tensor(a) buffer, " DG_SM90_SYMM_BUFFER_ARGS
-          ", int ring, int l2_gran, int slots) -> Tensor(a)[]");
+          ", int ring, int l2_gran, int slots, int native_ring) -> Tensor(a)[]");
     m.def("get_block_m_for_sm90_fp8_fp4_mega_moe(int ranks, int experts, int slots, int bound, int topk, "
           "int hidden, int intermediate, int l2_gran, bool mxfp4, bool tiled) -> int", &dg_migration_block_m);
     m.def("sm90_fp8_fp4_mega_moe_with_migration(Tensor(a!) y, Tensor l1, Tensor l1_sf, Tensor l2, Tensor l2_sf, "
           "Tensor(b!)? stats, Tensor(c!) buffer, int[] pointers, int rank, int capacity, int experts, int topk, "
           "int[] recipe, str activation, float? clamp, bool fast_math, int ring, int bound, int lag, int l2_gran, "
           "Tensor(d!) banks, Tensor(e!) ready, int[] bank_ptrs, int[] ready_ptrs, Tensor fast, Tensor cuts, "
-          "Tensor recv, Tensor meta, Tensor(f!) sent, Tensor epoch, Tensor hist, Tensor secondary, int block_m) -> ()");
+          "Tensor recv, Tensor meta, Tensor(f!) sent, Tensor epoch, Tensor hist, Tensor secondary, int block_m, int native_ring) -> ()");
     m.def("sm90_fp8_mxfp4_mega_moe_with_migration(Tensor(a!) y, Tensor l1, Tensor l1_sf, Tensor l1_secondary, "
           "Tensor l2, Tensor l2_sf, Tensor l2_secondary, Tensor(b!)? stats, Tensor(c!) buffer, int[] pointers, "
           "int rank, int capacity, int experts, int topk, int[] recipe, str activation, float? clamp, "
           "bool fast_math, int ring, int bound, int lag, int l2_gran, "
           "Tensor(d!) banks, Tensor(e!) ready, int[] bank_ptrs, int[] ready_ptrs, Tensor fast, Tensor cuts, "
-          "Tensor recv, Tensor meta, Tensor(f!) sent, Tensor epoch, Tensor hist, Tensor secondary, int block_m) -> ()");
+          "Tensor recv, Tensor meta, Tensor(f!) sent, Tensor epoch, Tensor hist, Tensor secondary, int block_m, int native_ring) -> ()");
 
     m.def("build_mxfp4_mega_moe_expert_mask(Tensor ids, Tensor(a!) mask) -> ()");
     m.def("expand_mxfp4_mega_moe_weight(Tensor packed, Tensor sf, Tensor(a!) output, Tensor? mask=None, int expert_offset=0) -> ()");

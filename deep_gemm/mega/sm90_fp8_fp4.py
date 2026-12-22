@@ -62,8 +62,15 @@ class SM90FP8FP4SymmBuffer:
         # Ring capacity (0 = full pool) and encoded L2-lag schedule the buffer was sized for; passed back at every launch
         self.num_ring_tokens = num_ring_tokens
         self.l2_lag_encoded = l2_lag_encoded
+        self.native_buffer_bytes = num_bytes
+        if num_borrowed_slots:
+            args = (group.size(), num_experts, num_max_tokens_per_rank, num_topk,
+                    hidden, intermediate_hidden, use_fp8_dispatch, activation)
+            num_bytes, self.migration_ring, self.migration_lag = _C.get_sm90_migration_buffer_size(
+                *args, self.num_experts_per_wave, self.l2_act_sf_gran_k, num_borrowed_slots, num_ring_tokens)
         self.buffer, self.handle = _allocate_symm_buffer(
             group, num_bytes, local_single_rank=True)
+        self.migration_extra_bytes = self.buffer.nbytes - self.native_buffer_bytes
 
         (self.x, self.x_sf,
          self.topk_idx, self.topk_weights,
@@ -73,20 +80,15 @@ class SM90FP8FP4SymmBuffer:
             num_topk, hidden, intermediate_hidden, use_fp8_dispatch, activation,
             self.num_ring_tokens, self.l2_act_sf_gran_k)
 
-        # Native and migration launches have different parity state and workspace
-        # offsets. Keep independent storage so alternating bypass never aliases them.
+        # The input and activation views alias. Consume them on one ordered stream
+        # before pre-dispatching the next layer. Each path retains its own parity.
         if num_borrowed_slots:
-            args = (group.size(), num_experts, num_max_tokens_per_rank, num_topk,
-                    hidden, intermediate_hidden, use_fp8_dispatch, activation)
-            size, self.migration_ring, self.migration_lag = _C.get_sm90_migration_buffer_size(
-                *args, self.num_experts_per_wave, self.l2_act_sf_gran_k, num_borrowed_slots)
-            self.migration_buffer, self.migration_handle = _allocate_symm_buffer(group, size)
             self.migration_views = _C.slice_sm90_migration_buffer(
-                self.migration_buffer, *args, self.migration_ring, self.l2_act_sf_gran_k, num_borrowed_slots)
+                self.buffer, *args, self.migration_ring, self.l2_act_sf_gran_k, num_borrowed_slots, num_ring_tokens)
 
     def destroy(self):
         if self.num_borrowed_slots:
-            self.migration_views = self.migration_handle = self.migration_buffer = None
+            self.migration_views = None
         self.handle = None
         for name in (
             'x', 'x_sf', 'topk_idx', 'topk_weights',

@@ -130,8 +130,9 @@ class SM90DynamicMigrationState:
               _C.sm90_fp8_fp4_mega_moe_with_migration)
         p = self.planner
         p.plan(block_m, scales)
-        op(y, *l1, *l2, stats, buf.migration_buffer, buf.migration_handle.buffer_ptrs,
+        op(y, *l1, *l2, stats, buf.buffer, buf.handle.buffer_ptrs,
            self.group.rank(), buf.num_max_tokens_per_rank, buf.num_experts, buf.num_topk,
            recipe, activation, clamp, fast_math, buf.migration_ring, bound or 0,
            buf.migration_lag, buf.l2_act_sf_gran_k, self.banks, self.ready, self.bank_ptrs,
-           self.ready_ptrs, p.fast, p.cuts, p.recv, p.meta, p.sent, p.epoch, p.hist, p.secondary, block_m)
+           self.ready_ptrs, p.fast, p.cuts, p.recv, p.meta, p.sent, p.epoch, p.hist, p.secondary, block_m,
+           buf.num_ring_tokens)

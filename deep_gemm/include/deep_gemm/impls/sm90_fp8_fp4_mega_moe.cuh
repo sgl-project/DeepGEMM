@@ -155,6 +155,7 @@ template <
     bool kMXFP4Preexpanded = false,
 #ifdef DG_SM90_DYNAMIC_MIGRATION
     uint32_t kNumBorrowedSlots = 0,
+    uint32_t kNativeRingTokens = 0,
 #endif
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
@@ -293,9 +294,27 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     // parity (SM90FP8FP4Workspace::t2_bank, non-const: selected after the PDL wait; every role's scheduler holds a reference to
     // this thread's copy), so the kernel needs no exit all-rank barrier before its cleanup, and the head's count exchange
     // completes on per-source release flags instead of an all-rank barrier.
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+    // One ordered stream on each rank, identical path selection on all ranks.
+    // Q0 -> Q: pre-dispatch only overwrites local data. hist_ready precedes
+    // reuse of the shared source rows. Q -> Q0 has no planner fence: the last
+    // source-row read precedes L1/L2 full publication and the tag-2 barrier.
+    // Before acquiring all hll_count flags Q0 only writes remote native control
+    // and source rows. By then remote combine and local pre-dispatch have ended.
+    // Late early-combine flag stores target disjoint parity banks on each path.
+    const layout::SM90FP8FP4SharedMigrationLayout shared_layout(
+        kNumRanks, kNumExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden,
+        kNativeRingTokens, kNumDataPoolTokens, kL2ActSFK, kNumBorrowedSlots);
+    auto* shared_base = sym_buffer.get_base_ptr();
+    auto workspace = layout::SM90FP8FP4Workspace(
+        math::advance_ptr(shared_base, shared_layout.tail_workspace_offset),
+        kNumRanks, kNumExperts, kNumMaxTokensPerRank, kNumTopk, kNumDataPoolTokens, kNumBorrowedSlots);
+    workspace.shared_native_src_ptr = math::advance_ptr<uint32_t>(shared_base, shared_layout.native_src_offset);
+#else
     auto workspace = layout::SM90FP8FP4Workspace(
         sym_buffer.get_base_ptr(), kNumRanks, kNumExperts, kNumMaxTokensPerRank, kNumTopk,
         kRingCoversFullPool ? 0 : kNumRingTokens, kNumBorrowedSlots);
+#endif
 
     // Ring translation layer: the scheduler produces absolute pool indices; ring mode maps them onto a fixed-capacity set of
     // physical slots. `kRingCoversFullPool` degrades to the identity mapping.
@@ -331,6 +350,25 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     constexpr auto input_topk_weights_layout     = layout::Data(kNumTopk * sizeof(float), false);
     constexpr auto l1_topk_weights_layout        = layout::Data(sizeof(float), false);
 
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+    // Registered input area
+    const auto input_token_buffer        = layout::Buffer(fp8_token_layout, 1, kNumMaxTokensPerRank, math::advance_ptr(shared_base, shared_layout.input_token));
+    const auto input_sf_buffer           = layout::Buffer(fp8_sf_layout, 1, kNumMaxTokensPerRank, math::advance_ptr(shared_base, shared_layout.input_sf));
+    const auto input_topk_idx_buffer     = layout::Buffer(input_topk_idx_layout, 1, kNumMaxTokensPerRank, math::advance_ptr(shared_base, shared_layout.input_topk_idx));
+    const auto input_topk_weights_buffer = layout::Buffer(input_topk_weights_layout, 1, kNumMaxTokensPerRank, math::advance_ptr(shared_base, shared_layout.input_topk_weights));
+
+    // L1 input area (ring-sized data pools in ring mode)
+    const auto l1_token_buffer        = layout::Buffer(fp8_token_layout, 1, kNumDataPoolTokens, math::advance_ptr(shared_base, shared_layout.l1_token));
+    const auto l1_sf_buffer           = layout::Buffer(fp8_sf_layout, 1, kNumPaddedSFPoolTokens, math::advance_ptr(shared_base, shared_layout.l1_sf));
+    const auto l1_topk_weights_buffer = layout::Buffer(l1_topk_weights_layout, 1, kNumDataPoolTokens, math::advance_ptr(shared_base, shared_layout.l1_topk_weights));
+
+    // L2 input area
+    const auto l2_token_buffer = layout::Buffer(fp8_intermediate_token_layout, 1, kNumDataPoolTokens, math::advance_ptr(shared_base, shared_layout.l2_token));
+    const auto l2_sf_buffer    = layout::Buffer(fp8_intermediate_sf_layout, 1, kNumPaddedSFPoolTokens, math::advance_ptr(shared_base, shared_layout.l2_sf));
+
+    // Combine input area
+    const auto combine_token_buffer = layout::Buffer(bf16_token_layout, kNumTopk, kNumMaxTokensPerRank, math::advance_ptr(shared_base, shared_layout.combine_token));
+#else
     // Registered input area
     const auto input_token_buffer        = layout::Buffer(fp8_token_layout, 1, kNumMaxTokensPerRank, workspace.get_end_ptr());
     const auto input_sf_buffer           = layout::Buffer(fp8_sf_layout, 1, kNumMaxTokensPerRank, input_token_buffer.get_end_ptr());
@@ -348,6 +386,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
 
     // Combine input area
     const auto combine_token_buffer = layout::Buffer(bf16_token_layout, kNumTopk, kNumMaxTokensPerRank, l2_sf_buffer.get_end_ptr());
+#endif
 
     // Split-K region (layout::kSM90FP8FP4SplitK*): ready flags, then the fp32 partials of the K half 1 CTAs
     constexpr bool kSplitK = kSplitKMaxTokens > 0;

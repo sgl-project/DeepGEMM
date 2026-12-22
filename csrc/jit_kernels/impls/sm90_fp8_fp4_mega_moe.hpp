@@ -34,7 +34,7 @@ namespace deep_gemm {
 
 struct SM90MigrationLaunch {
     comm::DynamicMigrationParams<> params{};
-    int slots, block_m;
+    int slots, block_m, native_ring_tokens;
 };
 
 class SM90FP8FP4MegaMoERuntime final {
@@ -188,7 +188,7 @@ static void __instantiate_kernel() {{
     args.config.split_k_max_tokens,
     args.config.split_k_half1_sixteenths,
     args.config.mxfp4_preexpanded ? "true" : "false",
-    args.migration ? std::format(", {}", args.migration->slots) : "");
+    args.migration ? std::format(", {}, {}", args.migration->slots, args.migration->native_ring_tokens) : "");
         if (args.migration)
             code = "#define DG_SM90_DYNAMIC_MIGRATION 1\n" + code;
         // Metadata collection by CTA0 is validated for this bounded EP8 Flash shape.
