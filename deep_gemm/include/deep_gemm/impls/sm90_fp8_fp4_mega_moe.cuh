@@ -26,6 +26,17 @@
 #include <deep_gemm/ptx/tma.cuh>
 #include <deep_gemm/ptx/utils.cuh>
 #include <deep_gemm/ptx/wgmma.cuh>
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+#include <deep_gemm/comm/dynamic_migration.cuh>
+// Only barriers reached from different role-specific program points
+// need the unaligned form. Keep single-site dispatch and math barriers
+// aligned, especially the dispatch grid sync after lane-zero polling.
+#define DG_SM90_MOE_CROSS_SYNC ptx::sync_unaligned
+#define DG_SM90_MOE_ARRIVE "barrier.arrive %0, %1;"
+#else
+#define DG_SM90_MOE_CROSS_SYNC ptx::sync_aligned
+#define DG_SM90_MOE_ARRIVE "bar.arrive %0, %1;"
+#endif
 
 namespace deep_gemm {
 
@@ -142,6 +153,9 @@ template <
     // split-K K-range of half 1 in sixteenths (scheduler kSplitKHalf1Sixteenths; 8 = even split)
     uint32_t kSplitKHalf1Sixteenths = 8,
     bool kMXFP4Preexpanded = false,
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+    uint32_t kNumBorrowedSlots = 0,
+#endif
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
     uint32_t L2_SHAPE_N = kHidden,
@@ -153,6 +167,9 @@ template <
     uint32_t kNumThreads = kNumDispatchThreads + kNumNonEpilogueThreads + kNumEpilogueThreads,
     uint32_t kNumTokensPerWarp = 32 / kNumTopk,
     uint32_t kNumExpertsPerRank = kNumExperts / kNumRanks
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+        + kNumBorrowedSlots
+#endif
 >
 CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void
 sm90_fp8_fp4_mega_moe_impl(void* y,
@@ -176,7 +193,15 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                        const float* __restrict__ l2_mxfp4_secondary,
                        // kMXFP4DecodeMode 3..7 only: the tiled packed weights [E, N / 256, K / 128, 16 KiB]
                        const uint8_t* __restrict__ l1_mxfp4_tiled_w,
-                       const uint8_t* __restrict__ l2_mxfp4_tiled_w) {
+                       const uint8_t* __restrict__ l2_mxfp4_tiled_w
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+                       , const __grid_constant__ comm::DynamicMigrationParams<> mig_params
+                       , const __grid_constant__ cute::TmaDescriptor borrowed_l1_b0
+                       , const __grid_constant__ cute::TmaDescriptor borrowed_l1_b1
+                       , const __grid_constant__ cute::TmaDescriptor borrowed_l2_b0
+                       , const __grid_constant__ cute::TmaDescriptor borrowed_l2_b1
+#endif
+                       ) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 900) and (__CUDA_ARCH__ < 1000)) or defined(__CLION_IDE__)
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
 
@@ -202,6 +227,17 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     DG_STATIC_ASSERT(kL2ActSFK == 64 or kL2ActSFK == 128, "L2 activation SF granularity must be 64 or 128 K");
     DG_STATIC_ASSERT(kL2StageMode == 0 or kL2StageMode == 2 or kL2StageMode == 4,
                      "L2 staging mode: 0 column passes, 2 row passes (STS), 4 row passes (stmatrix)");
+#ifndef DG_SM90_DYNAMIC_MIGRATION
+    constexpr uint32_t kNumBorrowedSlots = 0;
+#endif
+    constexpr bool kEnableDynamicMigration = kNumBorrowedSlots > 0;
+    constexpr uint32_t kNumNativeExperts = kNumExperts / kNumRanks;
+    constexpr uint32_t kNumLocalSlots = kNumNativeExperts + kNumBorrowedSlots;
+    DG_STATIC_ASSERT(!kEnableDynamicMigration || (kNumRanks <= 16 && kEarlyCombineMode <= 1 &&
+                     (kEarlyCombineMode == 0 || BLOCK_M == 128) &&
+                     kSplitKMaxTokens == 0 && !kMXFP4Preexpanded &&
+                     (kClusterSize == 1 || (!kMXFP4Weights && kMulticastOnB))),
+                     "Migration requires BM128 for early combine, no split-K, packed weights and FP8-only multicast");
     DG_STATIC_ASSERT(kEarlyCombineMode <= 1, "early combine: 0 off, 1 on");
     DG_STATIC_ASSERT(kPullPublishBatch == 1 or not kPullEagerPublish, "the eager publish is defined for the per-row publish path (the batch rule wins)");
     DG_STATIC_ASSERT(kNumRanks <= 32 and kNumRanks <= kNumDispatchThreads, "low-latency head: one count flag per lane / dispatch thread");
@@ -259,7 +295,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     // completes on per-source release flags instead of an all-rank barrier.
     auto workspace = layout::SM90FP8FP4Workspace(
         sym_buffer.get_base_ptr(), kNumRanks, kNumExperts, kNumMaxTokensPerRank, kNumTopk,
-        kRingCoversFullPool ? 0 : kNumRingTokens);
+        kRingCoversFullPool ? 0 : kNumRingTokens, kNumBorrowedSlots);
 
     // Ring translation layer: the scheduler produces absolute pool indices; ring mode maps them onto a fixed-capacity set of
     // physical slots. `kRingCoversFullPool` degrades to the identity mapping.
@@ -649,6 +685,17 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         }
     } else if (warp_idx == 1) {
         // Init dispatch m-barriers
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+        // A single elected issuer avoids a divergent-address mbarrier.init.
+        if (cute::elect_one_sync()) {
+            #pragma unroll
+            for (uint32_t i = 0; i < kNumDispatchWarps; ++i) {
+                dispatch_barriers[i]->init(1);
+                if constexpr (kEarlyCombine)
+                    ec_barriers[i]->init(1);
+            }
+        }
+#else
         #pragma unroll
         for (uint32_t i = lane_idx; i < kNumDispatchWarps; i += 32)
             dispatch_barriers[i]->init(1);
@@ -657,6 +704,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
             for (uint32_t i = lane_idx; i < kNumDispatchWarps; i += 32)
                 ec_barriers[i]->init(1);
         }
+#endif
         cutlass::arch::fence_barrier_init();
     } else if (warp_idx == 2) {
         // Init GEMM full/empty barriers and combine barriers
@@ -689,6 +737,13 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     // before any role touches the workspace; SM0's flip in the tail is ordered behind every read of this launch (loaders and
     // math warps sync with their dispatch warps before those pass the routing / tag-1 grid syncs that precede SM0's tail)
     workspace.t2_bank = ptx::ld_relaxed_sys(workspace.get_t2_parity_ptr()) & 1u;
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+    const uint32_t migration_epoch = *mig_params.epoch_ptr;
+    const uint32_t migration_bank = migration_epoch & 1u;
+    const auto* local_bank = static_cast<const uint8_t*>(mig_params.peer_banks[sym_buffer.rank_idx]) +
+                             migration_bank * mig_params.bank_stride_bytes;
+    const auto* local_ready = mig_params.peer_ready[sym_buffer.rank_idx] + migration_bank * kNumBorrowedSlots;
+#endif
 
     // =====================================================================
     // Scheduler (cluster=1 / 2)
@@ -702,7 +757,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         BLOCK_M, BLOCK_N, BLOCK_K,
         L1_SHAPE_N, L1_SHAPE_K,
         L2_SHAPE_N, L2_SHAPE_K,
-        kNumExpertsPerRank, kNumExpertsPerWave,
+        kNumLocalSlots, kNumExpertsPerWave,
         kNumSMs, kNumRanks,
         kMulticastOnB,
         kNumExpertsPerLane, kNumL1BlockNs, kNumL2BlockNs,
@@ -747,7 +802,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t kMXFP4CDFreeBarrierIdx = kDispatchWithLoadersBarrierIdx + 1;
     DG_STATIC_ASSERT(not kMXFP4SplitCDFree or (not kMXFP4SplitM and kMXFP4CDFreeBarrierIdx < 16), "Out of named barriers");
     const auto mxfp4_splitm_bar_arrive = [](const uint32_t& barrier_idx) {
-        asm volatile("bar.arrive %0, %1;" :: "r"(barrier_idx), "r"(kNumEpilogueThreads) : "memory");
+        asm volatile(DG_SM90_MOE_ARRIVE :: "r"(barrier_idx), "r"(kNumEpilogueThreads) : "memory");
     };
 
     // Cross-rank NVLink barrier tag (the head and the tail need no all-rank barrier: the head completes on per-source
@@ -759,15 +814,19 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     // 128*104 + 256*200 = 64512 registers; MXFP4 split-N uses 128*48 + 256*224 = 63488.
     constexpr bool kSplitMWide = kNumEpilogueThreads == 256 and BLOCK_M == 128 and BLOCK_N == 256 and
                                  kNumDispatchThreads == 64 and kNumNonEpilogueThreads == 64;
+    // The owner push and the alternate TMA maps share the mixed warpgroup.
+    // Split-N needs more than the native 48 registers here. Keep the same
+    // CTA ceiling with 128 * 88 + 256 * 208 = 64512 on migrated MXFP4.
+    constexpr bool kMigrationSplitN = kEnableDynamicMigration && !kSplitMWide && kNumEpilogueThreads == 256;
     constexpr uint32_t kNumEpilogueRegisters    =
         kEpilogueRegisterBudget == 0 ?
             (kNumEpilogueThreads == 512 ? 112 :
                 (kSplitMWide ? 200 :
-                (kNumEpilogueThreads == 256 ? (kMXFP4Weights ? 224u : 168u) :
+                (kNumEpilogueThreads == 256 ? (kMXFP4Weights ? (kMigrationSplitN ? 208u : 224u) : 168u) :
                     (kNumThreads <= 256u ? 256 : 208)))) :
             kEpilogueRegisterBudget;
     constexpr uint32_t kNumDispatchRegisters =
-        kNumEpilogueThreads == 512 ? 32 : (kSplitMWide ? 104 : 48);
+        kNumEpilogueThreads == 512 ? 32 : (kSplitMWide ? 104 : (kMigrationSplitN ? 88 : 48));
     constexpr uint32_t kNumNonEpilogueRegisters =
         kNumEpilogueThreads == 512 ? 24 : (kSplitMWide ? 104 : 40);
     constexpr uint32_t kNumMixedRoleThreads = kNumDispatchThreads % 128;
@@ -860,7 +919,26 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
 
         // Write source token-topk indices to remote ranks
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+        const bool mig_bypass = __ldg(mig_params.send_meta + 1) != 0;
+#endif
         read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+            if constexpr (kEnableDynamicMigration) {
+                const auto offset = atomicAdd_block(smem_expert_count + expert_idx, 1);
+                uint32_t rank, slot, index;
+                if (mig_bypass) {
+                    rank = expert_idx / kNumNativeExperts;
+                    slot = expert_idx % kNumNativeExperts;
+                    index = offset;
+                } else {
+                    comm::route_cut_lookup<kNumRanks, kNumNativeExperts, kNumBorrowedSlots>(
+                        mig_params, expert_idx, offset, rank, slot, index);
+                }
+                *sym_buffer.map(workspace.get_src_token_topk_idx_ptr(slot, sym_buffer.rank_idx, index), rank) = token_topk_idx;
+                return;
+            }
+#endif
             const auto dst_rank_idx = expert_idx / kNumExpertsPerRank;
             const auto dst_slot_idx = atomicAdd_block(smem_expert_count + expert_idx, 1);
             const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
@@ -875,7 +953,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
         for (uint32_t i = thread_idx; i < kNumTileTableEntries; i += kNumDispatchThreads)
             ptx::st_shared(tile_table + i, 0xffffffffu, 0xffffffffu);
-        ptx::sync_aligned(kNumDispatchWithLoadersThreads, kDispatchWithLoadersBarrierIdx);
+        DG_SM90_MOE_CROSS_SYNC(kNumDispatchWithLoadersThreads, kDispatchWithLoadersBarrierIdx);
 
 #if defined(DG_SM90_ROUTED_HEADONLY)
         // CTA0's named barriers order all local source-index writes before
@@ -888,6 +966,16 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         );
 
         if (sm_idx == 0) {
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+            if constexpr (kEnableDynamicMigration) {
+                constexpr int words = kNumRanks * kNumLocalSlots;
+                const auto* plan = mig_params.planned_recv + migration_bank * words;
+                for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads)
+                    *workspace.get_expert_send_count_ptr(i) = 0;
+                for (uint32_t i = thread_idx; i < words; i += kNumDispatchThreads)
+                    *workspace.get_expert_recv_count_ptr(i / kNumLocalSlots, i % kNumLocalSlots) = plan[i];
+            } else
+#endif
             {
                 // loads first, then the
                 // recv-count stores; no sum atomics -- the release flag below publishes the counts
@@ -927,8 +1015,8 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
             // Zero the previous generation's bank (SM90FP8FP4Workspace::t2_bank): every remote generation-(g - 1) write into it precedes that
             // rank's launch-g count flag, acquired above; the remote generation-(g + 1) writes follow our tag-2 signal, ordered behind
             // these stores by the DISPATCH_SYNC_DONE barrier (math warps) -> tag-2 grid sync 1 (release). Bank layout (u32 words):
-            // [recv_count u64 x kNumExperts | recv_count_sum u64 x kNumExpertsPerRank] then [flags | tile counts | count flags]
-            constexpr uint32_t kNumT2CountWords = 2 * (kNumExperts + kNumExpertsPerRank);
+            // [recv_count u64 x (kNumRanks * kNumLocalSlots) | recv_count_sum u64 x kNumExpertsPerRank] then [flags | tile counts | count flags]
+            constexpr uint32_t kNumT2CountWords = 2 * (kNumRanks * kNumLocalSlots + kNumLocalSlots);
             constexpr uint32_t kNumT2Words = kNumT2CountWords + kNumExperts + kNumExpertsPerRank + kNumRanks;
             constexpr uint32_t kNumT2WordsPerCTA = math::constexpr_ceil_div(kNumT2Words, kNumSMs);
             DG_STATIC_ASSERT(kNumT2WordsPerCTA <= kNumDispatchThreads, "one bank word per dispatch thread");
@@ -995,6 +1083,28 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         uint32_t expert_pool_block_offset = 0;
 
         constexpr uint32_t kNumGlobalWarps = kNumSMs * kNumDispatchWarps;
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+        int next_send = mig_params.send_meta[0] ? 0 : -1;
+        constexpr uint32_t first_push = math::constexpr_min(kL2LagUnits ? 4u : kNumExpertsPerWave, kNumNativeExperts);
+        constexpr uint32_t push_stride = 1;
+        const auto push = [&]() {
+            // All lanes must participate in each task, even when a warp had
+            // no row to pull. The sender's pending TMA stores precede the copy.
+            if (lane_idx == 0) {
+                ptx::tma_store_wait<0>();
+                if constexpr (kPullBatched) {
+                    flush_pending();
+                } else if (pending_arrival_ptr != nullptr) {
+                    ptx::red_add_rel(pending_arrival_ptr, pending_arrival_add);
+                    pending_arrival_ptr = nullptr;
+                }
+            }
+            __syncwarp();
+            next_send = comm::owner_push_expert_weights<kNumBorrowedSlots>(
+                mig_params, sm_idx * kNumDispatchWarps + warp_idx, kNumGlobalWarps,
+                migration_bank, migration_epoch, next_send);
+        };
+#endif
         // A dispatch warp may need a reused ring slot before its first-row
         // publication. Wake the deferred B loader before waiting on that slot.
         constexpr bool kBFDSlotWait = kBFillDefer and kNumRingBlocks <= math::constexpr_min(
@@ -1011,6 +1121,13 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 if (current_expert_idx >= kNumExpertsPerRank)
                     break;
 
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+                if constexpr (kEnableDynamicMigration) {
+                    while (next_send >= 0 && current_expert_idx >=
+                           min(first_push + next_send * push_stride, kNumNativeExperts))
+                        push();
+                }
+#endif
                 if (old_expert_idx != current_expert_idx) {
                     old_expert_idx = current_expert_idx;
                     #pragma unroll
@@ -1238,6 +1355,10 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         }
         __syncwarp();
 
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+        if constexpr (kEnableDynamicMigration)
+            while (next_send >= 0) push();
+#endif
         // ================= Early combine on the dispatch warps (see the template parameter) =================
         // Source (warp 0, kEarlyCombinePublish): the math warps bump smem_ec_tiles (release.cta) per warp per L2 tile after their
         // scatter stores; warp 0 walks the tile table in step: one fence.acq_rel.gpu per batch of finished tiles, one relaxed
@@ -1250,6 +1371,9 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
             bool ec_table_done = false;
             const auto ec_publish = [&]() {
                 if constexpr (kEarlyCombinePublish) {
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+                    if (!mig_bypass) return;  // Split experts cannot publish a rank-local completion.
+#endif
                     const uint32_t tiles_done = ptx::ld_acquire_cta_shared(smem_ec_tiles);
                     const bool all_done = ec_table_done or ptx::ld_acquire_cta_shared(smem_ec_done) != 0;
                     if (ec_table_done or (not all_done and tiles_done == ec_tiles_published))
@@ -1286,7 +1410,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                                 // this CTA scattered the expert's last tile: the sys fence is the acquire side of the count (the
                                 // other CTAs' releases) and the release side of the flags every rank's dispatch warps poll
                                 ptx::fence_acq_rel_sys();
-                                const auto flag_ptr = workspace.get_expert_done_flag_ptr(sym_buffer.rank_idx * kNumExpertsPerRank + e);
+                                const auto flag_ptr = workspace.get_expert_done_flag_ptr(sym_buffer.rank_idx * kNumNativeExperts + e);
                                 #pragma unroll
                                 for (uint32_t r = 0; r < kNumRanks; ++ r)
                                     ptx::red_add_relaxed_sys(sym_buffer.map(flag_ptr, r), 1u);
@@ -1344,8 +1468,20 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
 
                 DG_STATIC_ASSERT(kNumDispatchWarps >= 2, "Not enough dispatch warps");
                 if (warp_idx == 1) {
-                    if (cute::elect_one_sync() and cumulative_local_expert_recv_stats != nullptr)
+                    if (cute::elect_one_sync() and cumulative_local_expert_recv_stats != nullptr) {
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+                        if constexpr (kEnableDynamicMigration) {
+                            if (i < kNumNativeExperts) {
+                                int original = 0;
+                                for (uint32_t r = 0; r < kNumRanks; ++r)
+                                    original += mig_params.global_hist[(migration_bank * kNumRanks + r) * kNumExperts +
+                                                                       sym_buffer.rank_idx * kNumNativeExperts + i];
+                                ptx::red_add(cumulative_local_expert_recv_stats + i, original);
+                            }
+                        } else
+#endif
                         ptx::red_add(cumulative_local_expert_recv_stats + i, static_cast<int>(num_recv_tokens));
+                    }
                     __syncwarp();
                 }
 
@@ -1374,7 +1510,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     // =====================================================================
     } else if (warp_idx == kNumDispatchWarps) {
         // the tile table is initialised by the dispatch warps after routing (its head is the routing-count region)
-        ptx::sync_aligned(kNumDispatchWithLoadersThreads, kDispatchWithLoadersBarrierIdx);
+        DG_SM90_MOE_CROSS_SYNC(kNumDispatchWithLoadersThreads, kDispatchWithLoadersBarrierIdx);
 
         auto process_a_sfa_block = [&](const auto& block_phase,
                                        const uint32_t& local_expert_idx,
@@ -1484,18 +1620,49 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
 
     } else if (warp_idx == kNumDispatchWarps + 1) {
         // publish only into the initialised table (see the A loader / the dispatch warps)
-        ptx::sync_aligned(kNumDispatchWithLoadersThreads, kDispatchWithLoadersBarrierIdx);
+        DG_SM90_MOE_CROSS_SYNC(kNumDispatchWithLoadersThreads, kDispatchWithLoadersBarrierIdx);
         bool bfd_pending = kBFillDefer;   // deferred ring fill: the ring fill waits for the CTA's dispatch warps' first-row publishes
 
         // early combine: the previous tile was an L2 tile whose "scatter issued" signal is still owed (see smem_ec_tiles)
         bool ec_prev_l2 = false;
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+        uint32_t ready_slots_mask = 0;
+#endif
         auto process_b_block = [&](const sched::BlockPhase& block_phase,
                                    const uint32_t& local_expert_idx,
                                    const uint32_t& num_k_blocks,
                                    const uint32_t& m_block_idx, const uint32_t& n_block_idx) {
+#ifndef DG_SM90_DYNAMIC_MIGRATION
             const auto tensor_map_b_ptr =
                 block_phase == sched::BlockPhase::Linear2 ? &tensor_map_l2_weights : &tensor_map_l1_weights;
 
+#else
+            auto tensor_map_b_ptr =
+                block_phase == sched::BlockPhase::Linear2 ? &tensor_map_l2_weights : &tensor_map_l1_weights;
+            uint32_t weight_expert_idx = local_expert_idx;
+            const bool borrowed = local_expert_idx >= kNumNativeExperts;
+            const bool second = block_phase == sched::BlockPhase::Linear2;
+            if constexpr (kEnableDynamicMigration) {
+                if (borrowed) {
+                    weight_expert_idx -= kNumNativeExperts;
+                    const uint32_t bit = 1u << weight_expert_idx;
+                    // Each CTA's B loader acquires independently, before
+                    // selecting the descriptor or issuing any multicast.
+                    if (!(ready_slots_mask & bit)) {
+                        if (cute::elect_one_sync()) {
+                            comm::wait_migration_epoch(local_ready + weight_expert_idx, migration_epoch);
+                            asm volatile("fence.proxy.async.global;" ::: "memory");
+                        }
+                        __syncwarp();
+                        ready_slots_mask |= bit;
+                    }
+                    if constexpr (!kMXFP4Tiled)
+                        tensor_map_b_ptr = second ? (migration_bank ? &borrowed_l2_b1 : &borrowed_l2_b0)
+                                                  : (migration_bank ? &borrowed_l1_b1 : &borrowed_l1_b0);
+                }
+            }
+
+#endif
             const uint32_t shape_n = block_phase == sched::BlockPhase::Linear2 ? L2_SHAPE_N : L1_SHAPE_N;
 
             // B multicast validity.
@@ -1529,7 +1696,11 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 }
 
                 if (cute::elect_one_sync()) {
+#ifndef DG_SM90_DYNAMIC_MIGRATION
                     const uint32_t n_idx = local_expert_idx * shape_n + n_block_idx * BLOCK_N;
+#else
+                    const uint32_t n_idx = weight_expert_idx * shape_n + n_block_idx * BLOCK_N;
+#endif
                     const uint32_t k_idx = (k_block_base + k_block_idx) * BLOCK_K;
 
                     // TMA load B (weight SF is now loaded directly by math warps from global)
@@ -1539,6 +1710,9 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                         if constexpr (kMXFP4Tiled) {
                             // tiled layout: the stage is the contiguous 16 KiB chunk (n_idx / 256, k-block) of [E * N / 256, K / 128]
                             const uint8_t* w_base = block_phase == sched::BlockPhase::Linear2 ? l2_mxfp4_tiled_w : l1_mxfp4_tiled_w;
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+                            if (borrowed) w_base = local_bank + mig_params.plane_offsets[second ? 2 : 0];
+#endif
                             const uint32_t num_k_chunks = (block_phase == sched::BlockPhase::Linear2 ? L2_SHAPE_K : L1_SHAPE_K) / BLOCK_K;
                             ptx::tma_load_1d(smem_b[stage_idx],
                                              w_base + (static_cast<uint64_t>(n_idx / BLOCK_N) * num_k_chunks + k_block_base + k_block_idx) * SMEM_B_SIZE_PER_STAGE,
@@ -1550,10 +1724,17 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                         }
                         if constexpr (not kMXFP4Preexpanded) {
                             const uint8_t* sfb_base = block_phase == sched::BlockPhase::Linear2 ? l2_mxfp4_sfb : l1_mxfp4_sfb;
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+                            if (borrowed) sfb_base = local_bank + mig_params.plane_offsets[second ? 3 : 1];
+#endif
                             const uint32_t sfb_k_stride = (block_phase == sched::BlockPhase::Linear2 ? L2_SHAPE_K : L1_SHAPE_K) / kMXFP4GranK;
                             // (expert * shape_n + n) rows of sfb_k_stride bytes per expert, re-laid out as [K/128][N][4] per expert
                             const uint8_t* sfb_src = sfb_base +
+#ifndef DG_SM90_DYNAMIC_MIGRATION
                                 static_cast<uint64_t>(local_expert_idx) * shape_n * sfb_k_stride +
+#else
+                                static_cast<uint64_t>(weight_expert_idx) * shape_n * sfb_k_stride +
+#endif
                                 static_cast<uint64_t>(k_block_base + k_block_idx) * shape_n * (BLOCK_K / kMXFP4GranK) +
                                 static_cast<uint64_t>(n_block_idx) * BLOCK_N * (BLOCK_K / kMXFP4GranK);
                             ptx::tma_load_1d(smem_sfb[stage_idx], sfb_src, full_barriers[stage_idx], SMEM_SFB_SIZE_PER_STAGE,
@@ -1629,6 +1810,11 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         // the next tile's weight SF, loaded by math warp 0 (lanes j < 32: L1 gate / up SF of
         // k-block j, L2 lo / hi SF) under the drain of the current tile's k-block num_k - 2 and stored in the next prologue.
         // sf_pf_key identifies the tile the values belong to (1 | is_l1 << 1 | sf_n_block << 2 | expert << 10; 0 = none).
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+        // Math loads SF through the generic proxy and must acquire the
+        // producer's release independently of the B loader's TMA fence.
+        uint32_t math_ready_slots_mask = 0;
+#endif
         uint32_t sf_pf_key = 0;
         float sf_pf_v0 = 0.0f, sf_pf_v1 = 0.0f;
 
@@ -1669,7 +1855,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         const auto mxfp4_cd_free_sync = [&]() {
             if constexpr (kMXFP4SplitCDFree) {
                 if (mxfp4_cd_free_pending) {
-                    ptx::sync_aligned(kNumEpilogueThreads, kMXFP4CDFreeBarrierIdx);
+                    DG_SM90_MOE_CROSS_SYNC(kNumEpilogueThreads, kMXFP4CDFreeBarrierIdx);
                     mxfp4_cd_free_pending = false;
                 }
             }
@@ -1740,6 +1926,23 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
             // prologue prefetch: warp 0 holds this tile's SF in registers when its peek at the previous tile's k-block num_k - 2 saw this
             // entry published (warp-uniform: the key is lane-uniform in warp 0 and 0 in the other warps, whose staging loop
             // is empty anyway). The stores below are the loads of the else branch evaluated earlier: same values.
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+            const float* sf_l1 = l1_weights_sf;
+            const float* sf_l2 = l2_weights_sf;
+            uint32_t sf_expert = local_expert_idx;
+            if constexpr (kEnableDynamicMigration && !kMXFP4Weights) {
+                if (local_expert_idx >= kNumNativeExperts) {
+                    sf_expert -= kNumNativeExperts;
+                    const uint32_t bit = 1u << sf_expert;
+                    if (!(math_ready_slots_mask & bit)) {
+                        comm::wait_migration_epoch(local_ready + sf_expert, migration_epoch);
+                        math_ready_slots_mask |= bit;
+                    }
+                    sf_l1 = reinterpret_cast<const float*>(local_bank + mig_params.plane_offsets[1]);
+                    sf_l2 = reinterpret_cast<const float*>(local_bank + mig_params.plane_offsets[3]);
+                }
+            }
+#endif
             bool sf_pf_hit = false;
             if constexpr (kSFProloguePrefetch) {
                 const uint32_t my_key = 1u | ((block_phase == sched::BlockPhase::Linear1 ? 1u : 0u) << 1) | (sf_n_block_idx << 2) |
@@ -1762,14 +1965,22 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
             } else if (block_phase == sched::BlockPhase::Linear1) {
                 const uint32_t gate_n = sf_n_block_idx / 2u;
                 const uint32_t up_n   = kL1SFGateBlks + gate_n;
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+                const float* expert_base = sf_l1 + sf_expert * kL1SFPerExpert;
+#else
                 const float* expert_base = l1_weights_sf + local_expert_idx * kL1SFPerExpert;
+#endif
                 #pragma unroll
                 for (uint32_t j = thread_idx_in_wg; j < kL1SFKBlocks; j += 128) {
                     smem_weight_sf_wg[j] = __ldg(expert_base + gate_n * kL1SFKBlocks + j);
                     smem_weight_sf_wg[kL1SFKBlocks + j] = __ldg(expert_base + up_n * kL1SFKBlocks + j);
                 }
             } else {
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+                const float* sf_row = sf_l2 + sf_expert * kL2SFPerExpert + sf_n_block_idx * kL2SFKBlocks;
+#else
                 const float* sf_row = l2_weights_sf + local_expert_idx * kL2SFPerExpert + sf_n_block_idx * kL2SFKBlocks;
+#endif
                 #pragma unroll
                 for (uint32_t j = thread_idx_in_wg; j < kNumSFGroupsPerWG * kL2SFKBlocks; j += 128)
                     smem_weight_sf_wg[j] = __ldg(sf_row + j);
@@ -1789,6 +2000,10 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                     if (tag == 1u or tag == 2u) {
                         uint32_t nx_expert, nx_n_block;
                         nx_expert = tag_word & ((1u << Sched::kEBits) - 1u);
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+                        // Never speculate past the native array or before ready.
+                        if (nx_expert >= kNumNativeExperts) return;
+#endif
                         nx_n_block = (tag_word >> (Sched::kEBits + Sched::kMBits)) & ((1u << Sched::kNBits) - 1u);
                         const uint32_t nx_sf_n = kSplitNSharesWeightSF ? nx_n_block
                             : ((nx_n_block * kWarpgroupSplitN + epilogue_wg_n_idx) * kNumSFGroupsPerWG);
@@ -1840,8 +2055,19 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
             float mxfp4_weight_scale = 1.0f, mxfp4_act_scale_mul = 1.0f;
             constexpr float kMaxSecondaryBeforeX64 = 0x1p121f;
             if constexpr (kMXFP4Weights) {
+#ifndef DG_SM90_DYNAMIC_MIGRATION
                 const float secondary = __ldg((block_phase == sched::BlockPhase::Linear1 ? l1_mxfp4_secondary : l2_mxfp4_secondary) +
                                               local_expert_idx);
+#else
+                const float* secondary_ptr = block_phase == sched::BlockPhase::Linear1 ? l1_mxfp4_secondary : l2_mxfp4_secondary;
+                uint32_t secondary_idx = local_expert_idx;
+                if (local_expert_idx >= kNumNativeExperts) {
+                    secondary_ptr = block_phase == sched::BlockPhase::Linear1 ?
+                        mig_params.borrowed_l1_secondary : mig_params.borrowed_l2_secondary;
+                    secondary_idx = migration_bank * 2 * kNumBorrowedSlots + local_expert_idx - kNumNativeExperts;
+                }
+                const float secondary = __ldg(secondary_ptr + secondary_idx);
+#endif
                 if constexpr (kMXFP4SplitM) {
                     // split-M: the raw secondary, compensated after the mainloop (mxfp4_splitm_mainloop). Compensated here, its compare
                     // waited for the load in front of the first WGMMA of a pre-decoded tile (no full-barrier wait in between)
@@ -2470,9 +2696,9 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                     const uint32_t peer_wg_idx = epilogue_wg_idx ^ 1u;
                     // see kMXFP4SplitMReadyBarrierIdx: arrive on this warpgroup's barrier, sync on the peer's (256 threads each)
                     const auto ready_arrive = [&](const uint32_t& b) { mxfp4_splitm_bar_arrive(kMXFP4SplitMReadyBarrierIdx + epilogue_wg_idx * 2 + b); };
-                    const auto ready_wait   = [&](const uint32_t& b) { ptx::sync_aligned(kNumEpilogueThreads, kMXFP4SplitMReadyBarrierIdx + peer_wg_idx * 2 + b); };
+                    const auto ready_wait   = [&](const uint32_t& b) { DG_SM90_MOE_CROSS_SYNC(kNumEpilogueThreads, kMXFP4SplitMReadyBarrierIdx + peer_wg_idx * 2 + b); };
                     const auto free_arrive  = [&](const uint32_t& b) { mxfp4_splitm_bar_arrive(kMXFP4SplitMFreeBarrierIdx + epilogue_wg_idx * 2 + b); };
-                    const auto free_wait    = [&](const uint32_t& b) { ptx::sync_aligned(kNumEpilogueThreads, kMXFP4SplitMFreeBarrierIdx + peer_wg_idx * 2 + b); };
+                    const auto free_wait    = [&](const uint32_t& b) { DG_SM90_MOE_CROSS_SYNC(kNumEpilogueThreads, kMXFP4SplitMFreeBarrierIdx + peer_wg_idx * 2 + b); };
                     const auto desc_b_buf0 = mma::sm90::make_smem_desc(smem_expanded_b, 0, 128, 1024);
                     // warpgroup-wide OR of one predicate per thread, returned to every thread (the warpgroup's named barrier)
                     const auto mxfp4_wg_vote_or = [&](const bool& pred) {
@@ -2924,7 +3150,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                                     }
                                 }
                                 if (epilogue_wg_idx == 0) {
-                                    ptx::sync_aligned(kNumEpilogueThreads, kMXFP4SplitMSwapStagedBarrierIdx);
+                                    DG_SM90_MOE_CROSS_SYNC(kNumEpilogueThreads, kMXFP4SplitMSwapStagedBarrierIdx);
                                     #pragma unroll
                                     for (uint32_t i = 0; i < kAccumPerThread / 4; ++ i) {
                                         // column c = 8 i + 2 col: warpgroup half c / 128, M64 half (c / 64) % 2, row c % 64
@@ -2944,7 +3170,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                                     mxfp4_splitm_bar_arrive(kMXFP4SplitMSwapReadBarrierIdx);
                                 } else {
                                     mxfp4_splitm_bar_arrive(kMXFP4SplitMSwapStagedBarrierIdx);
-                                    ptx::sync_aligned(kNumEpilogueThreads, kMXFP4SplitMSwapReadBarrierIdx);
+                                    DG_SM90_MOE_CROSS_SYNC(kNumEpilogueThreads, kMXFP4SplitMSwapReadBarrierIdx);
                                 }
                             } else {
                                 // kSwapDual: one M64 half per pass, so a half's accumulators die while the receiving columns fill (live
@@ -2980,7 +3206,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                                         ptx::st_shared(stg + l0 * 64 + ((n0 + 8) ^ swz(t0)), swap_fin[p][i * 4 + 2]);
                                         ptx::st_shared(stg + l1 * 64 + ((n0 + 8) ^ swz(t1)), swap_fin[p][i * 4 + 3]);
                                     }
-                                    ptx::sync_aligned(kNumEpilogueThreads, kMXFP4SplitMSwapStagedBarrierIdx);
+                                    DG_SM90_MOE_CROSS_SYNC(kNumEpilogueThreads, kMXFP4SplitMSwapStagedBarrierIdx);
                                     #pragma unroll
                                     for (uint32_t w = 0; w < kNumEpilogueWarpgroups; ++ w) {
                                         // M64 half p of warpgroup w's weight rows: columns c = 8 i + 2 col in [128 w + 64 p, + 64)
@@ -3008,7 +3234,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                                     }
                                     // the next pass rewrites the staging; after the last one the epilogue writes the CD tile and the next
                                     // tile's decode the tile halves
-                                    ptx::sync_aligned(kNumEpilogueThreads, kMXFP4SplitMSwapReadBarrierIdx);
+                                    DG_SM90_MOE_CROSS_SYNC(kNumEpilogueThreads, kMXFP4SplitMSwapReadBarrierIdx);
                                 }
                             }
                         }
@@ -3836,7 +4062,16 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
             }
 
             // Skip epilogue when block is past valid M (still must release via empty)
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+            // On an FP8 split-M tail, WG1 can have no rows while WG0 stores.
+            // Both must reach the same aligned barrier PC before publishing.
+            constexpr bool kJoinTail = not kMXFP4Weights and kWarpgroupSplitM > 1;
+            const bool join_tail = kJoinTail and (block_phase == sched::BlockPhase::Linear1
+                                                  ? kL2ArrivalNeedsFullSync : kL2EpilogueRequiresFullSync);
+            if (row_base >= valid_m and not join_tail) {
+#else
             if (row_base >= valid_m) {
+#endif
                 if (block_phase == sched::BlockPhase::Linear1) {
                     if constexpr (kMXFP4SplitMWGPublish and not kRingCoversFullPool) {
                         // this half's arrival and slot release; it wrote nothing, so a relaxed red (the release sequence of the
@@ -3875,7 +4110,9 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 }
 
                 {
-
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+                if (not kJoinTail or row_base < valid_m) {
+#endif
                 if (mxfp4_direct_swap) {
                     // MXFP4 swap tile, direct epilogue on the swap accumulator layout. Thread (warp w, lane l) holds, per weight half h, the
                     // gate (weight row 16 (4 h + w) + l / 4) and up (+ 8) rows of post-SwiGLU column oc_h = 8 (4 h + w) + l / 4 (the
@@ -4191,6 +4428,9 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                         cute::tma_store_arrive();
                     }
                 }
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+                }
+#endif
                 __syncwarp();
                 if constexpr (kMXFP4SplitMDeferPublish) {
                     DG_STATIC_ASSERT(not kMXFP4SplitMDeferPublish or (not kSplitNSharesSF and (kL2ArrivalCounter or not kRingCoversFullPool)),
@@ -4254,7 +4494,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 // warpgroup so it cannot overwrite the joint smem tile in the next block until that store has drained.
                 if constexpr (kMXFP4SplitCDFree) {
                     if (epilogue_wg_n_idx == 0 and warp_idx_in_wg == 0)
-                        asm volatile("bar.arrive %0, %1;" :: "r"(kMXFP4CDFreeBarrierIdx), "r"(kNumEpilogueThreads) : "memory");
+                        asm volatile(DG_SM90_MOE_ARRIVE :: "r"(kMXFP4CDFreeBarrierIdx), "r"(kNumEpilogueThreads) : "memory");
                     else
                         mxfp4_cd_free_pending = true;
                 } else if constexpr (kSplitNSharesSF) {
@@ -4263,6 +4503,9 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 }
             } else {
                 // ---------------- L2 EPILOGUE: BF16 cast + NVLink scatter ----------------
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+                if (not kJoinTail or row_base < valid_m) {
+#endif
                 constexpr bool kFullRowL2Stage = kL2StageMode == 2 or kL2StageMode == 4;
                 constexpr bool kL2MetaPrefetch = kFullRowL2Stage, kL2StageSwizzle = kFullRowL2Stage;
                 constexpr bool kL2EpiSparse = BLOCK_M == 64 and kL2StageMode == 0;
@@ -4569,6 +4812,9 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 }
                 }
 
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+                }
+#endif
                 if constexpr (kL2EpilogueRequiresFullSync) {
                     sync_tile_math();
                 }
@@ -4624,8 +4870,8 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         mxfp4_flush_pub();
         // MXFP4 split-M: consume the peer's one free arrival per tile that no decode took (the initial ones, shifted to the end)
         if constexpr (kMXFP4SplitM) {
-            ptx::sync_aligned(kNumEpilogueThreads, kMXFP4SplitMFreeBarrierIdx + (epilogue_wg_idx ^ 1u) * 2 + 0);
-            ptx::sync_aligned(kNumEpilogueThreads, kMXFP4SplitMFreeBarrierIdx + (epilogue_wg_idx ^ 1u) * 2 + 1);
+            DG_SM90_MOE_CROSS_SYNC(kNumEpilogueThreads, kMXFP4SplitMFreeBarrierIdx + (epilogue_wg_idx ^ 1u) * 2 + 0);
+            DG_SM90_MOE_CROSS_SYNC(kNumEpilogueThreads, kMXFP4SplitMFreeBarrierIdx + (epilogue_wg_idx ^ 1u) * 2 + 1);
         }
 
         mxfp4_cd_free_sync();   // the combine reuses the CD region
@@ -4830,6 +5076,10 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 bool p = my_token(j) < num_tokens;
                 wc_pending |= p ? (1u << j) : 0u;
             }
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+            const bool ec_mig_bypass = __ldg(mig_params.send_meta + 1) != 0;
+            if (!ec_mig_bypass) wc_pending = 0;
+#endif
             // token j: relaxed check of its experts' flags, then the acquire loads (8 lanes) once they are all set
             const auto token_flags_ready = [&](const uint32_t& token_idx, uint32_t& total_mask) {
                 const int slot = lane_idx < kNumTopk ?
@@ -4910,7 +5160,12 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                             __nanosleep(500);
                     }
                 }
+#ifdef DG_SM90_DYNAMIC_MIGRATION
+                // An empty wait list on a split route means nothing was combined.
+                ec_wait_done = ec_mig_bypass ? ~wc_pending : 0u;
+#else
                 ec_wait_done = ~wc_pending;
+#endif
             }
         } else {
             // NVLink barrier first: signals remote ranks that this rank's GEMM
@@ -5234,4 +5489,6 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
 
 } // namespace deep_gemm
 
+#undef DG_SM90_MOE_CROSS_SYNC
+#undef DG_SM90_MOE_ARRIVE
 #pragma clang diagnostic pop

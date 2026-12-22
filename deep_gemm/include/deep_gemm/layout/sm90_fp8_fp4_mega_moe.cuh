@@ -131,7 +131,8 @@ struct SM90FP8FP4Workspace {
     static constexpr bool kHeadLL = true;
     void* base;
     uint32_t num_ranks, num_experts;
-    uint32_t num_experts_per_rank;
+    // Sending indexes global expert IDs. Receiving indexes native experts followed by borrowed slots.
+    uint32_t num_native_experts, num_experts_per_rank, num_recv_counts;
     uint32_t num_max_tokens_per_rank;
     uint32_t num_max_recv_tokens_per_expert;
 
@@ -156,12 +157,15 @@ struct SM90FP8FP4Workspace {
                   const uint32_t& num_experts,
                   const uint32_t& num_max_tokens_per_rank,
                   const uint32_t& num_topk,
-                  const uint32_t& num_ring_tokens = 0):
+                  const uint32_t& num_ring_tokens = 0,
+                  const uint32_t& num_borrowed_slots = 0):
         base(base),
         num_ranks(num_ranks), num_experts(num_experts),
         num_max_tokens_per_rank(num_max_tokens_per_rank),
         num_ring_tokens(num_ring_tokens) {
-        num_experts_per_rank = num_experts / num_ranks;
+        num_native_experts = num_experts / num_ranks;
+        num_experts_per_rank = num_native_experts + num_borrowed_slots;
+        num_recv_counts = num_experts + num_ranks * num_borrowed_slots;
         num_max_recv_tokens_per_expert = num_ranks * num_max_tokens_per_rank;
         num_max_pool_tokens = get_sm90_fp8_fp4_max_pool_tokens(
             num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
@@ -173,7 +177,7 @@ struct SM90FP8FP4Workspace {
     uint64_t get_num_bytes() const {
         uint64_t num_bytes = 0;
         num_bytes += kNumBarrierSignalBytes;
-        num_bytes += num_experts * sizeof(uint64_t) * 2;
+        num_bytes += (num_experts + num_recv_counts) * sizeof(uint64_t);
         num_bytes += num_experts_per_rank * sizeof(uint64_t);
         num_bytes += math::align(num_max_pool_blocks, 2u) * sizeof(uint32_t);
         num_bytes += num_max_pool_blocks * sizeof(uint64_t);
@@ -183,10 +187,14 @@ struct SM90FP8FP4Workspace {
         num_bytes += num_max_pool_tokens * sizeof(TokenSrcMetadata);
         // early-combine flags, tile counts and the launch-parity second bank; padded to 1 KiB so the data pools that follow keep their alignment
         num_bytes += math::align<uint64_t>(get_t2_bank1_bytes() + get_t2_bank1_offset_in_flags(), 1024);
+        // Borrowed slots change the metadata length. Keep the following
+        // activation pools on a KiB boundary across migration slot counts.
+        if (num_experts_per_rank != num_native_experts)
+            return math::align<uint64_t>(num_bytes, 1024);
         return math::align<uint64_t>(num_bytes, 16);
     }
 
-    // Bank geometry (bank 1 = the copy behind bank 0, 8-byte aligned): u64 part [recv_count x num_experts | unused x num_experts_per_rank],
+    // Bank geometry (bank 1 = the copy behind bank 0, 8-byte aligned): u64 part [recv_count x num_recv_counts | unused x num_experts_per_rank],
     // u32 part [done_flag x num_experts | l2_tile_done_count x num_experts_per_rank | head count flags x num_ranks]
     CUTLASS_HOST_DEVICE
     uint32_t get_t2_bank_flag_words() const {
@@ -200,7 +208,7 @@ struct SM90FP8FP4Workspace {
 
     CUTLASS_HOST_DEVICE
     uint64_t get_t2_bank1_bytes() const {
-        return (num_experts + num_experts_per_rank) * sizeof(uint64_t) + get_t2_bank_flag_words() * sizeof(uint32_t);
+        return (num_recv_counts + num_experts_per_rank) * sizeof(uint64_t) + get_t2_bank_flag_words() * sizeof(uint32_t);
     }
 
     CUTLASS_HOST_DEVICE
@@ -241,7 +249,7 @@ struct SM90FP8FP4Workspace {
 
     CUTLASS_DEVICE
     uint64_t* get_bank0_u64_end_ptr() const {
-        return get_expert_send_count_ptr(num_experts * 2) + num_experts_per_rank;
+        return get_expert_send_count_ptr(num_experts + num_recv_counts) + num_experts_per_rank;
     }
 
     CUTLASS_DEVICE
@@ -321,7 +329,7 @@ struct SM90FP8FP4Workspace {
 
     CUTLASS_DEVICE
     uint32_t* get_t2_flag_bank_ptr(const uint32_t& bank) const {
-        return bank ? reinterpret_cast<uint32_t*>(get_t2_bank1_recv_count_ptr() + num_experts + num_experts_per_rank)
+        return bank ? reinterpret_cast<uint32_t*>(get_t2_bank1_recv_count_ptr() + num_recv_counts + num_experts_per_rank)
                     : get_expert_done_flag_ptr_bank0();
     }
 
