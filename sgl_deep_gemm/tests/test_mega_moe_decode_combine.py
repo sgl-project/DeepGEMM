@@ -23,8 +23,10 @@ def check_decode_combine(hidden):
     rank, ranks = dist.get_rank(), dist.get_world_size()
     assert ranks >= 2
     torch.manual_seed(1234 + rank)
-    intermediate, local_experts, topk = 1024, 16, 8
-    experts, capacity = ranks * local_experts, 128
+    wide = ranks == 32 and hidden == 7168
+    intermediate, local_experts = (3072, 18) if wide else (1024, 16)
+    topk = 8
+    experts, capacity = ranks * local_experts, 768 if wide else (256 if ranks > 16 else 128)
     w1, w2 = deep_gemm.transform_weights_for_mega_moe(
         make_weights(local_experts, intermediate * 2, hidden),
         make_weights(local_experts, hidden, intermediate), 'swiglu', 'fp8xfp4')
@@ -40,11 +42,15 @@ def check_decode_combine(hidden):
     ref = torch.empty((capacity, hidden), dtype=torch.bfloat16, device='cuda')
     ref_counts = torch.empty(local_experts, dtype=torch.int32, device='cuda')
     counts = torch.empty_like(ref_counts)
-    # With eight routes and sixteen local experts, batches 8/9 and 32/33
-    # straddle the two SM107 decode tile transitions. Mix tiles across ranks too.
-    for batch in (1, 8, 9, 16, 17, 32, 33, 64, 33 if rank % 2 else 8,
+    # Straddle both SM107 tile transitions and mix tiles across ranks.
+    small, medium = (rows * local_experts // topk for rows in (4, 16))
+    # Both L1 tails must also work with a general-path peer and a small sender.
+    extended = (95, 96, 97, 128, 129 if rank % 2 else 128, 1 if rank % 2 else 97) if ranks > 16 else ()
+    # The padded 768-row reference uses the original K=128 stages.
+    dense = (256, 512, 512 if rank % 2 else 1) if wide else ()
+    for batch in (1, small, small + 1, 16, 17, medium, medium + 1, 64, medium + 1 if rank % 2 else small,
                   65 if rank % 2 else 4, 0 if rank % 2 else 64, 1 if rank % 2 else 64,
-                  65 if rank % 2 else 1):
+                  65 if rank % 2 else 1, *extended, *dense):
         out = torch.empty_like(ref[:batch])
         buf.topk_idx.fill_(-1)
         launch(out, counts)
@@ -75,6 +81,10 @@ def check_decode_combine(hidden):
                 ids.fill_(-1)
                 if batch:
                     ids[-1, -1] = experts - 1
+            elif step == 4 and ranks == 32:
+                # Put the only nonempty source in the high bit of the warp ballot.
+                if rank != 31:
+                    ids.fill_(-1)
             elif step % 2:
                 # Move all the work to one peer and leave entire rows or individual slots inactive.
                 ids.copy_(torch.arange(topk, device='cuda') + (step // 2 % ranks) * local_experts)

@@ -20,6 +20,10 @@ static constexpr int kLCMCandidateBlockM = 1920;
 static constexpr int kLCMCandidateBlockMWith256 = 3840;
 // Shared by the dispatch policy and the workspace bound for the SM107 decode combine.
 static constexpr int kMaxFastDispatchTokens = 64;
+// One lane per source rank in the pull warp's prefix sum and sentinel ballot.
+static constexpr int kMaxSentinelRanks = 32;
+// The two 32-bit L1 signal tails together hold as many rows as the 64-bit L2 tail.
+static constexpr int kMaxExtendedDispatchTokens = 2 * kMaxFastDispatchTokens;
 static constexpr int kMaxAtomicCombineTokens = 128;
 
 // Routed L1/L2 activation maps with fewer rows than `LOAD_BLOCK_M`, indexed `[phase - 1][rows / kRowStep - 1]`
@@ -114,8 +118,8 @@ struct alignas(128) MegaMoESignals {
 
     // Routed-expert ring signals: `l2_full_mask` is one bit per L1 N block up to
     // 64 blocks, or a cumulative completion counter for wider intermediates.
-    uint32_t l1_full_count[kNumMaxRingBlocks];
-    uint32_t l1_empty_count[kNumMaxRingBlocks];
+    alignas(16) uint32_t l1_full_count[kNumMaxRingBlocks];
+    alignas(16) uint32_t l1_empty_count[kNumMaxRingBlocks];
     // Sentinel and atomic combine reuse the unused tail. Keep vector stores aligned.
     alignas(16) uint64_t l2_full_mask[kNumMaxRingBlocks];
     uint32_t l2_empty_count[kNumMaxRingBlocks];

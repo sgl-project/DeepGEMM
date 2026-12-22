@@ -373,7 +373,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     );
     const auto workspace = buffer.workspace;
 
-    // A decode rank can poll the returned BF16 words directly. Use the unused tail of the L2 masks,
+    // A decode rank can poll the returned BF16 words directly. Use the unused tails of the ring signals,
     // reserving enough space at the front for the smallest tile on any rank sharing this workspace.
     // The source advertises its choice in the high word of each count, including zero counts. Peers
     // can run different dispatch modes (e.g. 1 and 65 tokens) and still reply in the requested format.
@@ -381,7 +381,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t kCombineRows = layout::kMaxFastDispatchTokens * kNumTopk;
     constexpr uint64_t kCombineBlocks = layout::combine_mask_words(kCombineRows, kHidden);
     constexpr bool kCanUseSentinel = kMainloop == MegaMoEMainloop::SM107PackedK64 and kUseSimtPull and
-        kNumRanks > 1 and kNumRanks <= 16 and kNumTopk <= 16 and kHidden % 256 == 0 and
+        kNumRanks > 1 and kNumRanks <= layout::kMaxSentinelRanks and kNumTopk <= 16 and kHidden % 256 == 0 and
         not kHasShared and not kUsePowLU and not kBroadcastY and not kWithPostExpertNorm and
         not kUseFp8Combine and not kIsOutputFP32 and not kIsOutputMXFP8 and not kWithResidual and not kWithRMSNorm and
         not kAllowAtomicPeers and layout::has_combine_space(kNumRingTokens, kCombineRows, kHidden);
@@ -391,12 +391,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     // One CTA can publish a compact histogram in two rounds. Avoid having
     // every rank's sender reread the same routes for these larger batches.
     constexpr bool kCompactHistogram = kNumExperts <= 2 * kNumDispatchThreads;
-    constexpr uint32_t kSendSMs = kFastDispatchMode == 1 or kCompactHistogram ? 1 : kNumRanks;
+    // Share a histogram across four peers when their counts fit in one CTA.
+    constexpr bool kGroupPeers = kNumRanks > 16 and kNumRanks % 4 == 0 and 4 * kNumExpertsPerRank <= kNumDispatchThreads;
+    constexpr uint32_t kSendSMs = kFastDispatchMode == 1 or kCompactHistogram ? 1 : kGroupPeers ? kNumRanks / 4 : kNumRanks;
     constexpr bool kDecode = kUseSentinel and kDropTrailingBarrier and kNumSMs > kSendSMs + 1;
     // Start the single sender at block zero for small batches and compact
     // 64-row decode tiles. Cluster ranks still use the physical block index.
     constexpr bool kCompactDecodeTile = kDecode and kSendSMs == 1 and BLOCK_M == 64 and kNumExpertsPerRank <= 16;
-    constexpr bool kSenderFirst = (kDecode and kFastDispatchMode == 1) or kCompactDecodeTile;
+    constexpr bool kSenderFirst = (kDecode and (kFastDispatchMode == 1 or kGroupPeers)) or kCompactDecodeTile;
     const uint32_t sm_idx = kSenderFirst ? kNumSMs - 1 - blockIdx.x : blockIdx.x;
     constexpr uint32_t kNumPullSMs = kDecode ? kNumSMs - kSendSMs : kNumSMs;
     // Every dispatch mode publishes each expert sum once per rank. Count
@@ -411,6 +413,18 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     const auto combine_slots = reinterpret_cast<uint4*>(workspace.get_l2_full_mask_ptr(
         kCanUseSentinel ? kMaxRingBlocks - kCombineBlocks : 0));
     const auto combine_slot = [&](uint32_t token, uint32_t slot) {
+        // The destination's batch can differ from ours. Use the same mapping
+        // on every sender, including general-path senders. Each L1 array has
+        // half the bytes of the L2 array at the same ring block offset.
+        if constexpr (kCanUseSentinel and kNumRanks > 16 and kNumTopk <= 8) {
+            constexpr auto rows = layout::kMaxFastDispatchTokens / 2;
+            constexpr auto start = kMaxRingBlocks - kCombineBlocks;
+            if (token >= layout::kMaxFastDispatchTokens) {
+                const auto ptr = token < layout::kMaxFastDispatchTokens + rows ?
+                    workspace.get_l1_full_count_ptr(start) : workspace.get_l1_empty_count_ptr(start);
+                return reinterpret_cast<uint4*>(ptr) + (token % rows * kNumTopk + slot) * (kHidden / 8);
+            }
+        }
         return combine_slots + (token * kNumTopk + slot) * (kHidden / 8);
     };
 
@@ -481,8 +495,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     // SF and its buffer configs
     constexpr uint32_t kSFChunkK = kGranK * 4;
     // A 7168-byte row needs 56 data registers per lane in a single warp. Split
-    // wide decode rows and their scales between two warps to keep loads in flight.
-    constexpr uint32_t kWarpsPerPull = kDecode and kNumHiddenTokenBytes >= 7168 and
+    // wide rows and their scales between two warps to keep loads in flight.
+    // Large groups also benefit on the 128-row tile used beyond fast dispatch.
+    constexpr bool kSplitPull = kDecode or (kCanUseSentinel and kNumRanks > 16 and BLOCK_M == 128);
+    constexpr uint32_t kWarpsPerPull = kSplitPull and kNumHiddenTokenBytes >= 7168 and
         kNumHiddenTokenBytes % 1024 == 0 and kHidden % (2 * kSFChunkK) == 0 and kNumDispatchWarps % 2 == 0 ? 2 : 1;
     constexpr uint32_t kNumUTCCPAlignedElems = 128;
     // SF words held by one stage, and how many K blocks one TMA load feeds.
@@ -534,7 +550,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t UMMA_BLOCK_K_BYTES = 128;
     constexpr uint32_t UMMA_K_BYTES = 32;
     // SM107's K=64 `kind::mxf8f6f4` UMMA consumes two consecutive per-32 SFs and reads E2M1 operands packed
-    // (2 per byte), so the routed FP4 weights are loaded packed (`16U4_ALIGN8B`, 64B swizzle) and a weight
+    // (2 per byte), so the routed FP4 weights are loaded packed (`16U4_ALIGN8B`) and a weight
     // stage holds half the bytes. The FP8 shared expert then splits each 128-wide K block into two 64-wide
     // halves of the same 64-byte rows: its SF words still cover 128-wide K, and each half picks its two SFs by ID
     constexpr bool kPackedFP4Weights = uses_packed_fp4_weights(kMainloop);
@@ -565,8 +581,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t kSwizzleAMode = 128;
     constexpr uint32_t kSwizzleBMode = 128;
     constexpr uint32_t kSwizzleCDMode = 128;
-    // Packed FP4 routed weights and split shared K blocks are 64-byte rows
+    // Split shared K blocks are 64-byte rows. Packed weights use one swizzle atom per row.
     constexpr uint32_t kSwizzleK64Mode = 64;
+    constexpr uint32_t kPackedWeightSwizzle = BLOCK_K == 256 ? 128 : 64;
     DG_STATIC_ASSERT(BLOCK_N % kSwizzleCDMode == 0, "Invalid block N");
 
     // Every M block's activations are reused across all N clusters of L1 and L2
@@ -677,8 +694,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 ptx::sync_unaligned(kNumDispatchThreads + 32, kDispatchWithEpilogueBarrierIdx);
             } else if (warp_idx < kNumDispatchWarps) {
                 constexpr uint32_t kExperts = kNumExperts / kSendSMs;
+                constexpr uint32_t kMaxTokens = kFastDispatchMode == 3 ?
+                    layout::kMaxExtendedDispatchTokens : layout::kMaxFastDispatchTokens;
                 constexpr uint32_t kRouteIters = kFastDispatchMode == 1 ? 1 :
-                    math::constexpr_ceil_div(layout::kMaxFastDispatchTokens * kNumTopk, kNumDispatchThreads);
+                    math::constexpr_ceil_div(kMaxTokens * kNumTopk, kNumDispatchThreads);
                 uint32_t routes[kRouteIters];
                 const auto ids = buffer.input_topk_idx_buffer.get_base_ptr<int64_t>();
                 #pragma unroll
@@ -690,10 +709,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     shared_storage.expert_token_count[i] = 0;
                 ptx::sync_unaligned(kNumDispatchThreads, kDispatchBarrierIdx);
 
-                // Low 12 bits count up to 64 * 16 routes. The upper bits sum one-based
+                // Low 12 bits count up to 1024 routes. The upper bits sum one-based
                 // indices. A count of one lets us send the index with the count.
                 constexpr uint32_t kCountMask = (1u << 12) - 1;
-                DG_STATIC_ASSERT(layout::kMaxFastDispatchTokens * kNumTopk <= kCountMask, "Decode count overflow");
+                DG_STATIC_ASSERT(kMaxTokens * kNumTopk <= kCountMask, "Decode count overflow");
                 const uint32_t begin = part * kExperts;
                 uint32_t slots[kRouteIters];
                 #pragma unroll
@@ -2131,10 +2150,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     } else {
                         if constexpr (kPackedFP4Weights) {
                             if (reuse_weights_in_l2) {
-                                tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleK64Mode, cutlass::float_e2m1_t, 4, kWeightEvictLast>(
+                                tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kPackedWeightSwizzle, cutlass::float_e2m1_t, 4, kWeightEvictLast>(
                                     tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<cutlass::float_e2m1_t*>(shared_storage.smem_b[stage_idx]), 2, k_idx, half_n_idx, half_idx, expert_idx);
                             } else {
-                                tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleK64Mode, cutlass::float_e2m1_t, 4, kWeightEvictFirst>(
+                                tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kPackedWeightSwizzle, cutlass::float_e2m1_t, 4, kWeightEvictFirst>(
                                     tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<cutlass::float_e2m1_t*>(shared_storage.smem_b[stage_idx]), 2, k_idx, half_n_idx, half_idx, expert_idx);
                             }
                         } else if (reuse_weights_in_l2) {
@@ -2206,10 +2225,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             a_desc_k96.lbo_mode_ = 1u;
             b_desc_k96.lbo_mode_ = 1u;
 
-            // The K=64 path: every weight tile (packed FP4 routed or split FP8 shared) and the split shared A tiles
-            // are 64-byte rows with 64B swizzle; routed A tiles keep the descriptors above
+            // The K=64 MMA reads a packed B row per stage. Only the smaller tile supports split shared experts.
             auto k64_a_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_M, kSwizzleK64Mode, kSwizzleK64Mode>(shared_storage.smem_a[0], 0, 0);
-            auto k64_b_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_N, kSwizzleK64Mode, kSwizzleK64Mode>(shared_storage.smem_b[0], 0, 0);
+            auto k64_b_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_N, kPackedWeightSwizzle, kPackedWeightSwizzle>(shared_storage.smem_b[0], 0, 0);
             const uint32_t k64_a_desc_lo = k64_a_desc.lo;
             const uint32_t k64_b_desc_lo = k64_b_desc.lo;
             if constexpr (kPackedFP4Weights) {
@@ -2497,8 +2515,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
                             // Issue UMMA
                             if constexpr (kPackedFP4Weights) {
-                                // Routed: two K=64 UMMAs, each 64 A bytes in the 128-byte A atom and 32 packed B bytes
-                                // in the 64-byte B atom. Split shared: one K=64 UMMA over the 64-byte A and B rows,
+                                // Routed: two K=64 UMMAs per scale word, each reading 64 A bytes and 32 packed B bytes.
+                                // Split shared: one K=64 UMMA over the 64-byte A and B rows,
                                 // with the two SFs of its half of the SF word
                                 auto task_a_desc = is_split_k ? k64_a_desc : a_desc;
                                 const uint32_t task_a_desc_base_lo = (is_split_k ? k64_a_desc_lo : a_desc_lo) +
@@ -2513,8 +2531,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                                                         k * (UMMA_K / kGranK);
                                     const auto runtime_instr_desc =
                                         mma::sm100::make_runtime_instr_desc_with_sf_id(instr_desc, sf_id, sf_id);
-                                    // NOTES: K-major, so the in-atom K offset is in bytes
-                                    task_a_desc.lo = task_a_desc_base_lo + mma_idx * UMMA_A_K_BYTES / 16;
+                                    // A's next scale word starts a new 128B atom across all rows.
+                                    // Both halves of packed B fit in the same atom.
+                                    const auto a_offset = sf_chunk_idx * LOAD_BLOCK_M * UMMA_BLOCK_K_BYTES + k * UMMA_A_K_BYTES;
+                                    task_a_desc.lo = task_a_desc_base_lo + a_offset / 16;
                                     k64_b_desc.lo = task_b_desc_base_lo + mma_idx * UMMA_B_K_BYTES / 16;
                                     if (cute::elect_one_sync()) ptx::SM100_MMA_MXF8F6F4_2x1SM_SS::fma(
                                         k64_b_desc, task_a_desc, tmem_base + accum_stage_idx * UMMA_N,

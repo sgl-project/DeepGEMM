@@ -189,6 +189,7 @@ static void sm100_fp8_fp4_mega_moe(
             (combine_epilogue.residual == nullptr) and
             (combine_epilogue.extra_residual == nullptr) and
             (activation != MegaMoEActivation::PowLU3p5),
+        .native_weight_layout = not use_shuffled_weights and not use_interleaved_weights,
     });
 
     if (use_shuffled_weights or use_interleaved_weights) {
@@ -211,10 +212,10 @@ static void sm100_fp8_fp4_mega_moe(
     const int block_k_inner = to_inner(config.block_k);
     const int sf_smem_outer_dim = ceil_div(config.block_k, kGranK * 4);
 
-    // SM107 K=64 MMA: routed FP4 weights are loaded packed with 64B swizzle, and the shared expert's activations
-    // and FP8 weights are loaded in 64-wide K halves with 64B swizzle
+    // Packed FP4 weight rows use a 64B or 128B swizzle to match their byte width.
+    // Shared experts keep the 128-element tile split into two 64-wide halves.
     const bool use_k64 = uses_packed_fp4_weights(config.mainloop);
-    const int routed_weights_swizzle_mode = use_k64 ? 64 : config.swizzle_weights_mode;
+    const int routed_weights_swizzle_mode = use_k64 ? config.block_k / 2 : config.swizzle_weights_mode;
     const int shared_block_k_inner = use_k64 ? block_k_inner / 2 : block_k_inner;
     const int shared_acts_swizzle_mode = use_k64 ? 64 : config.swizzle_acts_mode;
     const int shared_weights_swizzle_mode = use_k64 ? 64 : config.swizzle_weights_mode;
