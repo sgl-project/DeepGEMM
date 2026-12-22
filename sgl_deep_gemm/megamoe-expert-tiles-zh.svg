@@ -247,5 +247,5 @@
     <text x="816" y="33" class="white">CTA 0 · 行 0–127</text><text x="1132" y="33" class="white">CTA 1 · 行 128–255</text>
     <text x="314" y="87" class="code">K = 0–255 · 16 + 16 KiB</text><text x="974" y="87" class="code">K = 256–511 · 16 + 16 KiB</text>
   </g>
-  <text class="muted" x="76" y="3594">只在加载模型时重排 B，缩放 SFB 沿用原地址。每段仍发射相同的 MMA，配对任务仍在同一套共享内存槽中复用 B。</text>
+  <text class="muted" x="76" y="3594">加载时打包一次。TRT-LLM 输入复用原 SFB；原始权重可直接打包 B 和 SFB。两条路径的 MMA 顺序和共享内存复用方式相同。</text>
 </svg>

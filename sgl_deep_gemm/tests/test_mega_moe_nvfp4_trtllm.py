@@ -95,6 +95,18 @@ def check_expert_specialization(added):
     assert params[-2:] == ['true', 'true'], source
 
 
+def check_pack_bits(weights):
+    plain, scales = weights
+    patterns = torch.tensor([0, -1, -(1 << 63), 0x7ff0000000000001, 0x7ff8123456789abc],
+                            dtype=torch.int64, device=plain.device)
+    words = plain[0].numel() // 8
+    storage = patterns.repeat(words // patterns.numel() + 2)
+    for offset in (0, 1):
+        raw = storage[offset:offset + words].view(torch.int8).view_as(plain[:1])
+        packed, _ = deep_gemm.tile_trtllm_nvfp4((raw, scales[:1]))
+        assert torch.equal(packed.transpose(2, 3).reshape_as(raw), raw)
+
+
 def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     if args.check_pairs:
         cache = tempfile.TemporaryDirectory()
@@ -253,7 +265,20 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 assert torch.equal(expert_output.view(torch.int16), y_trt.view(torch.int16))
             os.environ['DG_MEGA_MOE_EXPERT_TILES'] = '0'
             check_expert_specialization(jit_sources(cache.name) - previous)
+            check_pack_bits(arms['trtllm'][0])
             tiled = tuple(map(deep_gemm.tile_trtllm_nvfp4, arms['trtllm']))
+            canonical = ((l1_packed, l1_raw_sf), (l2_packed, l2_raw_sf))
+            direct = tuple(deep_gemm.tile_trtllm_nvfp4(pair, source_layout='canonical') for pair in canonical)
+            for (data, factors), (expected, expected_factors) in zip(direct, tiled):
+                assert data.is_contiguous() and torch.equal(data, expected)
+                assert factors.is_contiguous() and torch.equal(factors, expected_factors)
+            for pair, source in ((canonical[0], 'trtllm'), (arms['trtllm'][1], 'canonical'), (canonical[1], 'unknown')):
+                try:
+                    deep_gemm.tile_trtllm_nvfp4(pair, source_layout=source)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(f'accepted invalid source for {source}')
             for (blocked, scales), (plain, original_scales) in zip(tiled, arms['trtllm']):
                 assert scales is original_scales and blocked.is_contiguous()
                 assert blocked.shape == (num_experts, plain.size(1) // 256, plain.size(2) // 128, 256, 128)
@@ -292,6 +317,10 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             added = jit_sources(cache.name) - previous
             check_expert_specialization(added)
             assert 'RowShuffledTile256' in next(iter(added))
+            result = run(direct, 'trtllm_tile256')
+            assert torch.equal(result.view(torch.int16), y_trt.view(torch.int16))
+            assert jit_sources(cache.name) - previous == added
+            del direct
             os.environ['DG_MEGA_MOE_EXPERT_TILES'] = '0'
             dist_print(' > tiled TRT-LLM weights match single tasks bitwise', once_in_node=True)
             if args.oai_scales:

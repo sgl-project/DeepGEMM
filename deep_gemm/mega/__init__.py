@@ -284,8 +284,28 @@ def transform_weights_for_mega_moe(
     return l1_transformed, l2_transformed
 
 
-def tile_trtllm_nvfp4(weights: Tuple[torch.Tensor, torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Pack one row-shuffled TRT-LLM matrix once for SM103 MegaMoE, keeping its scales unchanged."""
+def _tile_canonical_nvfp4(units: torch.Tensor, scales: torch.Tensor, blocks: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fuse TRT row ordering, scale packing and K tiling without materializing a row-shuffled matrix."""
+    experts, rows, words = scales.shape
+    if rows == 10240:
+        gate, up = units.view(experts, 2, rows // 256, 8, 8, 2, blocks, -1).permute(1, 0, 2, 6, 3, 5, 4, 7).unbind(0)
+        data = torch.stack((up, gate), dim=5)
+        gate_sf, up_sf = scales.view(experts, 2, rows // 128, 4, 8, 2, words).permute(1, 0, 2, 6, 5, 4, 3).unbind(0)
+        packed_sf = torch.stack((up_sf, gate_sf), dim=4)
+    else:
+        data = units.view(experts, rows // 256, 8, 8, 4, blocks, -1).permute(0, 1, 5, 2, 4, 3, 6).contiguous()
+        packed_sf = scales.view(experts, rows // 128, 4, 8, 4, words).permute(0, 1, 5, 4, 3, 2).contiguous()
+    return data.view(experts, rows // 256, blocks, 256, -1).view(torch.int8), packed_sf.view_as(scales)
+
+
+def tile_trtllm_nvfp4(weights: Tuple[torch.Tensor, torch.Tensor], *,
+                      source_layout: str = 'trtllm') -> Tuple[torch.Tensor, torch.Tensor]:
+    """Pack one matrix for SM103 MegaMoE's trtllm_tile256 layout.
+
+    TRT-LLM input keeps its scales. Canonical input uses [gate; up] or plain
+    down rows with MN-major packed scales. The 16-byte view is only a copy
+    unit: no arithmetic or numeric conversion is performed on weight bytes.
+    """
     tensor, scales = weights
     if (tensor.ndim != 3 or tensor.dtype != torch.int8 or not tensor.is_cuda
             or not tensor.is_contiguous() or tensor.storage_offset() % 8):
@@ -293,10 +313,16 @@ def tile_trtllm_nvfp4(weights: Tuple[torch.Tensor, torch.Tensor]) -> Tuple[torch
     experts, rows, width = tensor.shape
     if (rows, width) not in ((10240, 3584), (7168, 2560)) or not 1 <= experts <= 64:
         raise ValueError('Unsupported expert matrix dimensions')
-    if (scales.dtype != torch.int32 or scales.device != tensor.device or not scales.is_contiguous()
-            or tuple(scales.shape) != (experts, rows, width // 32)):
-        raise ValueError('Expected matching TRT-LLM NVFP4 scales')
-    grouped = tensor.view(torch.int64).view(experts, rows // 256, 256, width // 128, 16)
+    if source_layout not in ('trtllm', 'canonical'):
+        raise ValueError(f'Unsupported NVFP4 source layout: {source_layout!r}')
+    canonical = source_layout == 'canonical'
+    if (scales.dtype != torch.int32 or scales.device != tensor.device or scales.shape != (experts, rows, width // 32)
+            or not (scales.transpose(1, 2) if canonical else scales).is_contiguous()):
+        raise ValueError(f'Expected matching {source_layout} NVFP4 scales')
+    units = tensor.view(torch.int64 if tensor.storage_offset() % 16 else torch.complex128)
+    if canonical:
+        return _tile_canonical_nvfp4(units, scales, width // 128)
+    grouped = units.view(experts, rows // 256, 256, width // 128, -1)
     return grouped.transpose(2, 3).contiguous().view(torch.int8), scales
 
 
