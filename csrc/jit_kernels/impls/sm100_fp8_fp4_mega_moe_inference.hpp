@@ -209,7 +209,7 @@ static void sm100_fp8_fp4_mega_moe(
     };
     bool expert_tiles = false;
     if (eligible and deep_jit::get_env<int>("DG_MEGA_MOE_EXPERT_TILES", 0) == 1 and
-        get_sm10x_arch() == SM10xArch::SM103 and mma_kind == MmaKind::NVFP4 and gran_k == 16 and
+        get_sm10x_arch() == SM10xArch::SM103 and gran_k == 16 and
         deep_jit::get_env<std::string>("DG_MEGA_MOE_TILES").empty() and
         num_ring_tokens % kMegaMoEExpertPageM == 0 and num_ring_tokens / kMegaMoEExpertPageM < 65536) {
         const auto candidate = get_mega_moe_config(params, true);

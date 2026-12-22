@@ -300,15 +300,15 @@ void check_wide_tiles() {
         assert((extent >> 16) == (tokens + 63u) / 64u and (extent & 0xffffu) == claims);
         for (const auto layer : {BlockPhase::Linear1, BlockPhase::Linear2}) {
             const bool linear1 = layer == BlockPhase::Linear1;
-            const auto columns = linear1 ? 20u : 14u;
-            std::array<bool, 20 * 20> seen{};
+            const auto columns = linear1 ? 40u : 28u;
+            std::array<bool, 20 * 40> seen{};
             for (uint32_t ticket = 0; ticket < claims * columns; ++ ticket) {
                 const auto linear = base + ticket / columns;
                 const auto column = ticket % columns;
-                const auto claim = linear1 ? expert_claim<20>(linear, column, 1, base + claims) :
-                                             expert_claim<14>(linear, column, 1, base + claims);
+                const auto claim = linear1 ? expert_claim<40>(linear, column, base + claims) :
+                                             expert_claim<28>(linear, column, base + claims);
                 const auto tile = expert_tile(start, plan, claim);
-                assert(tile.row < rows and tile.column / columns == 1);
+                assert(tile.row < rows and tile.column < columns);
                 assert(tile.claim_end > linear and tile.claim_end <= base + claims);
                 const auto valid = plan.offset(tile.row + 1u) - plan.offset(tile.row);
                 const TaskInfo<false, true> last(layer, 2, tile.row, tile.column, tile.pool, valid,
@@ -318,7 +318,7 @@ void check_wide_tiles() {
                 assert(last.use_extra_act_slot() == (paired and leading[tile.row] == 256u and valid <= 64u));
                 assert(last.expert_id() == 2 and last.leading_m() == leading[tile.row]);
                 assert(last.shares_weight() == paired);
-                const auto first = last.first_in_pair(256);
+                const auto first = paired ? last.first_in_pair(256) : last;
                 assert(first.expert_id() == 2 and first.leading_m() == 0);
                 assert(first.m_block_idx == tile.row - uint32_t(paired) and not first.shares_weight());
                 for (uint32_t pass = 0; pass <= uint32_t(paired); ++ pass) {
@@ -329,11 +329,11 @@ void check_wide_tiles() {
                     assert(width <= 128u or (width == 256u and task.valid_m == 256u));
                     assert(task.pool_block_idx == pool + offsets[row] / 64u);
                     assert(task.n_cluster_idx == tile.column and task.num_m_blocks == rows);
-                    mark_once(seen.at(row * columns + tile.column % columns));
+                    mark_once(seen.at(row * columns + tile.column));
                     if (linear1)
                         last_l1[row] = ticket + 1;
                     else
-                        assert(last_l1[row] and last_l1[row] <= (tile.claim_end - base) * 20);
+                        assert(last_l1[row] and last_l1[row] <= (tile.claim_end - base) * 40);
                 }
             }
             check_all_seen(seen, rows * columns);
@@ -347,11 +347,11 @@ void check_stripe_mapping() {
         std::array<uint32_t, 3 * Width> next{};
         for (uint32_t index = 0; index < claims * Columns; ++ index) {
             const auto linear = index / Columns;
-            const auto ticket = stripe_claim<Columns, Width, Run>(linear, index % Columns, 1, claims);
+            const auto ticket = stripe_claim<Columns, Width, Run>(linear, index % Columns, claims);
             const auto end = (linear / Width + 1u) * Width;
             assert(ticket.claim < claims and ticket.claim / Width == linear / Width);
             assert(ticket.claim_end == (end <= claims ? end : linear + 1u));
-            assert(ticket.column == Columns + next.at(ticket.claim));
+            assert(ticket.column == next.at(ticket.claim));
             ++ next[ticket.claim];
         }
         for (uint32_t claim = 0; claim < claims; ++ claim)
@@ -386,8 +386,8 @@ void check_expert_queue() {
             const auto columns = task.linear1 ? first : second;
             const auto linear = task.index / columns, column = task.index % columns;
             assert(linear < claims);
-            const auto ticket = task.linear1 ? expert_claim<first>(linear, column, 0, claims) :
-                                               expert_claim<second>(linear, column, 0, claims);
+            const auto ticket = task.linear1 ? expert_claim<first>(linear, column, claims) :
+                                               expert_claim<second>(linear, column, claims);
             assert(ticket.column < columns and ticket.claim < claims);
             if (not task.linear1) {
                 assert(issued_first >= ticket.claim_end * first);
@@ -410,9 +410,8 @@ void check_expert_queue() {
     }
 }
 
-template <uint32_t Domains>
 void check_expert_stripes() {
-    constexpr uint32_t first_columns = 40 / Domains, second_columns = 28 / Domains;
+    constexpr uint32_t first_columns = 40, second_columns = 28;
     constexpr uint32_t experts = 64;
     for (uint32_t total = 1; total <= experts; ++ total) {
         std::array<uint32_t, experts + 1> ends{};
@@ -433,39 +432,37 @@ void check_expert_stripes() {
         std::array<uint32_t, experts> last_l1{};
         for (bool linear1 : {true, false}) {
             const auto columns = linear1 ? first_columns : second_columns;
-            std::array<bool, experts * 40> seen{};
-            for (uint32_t domain = 0; domain < Domains; ++ domain) {
-                for (uint32_t ticket = 0; ticket < total * columns; ++ ticket) {
-                    const auto linear = ticket / columns, column = ticket % columns;
-                    const auto claim = linear1 ? expert_claim<first_columns>(linear, column, domain, total) :
-                                                 expert_claim<second_columns>(linear, column, domain, total);
-                    assert(claim.claim < total and claim.column / columns == domain);
-                    assert(claim.claim_end > linear and claim.claim_end <= total);
-                    mark_once(seen.at(claim.claim * columns * Domains + claim.column));
-                    uint32_t owner = 0;
-                    while ((ends.at(owner + 1) & 0xffffu) <= claim.claim)
-                        ++ owner;
-                    const ExpertPlan plan{counts[owner]};
-                    const auto tile = expert_tile(ends[owner], plan, claim);
-                    assert(tile.row < plan.rows() and tile.column == claim.column);
-                    assert(tile.pool >= (ends[owner] >> 16) and tile.pool < (ends[owner + 1] >> 16));
-                    assert(tile.row / 2 + (ends[owner] & 0xffffu) == claim.claim);
-                    assert(tile.pool == (ends[owner] >> 16) + plan.offset(tile.row) / 64);
-                    if (linear / kExpertStripe == total / kExpertStripe) {
-                        assert(claim.claim == linear and claim.column == domain * columns + column);
-                        assert(claim.claim_end == linear + 1);
-                    } else {
-                        const auto run = linear < kExpertStripe ? 1u : 2u;
-                        assert(claim.claim % kExpertStripe == ticket / run % kExpertStripe);
-                        assert(claim.column % run == ticket % run);
-                    }
-                    if (linear1)
-                        last_l1[claim.claim] = std::max(last_l1[claim.claim], ticket + 1);
-                    else
-                        assert(last_l1[claim.claim] <= tile.claim_end * first_columns);
+            std::array<bool, experts * first_columns> seen{};
+            for (uint32_t ticket = 0; ticket < total * columns; ++ ticket) {
+                const auto linear = ticket / columns, column = ticket % columns;
+                const auto claim = linear1 ? expert_claim<first_columns>(linear, column, total) :
+                                             expert_claim<second_columns>(linear, column, total);
+                assert(claim.claim < total and claim.column < columns);
+                assert(claim.claim_end > linear and claim.claim_end <= total);
+                mark_once(seen.at(claim.claim * columns + claim.column));
+                uint32_t owner = 0;
+                while ((ends.at(owner + 1) & 0xffffu) <= claim.claim)
+                    ++ owner;
+                const ExpertPlan plan{counts[owner]};
+                const auto tile = expert_tile(ends[owner], plan, claim);
+                assert(tile.row < plan.rows() and tile.column == claim.column);
+                assert(tile.pool >= (ends[owner] >> 16) and tile.pool < (ends[owner + 1] >> 16));
+                assert(tile.row / 2 + (ends[owner] & 0xffffu) == claim.claim);
+                assert(tile.pool == (ends[owner] >> 16) + plan.offset(tile.row) / 64);
+                if (linear / kExpertStripe == total / kExpertStripe) {
+                    assert(claim.claim == linear and claim.column == column);
+                    assert(claim.claim_end == linear + 1);
+                } else {
+                    const auto run = linear < kExpertStripe ? 1u : 2u;
+                    assert(claim.claim % kExpertStripe == ticket / run % kExpertStripe);
+                    assert(claim.column % run == ticket % run);
                 }
+                if (linear1)
+                    last_l1[claim.claim] = std::max(last_l1[claim.claim], ticket + 1);
+                else
+                    assert(last_l1[claim.claim] <= tile.claim_end * first_columns);
             }
-            check_all_seen(seen, total * columns * Domains);
+            check_all_seen(seen, total * columns);
         }
     }
 }
@@ -879,12 +876,11 @@ int main() {
     check_combine_rows();
     check_expert_scales();
     check_wide_tiles();
-    check_stripe_mapping<3, 5, 2>();
+    check_stripe_mapping<6, 5, 2>();
     check_stripe_mapping<20, 2, 1>();
     check_stripe_mapping<28, kExpertStripe, 2>();
     check_expert_queue();
-    check_expert_stripes<1>();
-    check_expert_stripes<2>();
+    check_expert_stripes();
     check_epilogue_rows<32>();
     check_epilogue_rows<16>();
     check_writeback_rows();

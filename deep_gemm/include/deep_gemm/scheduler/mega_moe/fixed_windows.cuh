@@ -65,7 +65,6 @@ struct FixedWindows {
         wait_before_second = active & early & ~(initial | prefix);
         wait_slots(active & initial & ~1u, wait);
         shift = next_shift;
-        span = act_depth();
         slot = 0;
         weight = weight_depth() + next_weight - kMaxStages;
         phase = (phases >> slot) & 1u;
@@ -110,7 +109,8 @@ struct FixedWindows {
     }
 
     CUTLASS_HOST_DEVICE static constexpr uint32_t intermediate_swaps(bool linear1) {
-        return Depth == 5 ? (linear1 ? 4u : 3u) : 0u;
+        static_assert(Depth == 5);
+        return linear1 ? 4u : 3u;
     }
 
     template <typename Run>

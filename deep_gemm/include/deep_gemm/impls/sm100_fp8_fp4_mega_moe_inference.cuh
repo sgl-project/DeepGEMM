@@ -2645,7 +2645,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 ptx::exchange(stored_cached_weight, (j * ATOM_M) % 32 + (lane_idx % 4) * 2 + 1)
                             };
                         }
-                        if constexpr (kWithL2ActScales and (not kExpertTiles or kUsePowLU))
+                        if constexpr (kWithL2ActScales and not kExpertTiles)
                             weights = __fmul2_rn(weights, {l2_act_gs, l2_act_gs});
 
                         float2 act[kIsGated ? 2 : 4];
@@ -3285,8 +3285,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     for (uint32_t block = 0; block < kNumStoreBlocks; ++ block) {
                         if (block >= num_valid_store_blocks)
                             break;
-                        if constexpr (not kDrainAccumulator)
-                            wait_and_prefetch_next(block, num_valid_store_blocks, raw_values);
+                        wait_and_prefetch_next(block, num_valid_store_blocks, raw_values);
                         writeback_block(block);
                     }
                 } else {
