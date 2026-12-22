@@ -101,11 +101,13 @@ constexpr CUTLASS_HOST_DEVICE int get_sf_gran_k(const MmaKind& mma_kind) {
     }
 }
 
+static constexpr int kMegaMoEExpertStages = 5;
+
 // What each MegaMoE mainloop needs: the host picks from it and the kernel static_asserts it
 CUTLASS_HOST_DEVICE constexpr bool is_mega_moe_mainloop_valid(
         const MegaMoEMainloop& mainloop, const SM10xArch& arch, const MmaKind& mma_kind,
         const bool& fp4_weights, const int& block_m, const int& block_k, const int& gran_k,
-        const int& num_stages = 3) {
+        const int& num_stages = 3, const bool& expert_tiles = false) {
     switch (mainloop) {
         case MegaMoEMainloop::Default:
             return true;
@@ -115,7 +117,9 @@ CUTLASS_HOST_DEVICE constexpr bool is_mega_moe_mainloop_valid(
         case MegaMoEMainloop::SM103UltraK96:
             // `block_m <= 192` leaves 2 TMEM SF slots; 3-stage groups need >= 3 stages
             return arch == SM10xArch::SM103 and mma_kind == MmaKind::NVFP4 and
-                   block_k == 256 and gran_k == 16 and block_m <= 192 and num_stages >= 3;
+                   block_k == 256 and gran_k == 16 and
+                   (expert_tiles ? block_m == 256 and num_stages == kMegaMoEExpertStages :
+                                   block_m <= 192 and num_stages >= 3);
         case MegaMoEMainloop::SM107K128:
             return arch == SM10xArch::SM107 and (mma_kind == MmaKind::NVFP4 or mma_kind == MmaKind::MXFP4) and
                    block_k == 256 and gran_k == get_sf_gran_k(mma_kind) and block_m <= 256;

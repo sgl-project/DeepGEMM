@@ -17,6 +17,62 @@ SM100 Mega MoE sizes `BLOCK_M` from the expected tokens per expert, assuming eve
 
 ### Experimental paired Mega MoE tasks (SM103)
 
+[Per-expert tiling, weight reuse and TMEM layout (中文)](megamoe-expert-tiles-zh.svg)
+
+`DG_MEGA_MOE_EXPERT_TILES=1` enables experimental per-expert tiling on the routed NVFP4 path described below. Leave `DG_MEGA_MOE_TILES` unset. The scheduler repeatedly takes the largest of 256, 128 and 64 rows that fits the expert's remaining token count. A final 1–63 tokens occupy one masked 64-row page; empty experts use none. This mode does not require `DG_MEGA_MOE_PAIR_TASKS`.
+
+Adjacent tiles of the same expert and N group share a weight load. Each full 512 rows form a 256 + 256 pair. If three tiles remain and the last two fit 64 rows each, they pair together so they can use the nine-stage ring. For example, 193 rows use a standalone 128 followed by a 64 + 1 pair; 321 use a standalone 256 followed by a 64 + 1 pair. Otherwise pairing starts at the first tile: 320 uses 256 + 64, and 448 uses 256 + 128 followed by a standalone 64.
+
+The scheduler keeps the original expert order when no expert has more than two tiles. Otherwise it gives a bounded set of 1–16 token experts startup priority, then orders by descending tile count. If more than 14 local experts have at least 64 tokens each, they cannot all fit in one scheduling stripe. In that case experts with more than two claims still run in descending tile count, but those with one or two claims share a priority bucket. This interleaves short tasks instead of grouping all two-claim experts ahead of all singletons. It changes only the order, not tile sizes, pair membership or the number of tasks.
+
+Each output slot records its bucket's ballot mask and its position within that mask. The warp resolves the source lane once after scanning the buckets, preserving expert ID order within each bucket.
+
+All CTA pairs draw tasks for both GEMMs from a single device-wide counter. This path uses non-localized TRT-LLM weights, so the scheduler need not divide the N columns between locality domains. A claim identifies one tile or pair; each claim generates 40 GEMM1 tasks and 28 GEMM2 tasks, one per N column group. The first stripe visits 14 claims for one column at a time. Later full stripes visit two adjacent columns per claim. If an expert with at least three claims ends exactly one claim past the first stripe, the first two stripe widths become 15 and 13. The next boundary stays at 28. An incomplete stripe runs in claim order.
+
+Each rank uses the same density decision for ordering and queue interleaving. A rank is dense if at least one local expert has three or more tiles and more than 14 local experts each have at least 64 tokens. Other ranks issue every GEMM1 task before the first GEMM2 task. This orders tickets without adding a grid barrier.
+
+On a dense rank the queue starts with at least four fifths of GEMM1, alternates groups of 32 GEMM2 and 32 GEMM1 tasks, then finishes GEMM2. For `M` claims the scheduler reserves at least `12*M + 15*28 + 32` initial GEMM1 tasks, capped at `40*M`, and rounds the remaining GEMM1 tasks down to whole groups. For example, 54 claims give 1,744 initial GEMM1 tasks, 13 alternating groups of each kind, then 1,096 GEMM2 tasks.
+
+This ordering guarantees issuance, not completion. For zero-based GEMM2 ticket `j`, the required stripe ends at claim `e <= min(M, floor(j/28) + 15)`, so `40*e <= 12*M + j + 15*28`. During interleaving, the 32-task margin covers the rest of the current GEMM2 group. The activation loader still waits for the corresponding GEMM1 data before reading it. The epilogue releases the scheduling slot when its first complete result is available, not during an intermediate accumulator exchange.
+
+If a multi-claim expert starts in the last position of a stripe, the scheduler looks two, three and four positions ahead for the nearest expert with exactly one claim. It moves that claim into the last position and shifts the intervening claims forward by one. For example, a three-claim expert followed by a singleton at positions 13–16 produces the order 16, 13, 14, 15. Two consecutive two-claim experts followed by a singleton produce 17, 13, 14, 15, 16. If no singleton is in range, the order stays unchanged. This keeps requests for the same weight columns close together, but each claim still issues its own TMA loads.
+
+The scheduling warp builds bit masks from expert prefix sums once. Lane `i` stores the rotation distance for boundary `14*i` and broadcasts it on demand. This covers boundaries 1–31; later boundaries keep their original order. The 15 + 13 first-stripe adjustment and a rotation at position 14 are mutually exclusive. Both GEMMs apply the same permutation, so the GEMM1 dependency limit still refers to the logical queue position. Neither dispatch order nor token pool offsets change.
+
+The last arriving dispatch CTA publishes the counts for all experts. With more than 32 global experts, two warps share this work. One thread increments the CTA arrival counter and a 64-thread named barrier broadcasts the result. Publisher `p` handles experts `p`, `p + 64`, and so on. Each expert's count and its contribution to the rank sum are still sent by the same thread. The remaining dispatch warps can write source indices without joining this barrier.
+
+Dispatch resolves the destination rank, token and top-k slot into a BF16 combine-row pointer once per routed token. It stores the aligned pointer table in the existing source-metadata workspace before publishing readiness. GEMM2 writeback reuses that pointer for every N tile. The pointers are local to this launch; neither the public buffer layout nor the cross-rank protocol changes.
+
+The token pool uses 64-row pages. TMA and MMA heights round up to 16 rows. The internal activation scales are stored as `[page, K / 64, 128]` words. A small tile uses its starting page; a full 256 uses that page and the next for its two 128-row groups. This keeps the four K chunks of each TMA scale load contiguous (2 KiB) without changing the symmetric allocation or the input scale format. Weights use evict-first for one claim, normal priority for two or three, and evict-last for four or more. `get_block_m_for_mega_moe` still reports the host heuristic. Unsupported launches retain the regular configuration.
+
+Each TMA warp and the MMA warp elect their issuing lane once before consuming tasks. The MMA warp specializes accumulator placement and scale copies for two row bounds: 128 for smaller tiles and 256 for full tiles. The instruction descriptor still carries the actual tile height rounded up to 16 rows. The two epilogue warpgroups split each tile into 32-, 64- or 128-row spans per group, skipping spans with no valid rows. GEMM1 reads four adjacent 8-row atoms at a time and GEMM2 reads two. Using 16-row BF16 output staging frees 8 KiB per CTA for the operand pipeline.
+
+GEMM1 computes the two NVFP4 scales for adjacent rows together. Each lane takes its local nonnegative maximum and applies the same FP32 multiplication by `1/6` and saturating FP8 rounding as the final scale. This mapping is monotone, so the maximum of the rounded scales equals the rounded scale of the maximum. The rounded values are exactly representable in FP16: one `half2` shuffle and a pairwise maximum per step reduce both rows without rounding the activations or changing the FP32 reciprocal. Each warp stages two scale bytes per store. The writing warp gathers even or odd bytes from the four warps to restore the original row layout. When the activation scale is present, the lane holding a routing weight multiplies it by that scale once before broadcasting it.
+
+| Largest tile in the claim | A/SFA slots | B/SFB slots | Operand storage per CTA |
+| ---: | ---: | ---: | ---: |
+| 256 | 5 | 6 | 208 KiB |
+| 128 | 7 | 7 | 196 KiB |
+| 64 or less | 9 | 9 | 216 KiB |
+
+For a 256 + 1–64 pair, the smaller tile can use a sixth activation slot in the unused space before the weights. Only its first pass over a six-stage window uses this slot. Six advances return the cursor to its starting position, so the 256-row replay still uses just five activation slots. There is no second activation ring.
+
+All three layouts share one allocation. On a layout change, each loader waits for its own slot's empty barrier at issue time. The activation loader also waits for any other old slots that overlap the next write. For example, switching from 64 to 256 rows, it waits for old slots 0–3 before issuing the first 16 KiB activation load. It can then wait for slots 4–7 while that load is in flight. The second load still checks slot 1's barrier. Both loaders wait for the remaining old slots before issuing the third load.
+
+The first two activation stages use at most 32 KiB at the low end, below every weight layout. The first two weights use the six slots common to all layouts, starting at the old cursor if both fit, or at the start of those six slots. This leaves the last three weights untouched. Each barrier retains its own phase. Within a layout, the activation cursor advances on every pass; only the weight cursor rewinds on replay. Dispatch counts share the output staging area until the dispatch/epilogue barrier.
+
+Pairs whose trailing tile is at most 128 rows use disjoint TMEM accumulators. Each K window processes the trailing tile first and reuses B for the leading tile. The epilogue reads the trailing tile first as well, releasing its accumulator while the larger tile finishes. This changes execution order, not the greedy split or row offsets. For a 320-row expert the 64-row tail at offset 256 runs before the 256-row tile at offset 0.
+
+Only two native 256-row tiles need to exchange partial sums. Their order reverses between windows so the last tile of one window continues into the next without another exchange. GEMM1 uses five windows of 6/6/6/6/4 stages (X/Y, Y/X, X/Y, Y/X, X/Y), GEMM2 four of 6/6/3/5 (Y/X, X/Y, Y/X, X/Y). Their FP32 accumulators use TMEM columns `[0, 256)` and `[176, 432)`. Each of two epilogue warpgroups saves 40 of the overlapping 80 columns in registers before the next tile overwrites them. Two K96 scale slots occupy `[432, 504)`. The MMA warp can load scales before waiting for accumulator ownership. No partial sum is rounded or recomputed.
+
+The MMA warp addresses these 72 scale columns without carrying a cursor between windows. Each three-stage group issues four pairs of K96 MMAs using 36-column slots 0, 1, 0, 1. For the K64 tail the same space is divided into six 12-column slots. Each remaining stage uses slots 0, 1, 2, then 3 for an even stage index or 4 for an odd index. This starts outside the last K96 pair's slot and ends outside the next K96 pair's slot. It changes only the scale addresses, not the reduction order or the SMEM ring.
+
+Each final window starts with at least one complete K96 group, so the K64 loop always accumulates into an existing result. One copy of that loop handles both GEMM1's single remaining stage and GEMM2's two stages. The GEMM2 epilogue also uses one loop body for up to eight 16-row stores per warpgroup. It still preloads the next destination pointers, waits for TMEM reads and stages BF16 data in shared memory before writing to the remote combine buffer.
+
+TMEM loads and stores in the epilogue include the issuing warp's row address. Warp `w` within a warpgroup owns rows `32*w` through `32*w + 31`; the two 16-row loads start at `32*w` and `32*w + 16`. The allocator, MMA and scale copies still use the original allocation base.
+
+In the final window both warpgroups read X from the overlapping end, alternating adjacent chunks. Two rounds of 32 columns per group in GEMM1 or three rounds of 16 in GEMM2 cover the entire overlap. After these reads finish, the groups restore Y and signal a separate handoff barrier across both CTAs. Y can finish its MMA while the groups read the rest of X. The full X slot is released only after its last read. Starting a new tile still requires waiting for its own slot's empty barrier, independently of the adjacent slot. This is an opt-in capacity experiment, not a general performance recommendation.
+
 Set `DG_MEGA_MOE_PAIR_TASKS=1` on all ranks to try paired scheduling. It is off by default and does not change `BLOCK_M`. The specialization targets gated, routed-only NVFP4 with TRT-LLM weights, hidden size 7168, intermediate size 5120 and plain BF16 combine without broadcast or fused post-processing. It requires the SM103 K96 mainloop, SIMT pull, a full token pool with fewer than 65,536 M blocks, no L1 lead, at most 64 local experts, two epilogue warpgroups and standard store tiles. Other configurations use single-task scheduling.
 
 Each cluster claims a pair of adjacent M tiles for the same expert and N group. If an expert has an odd number of M tiles, the last tile runs independently over the full K dimension. The scheduler counts logical rows (pairs or singletons), but token pool offsets and completion counters still refer to physical tiles. Paired outputs use independent accumulators and retain their original K reduction order.
@@ -31,16 +87,27 @@ The physical ring keeps all 9 stages at BM64 or 7 at BM128. Non-final windows co
 
 The epilogue saves the claim locally and releases its scheduler slot when the first accumulator is ready. The second output still waits on its own accumulator. This releases only the task descriptor, not the SMEM operands or TMEM accumulators.
 
-Run the host-side schedule checks from the repository root with `CUDA_HOME` set, then the bitwise comparisons on an SM103 GPU. Add `--bench 30` to `--check-pairs` to time both `trtllm` and `trtllm-paired` with the same weights.
+Run the host-side schedule checks from the repository root with `CUDA_HOME` set, then the bitwise comparisons on an SM103 GPU. Add `--oai-scales` to exercise SwiGLU-OAI with a clamp of 7, non-unit input and expert scales, and a separate pass with zero, tiny and large routing weights. Add `--bench 30` to `--check-pairs` to time `trtllm`, `trtllm-expert` and, for supported fixed tiles, `trtllm-paired` with the same weights.
 
 ```bash
 c++ -std=c++20 -O2 -I"$CUDA_HOME/include" -I"$CUDA_HOME/include/cccl" -Ithird-party/cutlass/include -Ideep_gemm/include \
     sgl_deep_gemm/tests/test_mega_moe_paired_tasks.cpp -o /tmp/check_mega_moe_pairs && /tmp/check_mega_moe_pairs
-for tokens in 320 704; do
+for tokens in 320 704 736 928 944 1024 1120 1152 3072; do
     python3 sgl_deep_gemm/tests/test_mega_moe_nvfp4_trtllm.py --check-pairs --num-experts 32 \
         --hidden 7168 --intermediate-hidden 5120 --num-global-experts 32 --num-topk 4 \
         --num-tokens "$tokens" --num-max-tokens-per-rank 7680
 done
+python3 sgl_deep_gemm/tests/test_mega_moe_nvfp4_trtllm.py --check-pairs --oai-scales \
+    --num-experts 48 --num-global-experts 48 --num-topk 4 --num-tokens 3072
+```
+
+For an additional address check on SM103, use an NVCC toolchain that supports `-Xptxas=--g-tensor-memory-access-check`. Use a fresh JIT cache and do not benchmark the instrumented code. For example:
+
+```bash
+NVCC_APPEND_FLAGS=-Xptxas=--g-tensor-memory-access-check \
+    compute-sanitizer --tool memcheck --target-processes all --error-exitcode 12 \
+    python3 sgl_deep_gemm/tests/test_mega_moe_nvfp4_trtllm.py --check-pairs --oai-scales \
+    --num-experts 32 --num-global-experts 32 --num-topk 4 --num-tokens 736
 ```
 
 ### Validation

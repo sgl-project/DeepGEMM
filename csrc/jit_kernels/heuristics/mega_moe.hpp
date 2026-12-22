@@ -23,6 +23,8 @@
 
 namespace deep_gemm {
 
+static constexpr int kMegaMoEExpertPageM = 64;
+
 static std::string to_mainloop_name(const MegaMoEMainloop& mainloop) {
     switch (mainloop) {
         case MegaMoEMainloop::Default:          return "MegaMoEMainloop::Default";
@@ -134,13 +136,15 @@ struct MegaMoETileParams {
     int store_block_m_l1, store_block_m_l2;
     int num_token_bytes, num_bytes_per_pull;
     bool has_tile_override;
+    bool expert_tiles;
 };
 
 static MegaMoEArchPolicy get_mega_moe_arch_policy(
     const SM10xArch& arch, const MegaMoEConfigParams& cfg, const MegaMoETileParams& tile) {
     const auto use = [&](const MegaMoEMainloop& mainloop, const char* disable_env) {
         return is_mega_moe_mainloop_valid(
-                   mainloop, arch, cfg.mma_kind, cfg.fp4_weights, tile.block_m, tile.block_k, cfg.gran_k) and
+                   mainloop, arch, cfg.mma_kind, cfg.fp4_weights, tile.block_m, tile.block_k, cfg.gran_k,
+                   tile.expert_tiles ? kMegaMoEExpertStages : 3, tile.expert_tiles) and
                deep_jit::get_env<int>(disable_env, 1) != 0;
     };
     const bool can_simt_pull = is_mma_with_sf(cfg.mma_kind) and tile.num_token_bytes % 512 == 0;
@@ -192,7 +196,7 @@ static MegaMoEArchPolicy get_mega_moe_arch_policy(
                 (cfg.hidden <= 4096 or cfg.hidden == 5120 or
                  cfg.hidden % (cfg.use_fp8_combine ? 2048 : 1024) == 0);
             const bool default_simt_pull =
-                (cfg.mma_kind == MmaKind::NVFP4 and tile.block_m <= 128) or
+                (cfg.mma_kind == MmaKind::NVFP4 and (tile.block_m <= 128 or tile.expert_tiles)) or
                 (cfg.mma_kind == MmaKind::MXFP8FP4 and tile.block_m <= 64 and can_mxfp8fp4_simt_pull);
             return {use_k96 ? MegaMoEMainloop::SM103UltraK96 : MegaMoEMainloop::Default,
                     eff_store_l1, eff_store_l2,
@@ -406,7 +410,7 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const MmaKind& mma_kind,
     const bool& use_packed_fp4_k64 = false, const bool& use_simt_pull = false,
     const int& num_pull_tokens = 1, int* capped_pull_tokens = nullptr,
-    const int& min_stages = 2, const bool& is_gated = true) {
+    const int& min_stages = 2, const bool& is_gated = true, const bool expert_tiles = false) {
     constexpr int kSmemAlignment = 1024;
     constexpr int kNumEpilogueStages = 2;
     constexpr int kNumTMAStoreStages = 2;
@@ -483,7 +487,10 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const int smem_dispatch_size = std::max(smem_expert_count_size, smem_send_buffers_size);
 
     // Fixed total
-    const int smem_fixed = smem_dispatch_size + smem_non_dispatch_fixed;
+    const bool split_rings = expert_tiles and use_simt_pull;
+    const int extra_pipeline = split_rings ? smem_b_size_per_stage + smem_sfb_per_stage +
+        smem_a_size_per_stage / 4 + smem_sfa_per_stage + 4 * smem_stage_barriers : 0;
+    const int smem_fixed = (split_rings ? smem_send_buffers_size : smem_dispatch_size) + smem_non_dispatch_fixed + extra_pipeline;
 
     // Select maximum number of stages
     const int num_stages = (smem_capacity - smem_fixed) / smem_size_per_stage;
@@ -492,7 +499,7 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     return {num_stages, smem_fixed + num_stages * smem_size_per_stage};
 }
 
-static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
+static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg, bool expert_tiles = false) {
     const auto& [num_ranks, num_experts, num_experts_per_rank,
                  num_max_tokens_per_rank, num_tokens, num_topk,
                  hidden, intermediate_hidden,
@@ -507,7 +514,12 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
     auto [cluster_size, block_m, store_block_m_l1, store_block_m_l2, block_k, num_epilogue_threads] =
         get_block_config_for_mega_moe(num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_tokens,
                                       mma_kind, global_num_tokens, allow_large_block_m);
-    DG_HOST_ASSERT(num_ring_tokens % block_m == 0);
+    if (expert_tiles) {
+        block_m = 256;
+        store_block_m_l1 = 32;
+        store_block_m_l2 = 16;
+    }
+    DG_HOST_ASSERT(num_ring_tokens % (expert_tiles ? kMegaMoEExpertPageM : block_m) == 0);
     const int block_n = 128;
     const int load_block_m = block_m / 2;
     const int load_block_n = block_n;
@@ -541,6 +553,7 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         .num_token_bytes = num_token_bytes,
         .num_bytes_per_pull = num_bytes_per_pull,
         .has_tile_override = has_tile_override,
+        .expert_tiles = expert_tiles,
     });
 
     // Opt-in: whole tokens of one pull chunk batch into one TMA transaction (not the SIMT pull, nor the one-shot full-pool pull).
@@ -573,16 +586,16 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         sf_block_m, sf_block_n, gran_k,
         num_dispatch_threads / 32, num_epilogue_threads / 32,
         mma_kind, uses_packed_fp4_weights(policy.mainloop), policy.use_simt_pull,
-        num_pull_tokens, &num_pull_tokens, min_stages, is_gated);
+        num_pull_tokens, &num_pull_tokens, min_stages, is_gated, expert_tiles);
 
     // Fall back to `Default` if the pipeline has too few stages for the selected mainloop (e.g. `DG_MEGA_MOE_TILES`
     // with large store tiles on SM103 K=96, which groups 3 stages at a time)
     if (not is_mega_moe_mainloop_valid(
-            policy.mainloop, sm10x_arch, mma_kind, fp4_weights, block_m, block_k, gran_k, num_stages))
+            policy.mainloop, sm10x_arch, mma_kind, fp4_weights, block_m, block_k, gran_k, num_stages, expert_tiles))
         policy.mainloop = MegaMoEMainloop::Default;
     store_block_m_l1 = policy.store_block_m_l1, store_block_m_l2 = policy.store_block_m_l2;
     DG_HOST_ASSERT(is_mega_moe_mainloop_valid(
-        policy.mainloop, sm10x_arch, mma_kind, fp4_weights, block_m, block_k, gran_k, num_stages));
+        policy.mainloop, sm10x_arch, mma_kind, fp4_weights, block_m, block_k, gran_k, num_stages, expert_tiles));
 
     // Async L1 -> L2 release: gated by measured perf, `DG_MEGA_MOE_L2_ASYNC_RELEASE=0/1` overrides
     const int async_l2_release_env = deep_jit::get_env<int>("DG_MEGA_MOE_L2_ASYNC_RELEASE", -1);
@@ -605,11 +618,11 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
     // Print configs for the first time
     if (deep_jit::get_env<int>("DG_PRINT_CONFIGS")) {
         const auto key = std::format(
-            "MegaMoEConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, global_num_tokens={}, num_topk={}, mma_kind={}, fp4_weights={}, gran_k={}, is_gated={}, use_fp8_combine={}, mainloop={}, use_simt_pull={})",
+            "MegaMoEConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, global_num_tokens={}, num_topk={}, mma_kind={}, fp4_weights={}, gran_k={}, is_gated={}, use_fp8_combine={}, mainloop={}, use_simt_pull={}, expert_tiles={})",
             num_ranks, num_experts, hidden, intermediate_hidden, num_max_tokens_per_rank, num_tokens,
             global_num_tokens.value_or(-1), num_topk, static_cast<int>(mma_kind), fp4_weights, gran_k,
             is_gated, use_fp8_combine,
-            to_mainloop_name(config.mainloop), config.use_simt_pull);
+            to_mainloop_name(config.mainloop), config.use_simt_pull, expert_tiles);
         static std::unordered_set<std::string> printed;
         if (printed.count(key) == 0) {
             std::cout << key << ": " << config << std::endl;

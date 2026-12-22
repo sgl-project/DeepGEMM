@@ -164,7 +164,7 @@ static void sm100_fp8_fp4_mega_moe(
     const int l1_shape_n = is_gated ? intermediate_hidden * 2 : intermediate_hidden;
 
     // Heuristics
-    const auto config = get_mega_moe_config({
+    const MegaMoEConfigParams params{
         .num_ranks = num_ranks,
         .num_experts = num_experts,
         .num_experts_per_rank = num_experts_per_rank,
@@ -182,7 +182,8 @@ static void sm100_fp8_fp4_mega_moe(
         .has_shared = num_shared_experts > 0,
         .is_gated = is_gated,
         .use_fp8_combine = use_fp8_combine,
-    });
+    };
+    auto config = get_mega_moe_config(params);
 
     if (use_shuffled_weights or use_interleaved_weights) {
         DG_HOST_ASSERT(num_shared_experts == 0);
@@ -194,20 +195,37 @@ static void sm100_fp8_fp4_mega_moe(
         DG_HOST_ASSERT(l1_weights.is_contiguous() and l2_weights.is_contiguous());
     }
 
-    const auto pair_bytes = sched::paired_barrier_bytes(config.block_m);
-    const bool pair_tasks = config.mainloop == MegaMoEMainloop::SM103UltraK96 and use_shuffled_weights and is_gated and
-        config.smem_size + pair_bytes <= SM100ArchSpec::smem_capacity and
+    const bool eligible = use_shuffled_weights and is_gated and
         y.scalar_type() == torch::kBFloat16 and not use_fp8_combine and not broadcast_y and not with_post_expert_norm and
         not combine_epilogue.rms_weights and not combine_epilogue.residual and not combine_epilogue.extra_residual and
         not combine_epilogue.residual_out and
-        not config.use_l1_lead and config.use_simt_pull and num_experts_per_rank <= 64 and
+        not config.use_l1_lead and num_experts_per_rank <= 64 and
         hidden == 7168 and intermediate_hidden == 5120 and config.block_k == 256 and
-        config.num_ring_tokens / config.block_m < 65536 and
-        config.num_ring_tokens >= layout::get_num_max_pool_tokens(num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank) and
+        config.num_ring_tokens >= layout::get_num_max_pool_tokens(num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
+    bool expert_tiles = false;
+    if (eligible and deep_jit::get_env<int>("DG_MEGA_MOE_EXPERT_TILES", 0) == 1 and
+        get_sm10x_arch() == SM10xArch::SM103 and mma_kind == MmaKind::NVFP4 and gran_k == 16 and
+        deep_jit::get_env<std::string>("DG_MEGA_MOE_TILES").empty() and
+        num_ring_tokens % kMegaMoEExpertPageM == 0 and num_ring_tokens / kMegaMoEExpertPageM < 65536) {
+        const auto candidate = get_mega_moe_config(params, true);
+        if (candidate.mainloop == MegaMoEMainloop::SM103UltraK96 and candidate.use_simt_pull and
+            candidate.num_stages == kMegaMoEExpertStages and sched::paired_epilogue_stages(candidate.block_m) == 2 and
+            candidate.num_epilogue_threads == 256 and
+            candidate.store_block_m_l1 == 32 and candidate.store_block_m_l2 == 16 and
+            num_ring_tokens / kMegaMoEExpertPageM * candidate.sf_block_m <= num_sf_ring_tokens and
+            candidate.smem_size <= SM100ArchSpec::smem_capacity) {
+            config = candidate;
+            expert_tiles = true;
+        }
+    }
+    const auto pair_bytes = sched::paired_barrier_bytes(config.block_m);
+    const bool pair_tasks = expert_tiles or (eligible and config.mainloop == MegaMoEMainloop::SM103UltraK96 and
+        config.use_simt_pull and config.num_ring_tokens / config.block_m < 65536 and
+        config.smem_size + pair_bytes <= SM100ArchSpec::smem_capacity and
         config.num_epilogue_threads == 256 and config.store_block_m_l1 == config.block_m / 4 and
         config.store_block_m_l2 == config.block_m / 4 and
         ((config.block_m == 64 and config.num_stages == 9) or (config.block_m == 128 and config.num_stages == 7)) and
-        deep_jit::get_env<int>("DG_MEGA_MOE_PAIR_TASKS", 0) == 1;
+        deep_jit::get_env<int>("DG_MEGA_MOE_PAIR_TASKS", 0) == 1);
 
     // Make tensormap
     const bool is_packed_fp4 = mma_kind == MmaKind::NVFP4 or mma_kind == MmaKind::MXFP4;
@@ -218,6 +236,18 @@ static void sm100_fp8_fp4_mega_moe(
     const auto weight_inner = [=](const int& num_elems) { return is_packed_fp4 ? num_elems / 2 : num_elems; };
     const int block_k_inner = to_inner(config.block_k);
     const int sf_smem_outer_dim = ceil_div(config.block_k, kGranK * 4);
+    const auto make_act_sf_map = [&](const torch::Tensor& scales, int width) {
+        if (expert_tiles) {
+            constexpr int rows = sched::ExpertScaleLayout::kRows;
+            const int pages = config.num_ring_tokens / kMegaMoEExpertPageM;
+            const int columns = pages * (width / (kGranK * 4));
+            DG_HOST_ASSERT(static_cast<int64_t>(rows) * columns <= scales.numel());
+            return make_tma_2d_desc(scales, rows, columns, rows, sf_smem_outer_dim, rows, 0);
+        }
+        return make_tma_sf_desc(cute::UMMA::Major::MN, scales, config.num_sf_ring_tokens, width,
+                                config.sf_block_m, kGranK, 1, 0, 0, false,
+                                sf_smem_outer_dim, static_cast<int>(scales.stride(-1)));
+    };
 
     // SM107 K=64 MMA: routed FP4 weights are loaded packed with 64B swizzle, and the shared expert's activations
     // and FP8 weights are loaded in 64-wide K halves with 64B swizzle
@@ -231,11 +261,7 @@ static void sm100_fp8_fp4_mega_moe(
                                                      block_k_inner, config.load_block_m,
                                                      static_cast<int>(l1_acts.stride(-2)),
                                                      config.swizzle_acts_mode);
-    const auto tensor_map_l1_acts_sf = make_tma_sf_desc(cute::UMMA::Major::MN, l1_acts_sf,
-                                                        config.num_sf_ring_tokens, hidden,
-                                                        config.sf_block_m, kGranK,
-                                                        1, 0, 0, false,
-                                                        sf_smem_outer_dim, static_cast<int>(l1_acts_sf.stride(-1)));
+    const auto tensor_map_l1_acts_sf = make_act_sf_map(l1_acts_sf, hidden);
     // TRT L1 rows are addressed as one 2D `[E * N, K]` matrix; the rest use the localizable 4D layout
     const auto tensor_map_l1_weights = use_interleaved_weights ?
         make_interleaved_l1_tma_desc(l1_weights, weight_inner(hidden),
@@ -282,11 +308,7 @@ static void sm100_fp8_fp4_mega_moe(
             l2_acts, to_inner(intermediate_hidden), config.num_ring_tokens, block_k_inner, rows,
             static_cast<int>(l2_acts.stride(-2)), config.swizzle_acts_mode);
     }
-    const auto tensor_map_l2_acts_sf = make_tma_sf_desc(cute::UMMA::Major::MN, l2_acts_sf,
-                                                        config.num_sf_ring_tokens, intermediate_hidden,
-                                                        config.sf_block_m, kGranK,
-                                                        1, 0, 0, false,
-                                                        sf_smem_outer_dim, static_cast<int>(l2_acts_sf.stride(-1)));
+    const auto tensor_map_l2_acts_sf = make_act_sf_map(l2_acts_sf, intermediate_hidden);
     const auto tensor_map_l2_weights = use_shuffled_weights ? make_tma_2d_desc(weight_tensor(l2_weights),
         weight_inner(intermediate_hidden), num_experts_per_rank * hidden, block_k_inner, config.load_block_n,
         static_cast<int>(l2_weights.stride(-2)), config.swizzle_weights_mode, 0, false, not is_packed_fp4) :
@@ -386,7 +408,7 @@ static void __instantiate_kernel() {{
         {}, {},
         {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, {}, {}, {}, {},
-        {}, {}, {}, {}, {}, {}
+        {}, {}, {}, {}, {}, {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -431,7 +453,8 @@ static void __instantiate_kernel() {{
     combine_epilogue.residual_out != nullptr ? "true" : "false",
     y.scalar_type() == torch::kFloat8_e4m3fn ? "true" : "false",
     config.use_async_l2_release ? "true" : "false",
-    pair_tasks ? "true" : "false"));
+    pair_tasks ? "true" : "false",
+    expert_tiles ? "true" : "false"));
     const int launch_smem = config.smem_size + (pair_tasks ? pair_bytes : 0);
     // Launch
     launch_with_shared_memory_mode(

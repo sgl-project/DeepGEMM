@@ -1,0 +1,229 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="3238" viewBox="0 0 1440 3238" role="img" aria-labelledby="title desc">
+  <title id="title">MegaMoE：按专家分块，按 K 窗口复用权重</title>
+  <desc id="desc">先按每个专家的剩余 token 贪心分块。原生双 256 任务在同一个五槽激活环上顺次覆盖，六槽权重环回卷。两个累加器轮流使用 80 列重叠区。激活缩放按页和 K 字连续存放。满页专家超过 14 个时，调度器将一到四块的专家放在同一优先级，保留启动优先级。</desc>
+  <style>
+    text {font: 20px 'Noto Sans CJK SC','Microsoft YaHei',sans-serif;fill:#213751}
+    .title {font-size:42px;font-weight:800;fill:#fff}
+    .label {font-size:17px;letter-spacing:2px;font-weight:700;fill:#79e5cb}
+    .h {font-size:26px;font-weight:700;fill:#102e48}
+    .muted {font-size:18px;fill:#49617a}
+    .code {font: bold 19px 'DejaVu Sans Mono',monospace}
+    .center {text-anchor:middle}
+    .section {fill:#067569;font-size:18px;font-weight:700}
+    .teal {fill:#006a5e;font-weight:700}
+    .blue {fill:#234db4;font-weight:700}
+    .white {fill:white;font-weight:700}
+    .card {fill:#fff;stroke:#d5e0ed}
+  </style>
+  <defs>
+    <pattern id="overlap" width="9" height="9" patternUnits="userSpaceOnUse" patternTransform="rotate(38)">
+      <rect width="9" height="9" fill="#ffd591"/><rect width="3" height="9" fill="#ffba59"/>
+    </pattern>
+    <rect id="slot" width="80" height="48" rx="7"/>
+    <g id="six"><use href="#slot"/><use href="#slot" x="87"/><use href="#slot" x="174"/><use href="#slot" x="261"/><use href="#slot" x="348"/><use href="#slot" x="435"/></g>
+    <g id="brow" class="center"><use href="#six" fill="#dfe8ff"/>
+      <text x="40" y="31" class="code blue">B0</text><text x="127" y="31" class="code blue">B1</text><text x="214" y="31" class="code blue">B2</text>
+      <text x="301" y="31" class="code blue">B3</text><text x="388" y="31" class="code blue">B4</text><text x="475" y="31" class="code blue">B5</text>
+    </g>
+  </defs>
+  <rect width="1440" height="3238" fill="#f2f6fb"/>
+  <rect width="1440" height="154" fill="#102e48"/>
+  <text class="label" x="62" y="47">DEEPGEMM   /   SM103   /   NVFP4   /   K96</text>
+  <text class="title" x="60" y="111">MegaMoE：按专家分块，按 K 窗口复用权重</text>
+  <rect class="card" x="44" y="180" width="1352" height="210" rx="16"/>
+  <text class="section" x="76" y="226">01</text><text class="h" x="122" y="228">按剩余 token 取最大的完整块，最后不足 64 行用掩码</text>
+  <text x="77" y="268" class="code">321</text>
+  <rect x="155" y="243" width="320" height="35" rx="6" fill="#e3eaf3"/>
+  <rect x="482" y="243" width="80" height="35" rx="6" fill="#08776a"/>
+  <rect x="569" y="243" width="80" height="35" rx="6" fill="#08776a"/>
+  <g class="center"><text x="315" y="268">256</text><text x="522" y="268" class="white">64</text><text x="609" y="268" class="white">1</text></g>
+  <text x="836" y="268">256 单独执行；64 和掩码尾块配对，使用 9 槽</text>
+  <text x="77" y="315" class="code">448</text>
+  <rect x="155" y="290" width="320" height="35" rx="6" fill="#08776a"/>
+  <rect x="482" y="290" width="160" height="35" rx="6" fill="#08776a"/>
+  <rect x="649" y="290" width="80" height="35" rx="6" fill="#e3eaf3"/>
+  <g class="center"><text x="315" y="315" class="white">256</text><text x="562" y="315" class="white">128</text><text x="689" y="315">64</text></g>
+  <text x="836" y="315">前两块配对，每个窗口先算 128 再算 256；64 单独执行</text>
+  <text x="77" y="362" class="code">512</text>
+  <rect x="155" y="337" width="320" height="35" rx="6" fill="#08776a"/><rect x="482" y="337" width="320" height="35" rx="6" fill="#08776a"/>
+  <g class="center"><text x="315" y="362" class="white">X · 256</text><text x="642" y="362" class="white">Y · 256</text></g>
+  <text x="836" y="362">同一专家、同一 N 列，两个原生 256 任务</text>
+  <rect class="card" x="44" y="414" width="1352" height="363" rx="16"/>
+  <text class="section" x="76" y="460">02</text><text class="h" x="122" y="462">双 256 · GEMM1 首个 K 窗口：5 个激活槽，6 个权重槽</text>
+  <text x="1364" y="460" text-anchor="end" class="muted">从零游标开始 · 横轴是消费次序，不是驻留快照</text>
+  <g class="center">
+    <text x="441" y="508" class="teal">先计算 X：K 块 0 → 5</text>
+    <text x="1073" y="508" class="teal">再计算 Y：重用相同的 B0 → B5</text>
+    <use href="#six" x="184" y="527" fill="#daf5ef"/><use href="#six" x="816" y="527" fill="#daf5ef"/>
+    <g transform="translate(184 558)">
+      <text x="40" class="code teal">X0</text><text x="127" class="code teal">X1</text><text x="214" class="code teal">X2</text>
+      <text x="301" class="code teal">X3</text><text x="388" class="code teal">X4</text><text x="475" class="code teal">X5</text>
+    </g>
+    <g transform="translate(816 558)">
+      <text x="40" class="code teal">Y0</text><text x="127" class="code teal">Y1</text><text x="214" class="code teal">Y2</text>
+      <text x="301" class="code teal">Y3</text><text x="388" class="code teal">Y4</text><text x="475" class="code teal">Y5</text>
+    </g>
+    <g transform="translate(184 605)"><text x="40">0</text><text x="127">1</text><text x="214">2</text><text x="301">3</text><text x="388">4</text><text x="475">0</text></g>
+    <g transform="translate(816 605)"><text x="40">1</text><text x="127">2</text><text x="214">3</text><text x="301">4</text><text x="388">0</text><text x="475">1</text></g>
+    <text x="757" y="563" font-size="24">→</text>
+    <use href="#brow" x="184" y="621"/><use href="#brow" x="816" y="621"/>
+    <text x="757" y="653" class="blue">回卷</text>
+  </g>
+  <text x="76" y="558" class="teal">激活 A</text><text x="76" y="605" class="muted">物理槽</text><text x="76" y="653" class="blue">权重 B</text>
+  <text x="76" y="710">A 只有一套环。槽 0 依次存 X0、X5、Y4；每次覆盖前都等旧数据的最后一条 MMA 释放该槽。</text>
+  <text x="76" y="748" class="muted">B 只加载一次，第二遍仍发射 MMA。下一窗口按 Y → X 执行。若是 256 + 64，六段窗口首遍的 64 行可借用第六个 A 槽。</text>
+  <rect class="card" x="44" y="801" width="678" height="393" rx="16"/>
+  <text class="section" x="76" y="847">03</text><text class="h" x="122" y="849">TMEM：两个 256 列累加区</text>
+  <g transform="translate(86 913)">
+    <g class="muted"><text x="0" y="-14">0</text><text x="202" y="-14">176</text><text x="294" y="-14">256</text><text x="496" y="-14">432</text><text x="588" y="-14" text-anchor="end">512</text></g>
+    <rect width="588" height="108" rx="6" fill="#f0f4f9"/>
+    <rect width="294" height="50" rx="6" fill="#9fe7d9"/><rect x="202" y="58" width="294" height="50" rx="6" fill="#a9bffb"/>
+    <rect x="202" width="92" height="108" fill="url(#overlap)"/><rect x="496" width="83" height="108" fill="#dcd5fb"/>
+    <g class="center"><text x="101" y="33">累加区 0</text><text x="396" y="91">累加区 1</text><text x="248" y="61">80 列</text><text x="538" y="47">缩放</text><text x="538" y="76">72 列</text></g>
+  </g>
+  <text x="76" y="1060">两个写回线程组各暂存 40 列 FP32。末窗先交错读 X 的重叠端。</text>
+  <text x="76" y="1096" class="teal">GEMM1 读完 128 列 / GEMM2 读完 96 列 → 恢复 Y</text>
+  <text x="76" y="1132">两个 CTA 都完成交接后，Y 的 MMA 与 X 的剩余读取并行。</text>
+  <text class="muted" x="76" y="1168">X 整槽要等最后一次读取完成才释放。</text>
+  <rect class="card" x="742" y="801" width="654" height="393" rx="16"/>
+  <text class="section" x="774" y="847">04</text><text class="h" x="820" y="849">SFA：四组缩放数据连续存放</text>
+  <text class="muted" x="774" y="901">每组对应 128 行 × 64 个 K 元素，缩放数据占 512 B</text>
+  <g transform="translate(774 924)" class="center">
+    <rect width="588" height="66" rx="7" fill="#dcd5fb"/>
+    <path d="M147 0V66 M294 0V66 M441 0V66" stroke="white" stroke-width="4"/>
+    <text x="73" y="41" class="code">K0</text><text x="220" y="41" class="code">K1</text><text x="367" y="41" class="code">K2</text><text x="514" y="41" class="code">K3</text>
+    <path d="M0 78V90H588V78" stroke="#7060af" stroke-width="2" fill="none"/>
+    <text x="294" y="123">一次 TMA · 2 KiB</text>
+  </g>
+  <text x="774" y="1090">256 行用起始页和下一页，两次传输共 4 KiB。</text>
+  <text x="774" y="1130">小块只读起始页，MMA 行数向上对齐到 16。</text>
+  <text x="774" y="1166" class="muted">内部分页不改变模型输入格式和对称缓冲区大小。</text>
+  <rect class="card" x="44" y="1218" width="1352" height="232" rx="16"/>
+  <text class="section" x="76" y="1264">05</text><text class="h" x="122" y="1266">专家调度：只改发放顺序，不改分块和配对</text>
+  <text x="1364" y="1264" text-anchor="end" class="muted">示例 · 本地至少有 15 个专家各收到 64 行或更多</text>
+  <text x="76" y="1307">保留启动优先级。其余专家中，超过 4 块的按块数从多到少排，1–4 块的归入同一档，按专家编号排。</text>
+  <g class="center" transform="translate(76 1330)">
+    <rect width="284" height="50" rx="7" fill="#08776a"/>
+    <rect x="334" width="284" height="50" rx="7" fill="#dfe8ff"/>
+    <rect x="668" width="284" height="50" rx="7" fill="#dfe8ff"/>
+    <rect x="1002" width="284" height="50" rx="7" fill="#dfe8ff"/>
+    <text x="142" y="33" class="white">E2 · 1025 行 · 5 块</text>
+    <text x="476" y="33" class="blue">E0 · 65 行 · 2 块</text>
+    <text x="810" y="33" class="blue">E1 · 193 行 · 3 块</text>
+    <text x="1144" y="33" class="blue">E3 · 129 行 · 2 块</text>
+    <text x="309" y="33">→</text><text x="643" y="33">→</text><text x="977" y="33">→</text>
+  </g>
+  <text class="muted" x="76" y="1421">只展示 4 个专家的相对顺序。蓝色同档中，E1 仍拆成 128 + 64 + 1，后两块共享权重。</text>
+  <rect class="card" x="44" y="1474" width="1352" height="232" rx="16"/>
+  <text class="section" x="76" y="1520">06</text><text class="h" x="122" y="1522">条带边界：用单票专家填满前一带</text>
+  <text x="1364" y="1520" text-anchor="end" class="muted">常规条带 14 个位置 · 位置和票号从 0 开始</text>
+  <text x="76" y="1563">若多票专家从条带末位开始，向后查找 2、3、4 个位置，把最近的单票专家移到末位。两层 GEMM 使用相同顺序。</text>
+  <g class="center" transform="translate(76 1586)">
+    <rect width="282" height="50" rx="7" fill="#e3eaf3"/>
+    <rect x="332" width="336" height="50" rx="7" fill="#dfe8ff"/>
+    <rect x="683" width="336" height="50" rx="7" fill="#dfe8ff"/>
+    <line x1="307" x2="307" y1="-7" y2="58" stroke="#49617a" stroke-width="2" stroke-dasharray="5 4"/>
+    <text x="141" y="33">位置 13 → 票 15 · E3</text>
+    <text x="500" y="33" class="blue">位置 14 → 票 13 · E1 的 128</text>
+    <text x="851" y="33" class="blue">位置 15 → 票 14 · E1 的 64 + 1</text>
+    <text x="1158" y="33" class="teal">同列权重相邻访问</text>
+  </g>
+  <text class="muted" x="76" y="1677">示例：E3 前移两位，E1 的两张票各自加载 B。若 E1 有三张票，位置 13–16 可依次领取 16、13、14、15。</text>
+  <rect class="card" x="44" y="1730" width="1352" height="354" rx="16"/>
+  <text class="section" x="76" y="1776">07</text><text class="h" x="122" y="1778">一个计数器发放两层 GEMM 的任务</text>
+  <text x="1364" y="1776" text-anchor="end" class="muted">示例 · 54 张票，每票对应 40 个 GEMM1 和 28 个 GEMM2 任务</text>
+  <text x="76" y="1818">若一个大专家的 7 张票紧跟 8 张启动票，前两带取 15 和 13 个位置，恰好容纳它，第三带仍从位置 28 开始。</text>
+  <text class="muted" x="76" y="1857">本地至少有一个专家需要 3 块，且至少 15 个专家各有 64 行时，使用密集队列。其余情况使用稀疏队列。</text>
+  <g transform="translate(76 1878)" class="center">
+    <text x="46" y="32" class="teal">稀疏</text>
+    <rect x="114" width="670" height="48" rx="7" fill="#08776a"/>
+    <rect x="817" width="469" height="48" rx="7" fill="#234db4"/>
+    <text x="449" y="32" class="white">GEMM1 × 2,160</text><text x="800" y="32">→</text>
+    <text x="1051" y="32" class="white">GEMM2 × 1,512</text>
+  </g>
+  <g transform="translate(76 1940)" class="center">
+    <text x="46" y="33" class="teal">密集</text>
+    <rect x="114" width="307" height="50" rx="7" fill="#08776a"/>
+    <rect x="456" width="215" height="50" rx="7" fill="#dfe8ff"/>
+    <rect x="683" width="215" height="50" rx="7" fill="#d2f6ed"/>
+    <rect x="933" width="353" height="50" rx="7" fill="#234db4"/>
+    <text x="267" y="33" class="white">GEMM1 × 1,744</text>
+    <text x="438" y="33">→</text><text x="563" y="33" class="blue">GEMM2 × 32</text>
+    <text x="791" y="33" class="teal">GEMM1 × 32</text><text x="916" y="33">→</text>
+    <text x="1109" y="33" class="white">GEMM2 × 1,096</text>
+    <path d="M456 58v8h442v-8" stroke="#49617a" stroke-width="2" fill="none"/>
+    <text x="677" y="93" class="muted">交替 13 轮</text>
+  </g>
+  <text x="76" y="2064" class="muted">发放顺序保证 GEMM1 先领到所需任务，不代表已算完。GEMM2 的激活加载仍须等数据就绪。</text>
+  <rect class="card" x="44" y="2108" width="1352" height="196" rx="16"/>
+  <text class="section" x="76" y="2154">08</text><text class="h" x="122" y="2156">分发阶段：最后到达的 CTA 发布专家计数</text>
+  <text class="muted" x="1364" y="2154" text-anchor="end">示例 · 全局 384 个专家，按 64 个一组发布</text>
+  <g transform="translate(76 2180)" class="center">
+    <rect width="360" height="48" rx="7" fill="#d2f6ed"/>
+    <rect x="377" width="360" height="48" rx="7" fill="#d2f6ed"/>
+    <rect x="754" width="532" height="48" rx="7" fill="#e3eaf3"/>
+    <text x="180" y="32" class="teal">Warp 0 · 每组 0–31</text>
+    <text x="557" y="32" class="teal">Warp 1 · 每组 32–63</text>
+    <text x="1020" y="32">Warp 2、3 · 继续写源 token 索引</text>
+  </g>
+  <text x="76" y="2272" class="muted">只有一个线程更新到达计数器。前两个 warp 通过 64 线程屏障共享判定结果，不需要其他 warp 等待。</text>
+  <rect class="card" x="44" y="2328" width="1352" height="232" rx="16"/>
+  <text class="section" x="76" y="2374">09</text><text class="h" x="122" y="2376">GEMM1 写回：相邻两行一起归约缩放值</text>
+  <text class="muted" x="1364" y="2374" text-anchor="end">每行仍有独立的缩放值 · 激活保留 FP32 精度</text>
+  <g class="center" transform="translate(76 2402)">
+    <rect width="296" height="64" rx="7" fill="#d2f6ed"/>
+    <rect x="330" width="296" height="64" rx="7" fill="#dfe8ff"/>
+    <rect x="660" width="296" height="64" rx="7" fill="#d2f6ed"/>
+    <rect x="990" width="296" height="64" rx="7" fill="#dfe8ff"/>
+    <text x="148" y="40" class="teal">两行局部绝对值最大值</text><text x="313" y="40">→</text>
+    <text x="478" y="40" class="blue">乘 1/6，舍入到 FP8</text><text x="643" y="40">→</text>
+    <text x="808" y="40" class="teal">half2 · 同时取两个最大值</text><text x="973" y="40">→</text>
+    <text x="1138" y="40" class="blue">两字节合写，按行还原</text>
+  </g>
+  <text x="76" y="2507">非负缩放值舍入时不会颠倒大小关系，因此可以先舍入再取最大值。两个 FP8 值都能用 FP16 精确表示。</text>
+  <text x="76" y="2540" class="muted">三个交换步骤的距离依次为 4、8、16 个 lane。每一步只传一个 32 位寄存器，最后仍用 FP32 计算倒数。</text>
+  <rect class="card" x="44" y="2584" width="1352" height="264" rx="16"/>
+  <text class="section" x="76" y="2630">10</text><text class="h" x="122" y="2632">TMEM 缩放区：按 MMA 次序直接定位</text>
+  <text class="muted" x="1364" y="2630" text-anchor="end">同一段 72 列 · [432, 504) · 不改变 SMEM 槽数</text>
+  <g transform="translate(76 2660)" class="center">
+    <rect width="303" height="46" rx="7" fill="#08776a"/><rect x="311" width="303" height="46" rx="7" fill="#234db4"/>
+    <text x="151" y="31" class="white">K96 · 槽 0</text><text x="462" y="31" class="white">K96 · 槽 1</text>
+    <g transform="translate(0 54)">
+      <rect width="95" height="44" rx="6" fill="#d2f6ed"/><rect x="104" width="95" height="44" rx="6" fill="#d2f6ed"/><rect x="208" width="95" height="44" rx="6" fill="#d2f6ed"/>
+      <rect x="311" width="95" height="44" rx="6" fill="#dfe8ff"/><rect x="415" width="95" height="44" rx="6" fill="#dfe8ff"/><rect x="519" width="95" height="44" rx="6" fill="#e3eaf3"/>
+      <text x="48" y="29" class="teal">0</text><text x="152" y="29" class="teal">1</text><text x="256" y="29" class="teal">2</text>
+      <text x="359" y="29" class="blue">3</text><text x="463" y="29" class="blue">4</text><text x="567" y="29" class="muted">5</text>
+    </g>
+  </g>
+  <text x="738" y="2690">K96：每 3 个 stage 发射 4 对 MMA，依次用 0 → 1 → 0 → 1。</text>
+  <text x="738" y="2744">K64：每个尾段依次用 0 → 1 → 2 → 3（偶数段）或 4（奇数段）。</text>
+  <text x="76" y="2798">尾段从绿色区开始，避开上一对 MMA 使用的蓝色区；最后一次落在蓝色区，下一组可从绿色区重启。</text>
+  <text x="76" y="2829" class="muted">GEMM1 尾段编号为 27；GEMM2 尾段编号为 18、19。下排每个子槽占 12 列，尾段不用子槽 5。</text>
+  <rect class="card" x="44" y="2892" width="1352" height="302" rx="16"/>
+  <text class="section" x="76" y="2938">11</text><text class="h" x="122" y="2940">切换激活环：按覆盖范围分两步等待</text>
+  <text class="muted" x="1364" y="2938" text-anchor="end">示例 · 每个 CTA 从 64 行布局切到 256 行布局</text>
+  <g transform="translate(76 2970)">
+    <text y="30">旧槽 · 4 KiB</text>
+    <text y="88">新槽 · 16 KiB</text>
+    <g transform="translate(168 0)" class="center">
+      <g fill="#daf5ef">
+        <rect width="111" height="44" rx="6"/><rect x="120" width="111" height="44" rx="6"/>
+        <rect x="240" width="111" height="44" rx="6"/><rect x="360" width="111" height="44" rx="6"/>
+      </g>
+      <g fill="#dfe8ff">
+        <rect x="480" width="111" height="44" rx="6"/><rect x="600" width="111" height="44" rx="6"/>
+        <rect x="720" width="111" height="44" rx="6"/><rect x="840" width="111" height="44" rx="6"/>
+      </g>
+      <rect x="960" width="111" height="44" rx="6" fill="#e3eaf3"/>
+      <g class="teal"><text x="55" y="30">0</text><text x="175" y="30">1</text><text x="295" y="30">2</text><text x="415" y="30">3</text></g>
+      <g class="blue"><text x="535" y="30">4</text><text x="655" y="30">5</text><text x="775" y="30">6</text><text x="895" y="30">7</text></g>
+      <text x="1015" y="30" class="muted">8</text>
+      <rect y="58" width="471" height="44" rx="6" fill="#08776a"/><rect x="480" y="58" width="471" height="44" rx="6" fill="#234db4"/>
+      <text class="white" x="235" y="88">① 旧槽 0–3 释放后，发射 A 槽 0</text>
+      <text class="white" x="715" y="88">② 旧槽 4–7 释放后，发射 A 槽 1</text>
+      <text class="muted" x="1015" y="88">稍后等</text>
+    </g>
+  </g>
+  <text x="76" y="3119">第一个 TMA 传输可以与第二组等待重叠。发射第三个 TMA 之前，旧槽 8 也必须释放。</text>
+  <text class="muted" x="76" y="3158">这里只画 A 数据的物理覆盖范围。缩放区也要检查重叠，每次发射仍检查对应槽的 empty barrier 和相位。</text>
+</svg>
