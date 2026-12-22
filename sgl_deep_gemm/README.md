@@ -21,6 +21,20 @@ SM100 Mega MoE sizes `BLOCK_M` from the expected tokens per expert, assuming eve
 
 `DG_MEGA_MOE_EXPERT_TILES=1` enables experimental per-expert tiling on the routed NVFP4 path described below. Leave `DG_MEGA_MOE_TILES` unset. The scheduler repeatedly takes the largest of 256, 128 and 64 rows that fits the expert's remaining token count. A final 1–63 tokens occupy one masked 64-row page; empty experts use none. This mode does not require `DG_MEGA_MOE_PAIR_TASKS`.
 
+**Optional weight packing.** For the SM103 expert path, pack both TRT-LLM weight matrices once at model load. Start from the same row-shuffled NVFP4 `(data, scales)` tuples used with `weight_layout='trtllm'`, not the native MegaMoE layout. Use `DG_MEGA_MOE_EXPERT_TILES=1` on all ranks.
+
+```python
+l1_weights = deep_gemm.tile_trtllm_nvfp4(l1_trtllm)
+l2_weights = deep_gemm.tile_trtllm_nvfp4(l2_trtllm)
+
+deep_gemm.fp8_fp4_mega_moe(
+    y=y, l1_weights=l1_weights, l2_weights=l2_weights, sym_buffer=buffer,
+    weight_layout='trtllm_tile256', recipe=(1, 1, 16), activation='swiglu',
+)
+```
+
+For each `[E, N, K/2]` int8 matrix the helper returns contiguous `[E, N/256, K/256, 256, 128]` bytes and the original scales. One K segment now occupies 32 KiB: each CTA reads 128 adjacent rows of 128 bytes. The two GEMMs use `(N, K) = (10240, 7168)` and `(7168, 5120)`. The conversion allocates a new data tensor of the same byte size; do not repeat it per call. Keep the original weights if another kernel needs them. The explicit tiled format rejects unsupported configurations instead of falling back to a kernel that expects ordinary row-shuffled data. The ordinary `trtllm` path does not require packing.
+
 Adjacent tiles of the same expert and N group share a weight load. Each full 512 rows form a 256 + 256 pair. If three tiles remain and the last two fit 64 rows each, they pair together so they can use the nine-stage ring. For example, 193 rows use a standalone 128 followed by a 64 + 1 pair; 321 use a standalone 256 followed by a 64 + 1 pair. Otherwise pairing starts at the first tile: 320 uses 256 + 64, and 448 uses 256 + 128 followed by a standalone 64.
 
 The scheduler keeps the original expert order when no expert has more than two tiles. Otherwise it gives a bounded set of 1–16 token experts startup priority, then orders by descending tile count. If more than 14 local experts have at least 64 tokens each, they cannot all fit in one scheduling stripe. In that case experts with more than two claims still run in descending tile count, but those with one or two claims share a priority bucket. This interleaves short tasks instead of grouping all two-claim experts ahead of all singletons. It changes only the order, not tile sizes, pair membership or the number of tasks.
@@ -89,7 +103,7 @@ The physical ring keeps all 9 stages at BM64 or 7 at BM128. Non-final windows co
 
 The epilogue saves the claim locally and releases its scheduler slot when the first accumulator is ready. The second output still waits on its own accumulator. This releases only the task descriptor, not the SMEM operands or TMEM accumulators.
 
-Run the host-side schedule checks from the repository root with `CUDA_HOME` set, then the bitwise comparisons on an SM103 GPU. Add `--oai-scales` to exercise SwiGLU-OAI with a clamp of 7, non-unit input and expert scales, and a separate pass with zero, tiny and large routing weights. Add `--bench 30` to `--check-pairs` to time `trtllm`, `trtllm-expert` and, for supported fixed tiles, `trtllm-paired` with the same weights.
+Run the host-side schedule checks from the repository root with `CUDA_HOME` set, then the bitwise comparisons on an SM103 GPU. Add `--oai-scales` to exercise SwiGLU-OAI with a clamp of 7, non-unit input and expert scales, and a separate pass with zero, tiny and large routing weights. Add `--bench 30` to `--check-pairs` to time `trtllm`, `trtllm-expert`, `trtllm-tiled` and, for supported fixed tiles, `trtllm-paired` with the same logical weights. Timings exclude packing.
 
 ```bash
 c++ -std=c++20 -O2 -I"$CUDA_HOME/include" -I"$CUDA_HOME/include/cccl" -Ithird-party/cutlass/include -Ideep_gemm/include \

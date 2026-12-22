@@ -253,6 +253,47 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 assert torch.equal(expert_output.view(torch.int16), y_trt.view(torch.int16))
             os.environ['DG_MEGA_MOE_EXPERT_TILES'] = '0'
             check_expert_specialization(jit_sources(cache.name) - previous)
+            tiled = tuple(map(deep_gemm.tile_trtllm_nvfp4, arms['trtllm']))
+            for (blocked, scales), (plain, original_scales) in zip(tiled, arms['trtllm']):
+                assert scales is original_scales and blocked.is_contiguous()
+                assert blocked.shape == (num_experts, plain.size(1) // 256, plain.size(2) // 128, 256, 128)
+                assert torch.equal(blocked.transpose(2, 3).reshape_as(plain), plain)
+                for invalid in ((blocked, scales), (plain, scales[..., :-1]), (plain.view(torch.uint8), scales)):
+                    try:
+                        deep_gemm.tile_trtllm_nvfp4(invalid)
+                    except ValueError:
+                        pass
+                    else:
+                        raise AssertionError('accepted invalid input for TRT-LLM packing')
+
+            def reject_layout(weights, layout='trtllm_tile256'):
+                try:
+                    run(weights, layout)
+                except RuntimeError as error:
+                    assert 'assert' in str(error).lower(), str(error)
+                else:
+                    raise AssertionError(f'accepted invalid weights for {layout}')
+
+            previous = jit_sources(cache.name)
+            reject_layout(tiled)
+            os.environ['DG_MEGA_MOE_EXPERT_TILES'] = '1'
+            reject_layout(tiled, 'trtllm')
+            reject_layout(arms['trtllm'])
+            reject_layout((tiled[0], arms['trtllm'][1]))
+            reject_layout(((tiled[0][0].transpose(2, 3), tiled[0][1]), tiled[1]))
+            reject_layout(((tiled[0][0].flatten(1, 2).unflatten(1, (28, 40)), tiled[0][1]), tiled[1]))
+            os.environ['DG_MEGA_MOE_TILES'] = '2,128,32,32,128,2'
+            reject_layout(tiled)
+            os.environ.pop('DG_MEGA_MOE_TILES')
+            assert jit_sources(cache.name) == previous
+            for _ in range(5):
+                result = run(tiled, 'trtllm_tile256')
+                assert torch.equal(result.view(torch.int16), y_trt.view(torch.int16))
+            added = jit_sources(cache.name) - previous
+            check_expert_specialization(added)
+            assert 'RowShuffledTile256' in next(iter(added))
+            os.environ['DG_MEGA_MOE_EXPERT_TILES'] = '0'
+            dist_print(' > tiled TRT-LLM weights match single tasks bitwise', once_in_node=True)
             if args.oai_scales:
                 saved_weights = topk_weights
                 factors = topk_weights.new_tensor([0.0, 2.0 ** -18, 2.0 ** -10, 1.0, 2.0 ** 14])
@@ -261,10 +302,12 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 reference = run(arms['trtllm'], 'trtllm')
                 os.environ['DG_MEGA_MOE_EXPERT_TILES'] = '1'
                 scaled = run(arms['trtllm'], 'trtllm')
+                tiled_scaled = run(tiled, 'trtllm_tile256')
                 os.environ['DG_MEGA_MOE_EXPERT_TILES'] = '0'
                 topk_weights = saved_weights
                 assert torch.isfinite(reference).all() and torch.count_nonzero(reference[rows == 0]) == 0
                 assert torch.equal(scaled.view(torch.int16), reference.view(torch.int16))
+                assert torch.equal(tiled_scaled.view(torch.int16), reference.view(torch.int16))
                 dist_print(' > NVFP4 scale extremes match single tasks bitwise', once_in_node=True)
             dist_print(' > BM256 expert tiles (5/6, 7/7 or 9/9 stages, 2 banks, 32/16 stores, 64-row pages) '
                        'match single tasks bitwise', once_in_node=True)
@@ -288,6 +331,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 order.insert(2, ('trtllm-paired', 'trtllm', arms['trtllm']))
             if not os.getenv('DG_MEGA_MOE_TILES'):
                 order.insert(3, ('trtllm-expert', 'trtllm', arms['trtllm']))
+                order.insert(4, ('trtllm-tiled', 'trtllm_tile256', tiled))
         if args.aa:
             # A/A control for allocation-placement effects.
             order.append(('megamoe#2', 'megamoe',
@@ -295,7 +339,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         for label, layout, weights in order:
             if args.check_pairs:
                 os.environ['DG_MEGA_MOE_PAIR_TASKS'] = '1' if label == 'trtllm-paired' else '0'
-                os.environ['DG_MEGA_MOE_EXPERT_TILES'] = '1' if label == 'trtllm-expert' else '0'
+                os.environ['DG_MEGA_MOE_EXPERT_TILES'] = '1' if label in ('trtllm-expert', 'trtllm-tiled') else '0'
             for _ in range(5):
                 run(weights, layout)
             start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)

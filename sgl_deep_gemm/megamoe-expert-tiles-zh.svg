@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="3354" viewBox="0 0 1440 3354" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="3678" viewBox="0 0 1440 3678" role="img" aria-labelledby="title desc">
   <title id="title">MegaMoE：按专家分块，按 K 窗口复用权重</title>
   <desc id="desc">先按每个专家的剩余 token 贪心分块。原生双 256 任务在同一个五槽激活环上顺次覆盖，六槽权重环回卷。两个累加器轮流使用 80 列重叠区。激活缩放按页和 K 字连续存放。满页专家超过 14 个时，调度器将一到四块的专家放在同一优先级，保留启动优先级。</desc>
   <style>
@@ -26,7 +26,7 @@
       <text x="301" y="31" class="code blue">B3</text><text x="388" y="31" class="code blue">B4</text><text x="475" y="31" class="code blue">B5</text>
     </g>
   </defs>
-  <rect width="1440" height="3354" fill="#f2f6fb"/>
+  <rect width="1440" height="3678" fill="#f2f6fb"/>
   <rect width="1440" height="154" fill="#102e48"/>
   <text class="label" x="62" y="47">DEEPGEMM   /   SM103   /   NVFP4   /   K96</text>
   <text class="title" x="60" y="111">MegaMoE：按专家分块，按 K 窗口复用权重</text>
@@ -236,4 +236,16 @@
   </g>
   <text x="76" y="3235">256 + 64 配对先搬 64 行。① 等旧槽 0；② 检查本槽 1 的相位，另等旧槽 4 的数据和旧槽 2 的缩放释放。</text>
   <text class="muted" x="76" y="3274">灰色区域未写入。第一段传输可与第二段等待重叠，第三段发射前须等完其余旧槽。</text>
+  <rect class="card" x="44" y="3334" width="1352" height="300" rx="16"/>
+  <text class="section" x="76" y="3380">12</text><text class="h" x="122" y="3382">可选权重排布：把两个 CTA 同时读取的 B 放在一起</text>
+  <text class="code blue" x="1122" y="3381">trtllm_tile256</text>
+  <text x="76" y="3425">每个专家按 N 维的 256 行分组。组内按 K 段连续存放，每段 256 个 FP4 元素，每行占 128 字节。</text>
+  <g transform="translate(76 3452)" class="center">
+    <rect width="312" height="50" rx="6" fill="#08776a"/><rect x="316" width="312" height="50" rx="6" fill="#234db4"/>
+    <rect x="660" width="312" height="50" rx="6" fill="#08776a"/><rect x="976" width="312" height="50" rx="6" fill="#234db4"/>
+    <text x="156" y="33" class="white">CTA 0 · 行 0–127</text><text x="472" y="33" class="white">CTA 1 · 行 128–255</text>
+    <text x="816" y="33" class="white">CTA 0 · 行 0–127</text><text x="1132" y="33" class="white">CTA 1 · 行 128–255</text>
+    <text x="314" y="87" class="code">K = 0–255 · 16 + 16 KiB</text><text x="974" y="87" class="code">K = 256–511 · 16 + 16 KiB</text>
+  </g>
+  <text class="muted" x="76" y="3594">只在加载模型时重排 B，缩放 SFB 沿用原地址。每段仍发射相同的 MMA，配对任务仍在同一套共享内存槽中复用 B。</text>
 </svg>

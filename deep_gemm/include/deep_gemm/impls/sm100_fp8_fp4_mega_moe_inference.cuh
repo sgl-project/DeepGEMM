@@ -306,7 +306,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             const __grid_constant__ layout::MegaMoEPartialActMaps partial_act_maps,
                             const __grid_constant__ layout::MegaMoECombineEpilogueArgs combine_epilogue) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
-    constexpr bool kUseShuffledWeights = kWeightLayout == MegaMoEWeightLayout::RowShuffled;
+    constexpr bool kTiledWeights = kWeightLayout == MegaMoEWeightLayout::RowShuffledTile256;
+    constexpr bool kUseShuffledWeights = kTiledWeights or kWeightLayout == MegaMoEWeightLayout::RowShuffled;
+    static_assert(not kTiledWeights or (kExpertTiles and BLOCK_K == 256 and BLOCK_N == 128));
     constexpr bool kUseUpGateBlock16 = kWeightLayout == MegaMoEWeightLayout::UpGateBlock16;
     constexpr bool kUseInterleavedWeights = kWeightLayout == MegaMoEWeightLayout::GateUpInterleaved or kUseUpGateBlock16;
     constexpr bool kUseSitu = kActivation == MegaMoEActivation::SiTU;
@@ -1704,8 +1706,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 ready->arrive(0u);
                             } else {
                                 auto* barrier = reinterpret_cast<uint64_t*>(ready);
+                                const auto weight_row = kTiledWeights ?
+                                    (row / 256u * (task_info.shape_k / BLOCK_K) + block) * 256u + row % 256u : row;
                                 cute::SM100_TMA_2SM_LOAD_2D::copy(map, barrier, hint,
-                                    weight_base + weight_stage() * LOAD_BLOCK_N * WEIGHT_BLOCK_K_BYTES, block * BLOCK_K_BYTES, row);
+                                    weight_base + weight_stage() * LOAD_BLOCK_N * WEIGHT_BLOCK_K_BYTES,
+                                    kTiledWeights ? 0u : block * BLOCK_K_BYTES, weight_row);
                                 cute::SM100_TMA_2SM_LOAD_3D::copy(scales, barrier, hint,
                                     weight_sf_base + weight_stage() * SF_BLOCK_N * kNumSFWordsPerStage, 0, block * kNumSFWordsPerStage, row / BLOCK_N);
                                 if (is_leader_cta)

@@ -284,6 +284,22 @@ def transform_weights_for_mega_moe(
     return l1_transformed, l2_transformed
 
 
+def tile_trtllm_nvfp4(weights: Tuple[torch.Tensor, torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Pack one row-shuffled TRT-LLM matrix once for SM103 MegaMoE, keeping its scales unchanged."""
+    tensor, scales = weights
+    if (tensor.ndim != 3 or tensor.dtype != torch.int8 or not tensor.is_cuda
+            or not tensor.is_contiguous() or tensor.storage_offset() % 8):
+        raise ValueError('Expected dense, 8-byte aligned CUDA TRT-LLM NVFP4 data')
+    experts, rows, width = tensor.shape
+    if (rows, width) not in ((10240, 3584), (7168, 2560)) or not 1 <= experts <= 64:
+        raise ValueError('Unsupported expert matrix dimensions')
+    if (scales.dtype != torch.int32 or scales.device != tensor.device or not scales.is_contiguous()
+            or tuple(scales.shape) != (experts, rows, width // 32)):
+        raise ValueError('Expected matching TRT-LLM NVFP4 scales')
+    grouped = tensor.view(torch.int64).view(experts, rows // 256, 256, width // 128, 16)
+    return grouped.transpose(2, 3).contiguous().view(torch.int8), scales
+
+
 def transform_scales_for_mega_moe(l1_scales: torch.Tensor, l2_scales: torch.Tensor):
     """Convert canonical [gate; up], packed MN-major NVFP4 scales to MegaMoE layout.
 
@@ -297,6 +313,7 @@ def transform_scales_for_mega_moe(l1_scales: torch.Tensor, l2_scales: torch.Tens
 _WEIGHT_LAYOUTS = {
     'gate_up_block8': 'gate_up_block8', 'megamoe': 'gate_up_block8',
     'row_shuffled': 'row_shuffled', 'trtllm': 'row_shuffled',
+    'trtllm_tile256': 'trtllm_tile256',
     'gate_up_interleaved': 'gate_up_interleaved',
     'up_gate_block16': 'up_gate_block16',
 }
@@ -419,7 +436,7 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     _validate_global_num_tokens(global_num_tokens, sym_buffer.group.size(), sym_buffer.num_max_tokens_per_rank)
     if activation == 'relu2' and weight_layout != 'gate_up_block8':
         raise ValueError('ReLU2 requires gate_up_block8 weight layout')
-    if weight_layout == 'row_shuffled' and sym_buffer.mma_type != 'nvfp4xnvfp4':
+    if weight_layout in ('row_shuffled', 'trtllm_tile256') and sym_buffer.mma_type != 'nvfp4xnvfp4':
         raise ValueError('Row-shuffled (TRT-LLM) weights require NVFP4 MMA')
     if weight_layout in ('gate_up_interleaved', 'up_gate_block16') and sym_buffer.mma_type not in ('nvfp4xnvfp4', 'fp8xfp8'):
         raise ValueError('Gate/up interleaved weights require NVFP4 or FP8xFP8 MMA')
@@ -547,6 +564,8 @@ def bf16_mega_moe(y: torch.Tensor,
                   post_expert_norm_eps: float = 1e-6,
                   post_expert_norm_weight_first: bool = False):
     weight_layout = _validate_weight_layout(weight_layout, shared_l1_weights, shared_l2_weights)
+    if weight_layout == 'trtllm_tile256':
+        raise ValueError('Tiled TRT-LLM weights require NVFP4 MMA')
     if weight_layout in ('gate_up_interleaved', 'up_gate_block16'):
         raise ValueError('Gate/up interleaved weights require NVFP4 or FP8xFP8 MMA')
     _validate_global_num_tokens(global_num_tokens, sym_buffer.group.size(), sym_buffer.num_max_tokens_per_rank)

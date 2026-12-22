@@ -152,7 +152,8 @@ static void sm100_fp8_fp4_mega_moe(
     const bool& post_norm_per_expert_weight = false,
     const layout::MegaMoECombineEpilogueArgs& combine_epilogue = {}
 ) {
-    const bool use_shuffled_weights = weight_layout == MegaMoEWeightLayout::RowShuffled;
+    const bool tiled = weight_layout == MegaMoEWeightLayout::RowShuffledTile256;
+    const bool use_shuffled_weights = tiled or weight_layout == MegaMoEWeightLayout::RowShuffled;
     const bool use_up_gate_block16 = weight_layout == MegaMoEWeightLayout::UpGateBlock16;
     const bool use_interleaved_weights = weight_layout == MegaMoEWeightLayout::GateUpInterleaved or use_up_gate_block16;
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
@@ -190,7 +191,6 @@ static void sm100_fp8_fp4_mega_moe(
         DG_HOST_ASSERT(config.block_n % 128 == 0 and config.block_k % (config.gran_k * 4) == 0);
     }
     if (use_shuffled_weights) {
-        // TRT weights are addressed as one `[E * N, K]` matrix
         DG_HOST_ASSERT(mma_kind == MmaKind::NVFP4);
         DG_HOST_ASSERT(l1_weights.is_contiguous() and l2_weights.is_contiguous());
     }
@@ -218,6 +218,8 @@ static void sm100_fp8_fp4_mega_moe(
             expert_tiles = true;
         }
     }
+    if (tiled and not expert_tiles)
+        DG_HOST_UNREACHABLE("trtllm_tile256 requires the SM103 expert-tile path: enable DG_MEGA_MOE_EXPERT_TILES and unset DG_MEGA_MOE_TILES");
     const auto pair_bytes = sched::paired_barrier_bytes(config.block_m);
     const bool pair_tasks = expert_tiles or (eligible and config.mainloop == MegaMoEMainloop::SM103UltraK96 and
         config.use_simt_pull and config.num_ring_tokens / config.block_m < 65536 and
@@ -262,17 +264,18 @@ static void sm100_fp8_fp4_mega_moe(
                                                      static_cast<int>(l1_acts.stride(-2)),
                                                      config.swizzle_acts_mode);
     const auto tensor_map_l1_acts_sf = make_act_sf_map(l1_acts_sf, hidden);
-    // TRT L1 rows are addressed as one 2D `[E * N, K]` matrix; the rest use the localizable 4D layout
+    const auto shuffled_weight_map = [&](const torch::Tensor& tensor, int inner, int outer) {
+        const auto width = tiled ? block_k_inner : inner;
+        const auto height = tiled ? outer * (inner / block_k_inner) : outer;
+        return make_tma_2d_desc(weight_tensor(tensor), width, height, block_k_inner, config.load_block_n,
+                                static_cast<int>(tensor.stride(-2)), config.swizzle_weights_mode, 0, false, not is_packed_fp4);
+    };
     const auto tensor_map_l1_weights = use_interleaved_weights ?
         make_interleaved_l1_tma_desc(l1_weights, weight_inner(hidden),
                                      num_experts_per_rank * intermediate_hidden * 2,
                                      config.load_block_n, is_packed_fp4, use_up_gate_block16) :
         use_shuffled_weights ?
-        make_tma_2d_desc(weight_tensor(l1_weights),
-                         weight_inner(hidden), num_experts_per_rank * intermediate_hidden * 2,
-                         block_k_inner, config.load_block_n,
-                         static_cast<int>(l1_weights.stride(-2)),
-                         config.swizzle_weights_mode, 0, false, not is_packed_fp4) :
+        shuffled_weight_map(l1_weights, weight_inner(hidden), num_experts_per_rank * intermediate_hidden * 2) :
         make_tma_weights_3d_desc(weight_tensor(l1_weights), block_k_inner, config.load_block_n, routed_weights_swizzle_mode, not use_k64);
     const auto tensor_map_l1_weights_sf = use_interleaved_weights ? make_interleaved_l1_sf_tma_desc(
         l1_weights_sf, num_experts_per_rank * intermediate_hidden * 2 / 128,
@@ -309,9 +312,8 @@ static void sm100_fp8_fp4_mega_moe(
             static_cast<int>(l2_acts.stride(-2)), config.swizzle_acts_mode);
     }
     const auto tensor_map_l2_acts_sf = make_act_sf_map(l2_acts_sf, intermediate_hidden);
-    const auto tensor_map_l2_weights = use_shuffled_weights ? make_tma_2d_desc(weight_tensor(l2_weights),
-        weight_inner(intermediate_hidden), num_experts_per_rank * hidden, block_k_inner, config.load_block_n,
-        static_cast<int>(l2_weights.stride(-2)), config.swizzle_weights_mode, 0, false, not is_packed_fp4) :
+    const auto tensor_map_l2_weights = use_shuffled_weights ?
+        shuffled_weight_map(l2_weights, weight_inner(intermediate_hidden), num_experts_per_rank * hidden) :
         make_tma_weights_3d_desc(weight_tensor(l2_weights), block_k_inner, config.load_block_n, routed_weights_swizzle_mode, not use_k64);
     const auto tensor_map_l2_weights_sf = use_interleaved_weights ? make_trtllm_fp4_sf_tma_desc(
         l2_weights_sf, num_experts_per_rank * hidden / 128,

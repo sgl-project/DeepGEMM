@@ -343,6 +343,7 @@ from .mega import (
     MegaMoECombineEpilogue,
     SM90FP8FP4SymmBuffer,
     transform_weights_for_mega_moe,
+    tile_trtllm_nvfp4,
     transform_scales_for_mega_moe,
     transform_weights_for_fp8_mxfp4_mega_moe_sm90,
     fp8_fp4_mega_moe,

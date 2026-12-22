@@ -45,6 +45,7 @@ enum class MegaMoEWeightLayout {
     // FlashInfer CuTe DSL swap-AB order. L1 per 16 pairs: [u0 .. u15, g0 .. g15]. L2 rows plain,
     // SFs in CUTLASS 128x4 atoms.
     UpGateBlock16       = 3,
+    RowShuffledTile256  = 4,
 };
 
 // SM10x architecture variants

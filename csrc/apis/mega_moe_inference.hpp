@@ -328,7 +328,8 @@ static void fp8_fp4_mega_moe(
     }
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
     const auto weight_layout = parse_weight_layout(weight_layout_str);
-    const bool use_shuffled_weights = weight_layout == MegaMoEWeightLayout::RowShuffled;
+    const bool tiled = weight_layout == MegaMoEWeightLayout::RowShuffledTile256;
+    const bool use_shuffled_weights = tiled or weight_layout == MegaMoEWeightLayout::RowShuffled;
     const bool use_interleaved_weights = weight_layout == MegaMoEWeightLayout::GateUpInterleaved or
                                          weight_layout == MegaMoEWeightLayout::UpGateBlock16;
 
@@ -390,8 +391,18 @@ static void fp8_fp4_mega_moe(
 
     // Tensor checks
     const auto arch_major = jit->device.get_arch_major();
-    const auto [num_experts_per_rank, l1_n, hidden] = check_weights_layout_3d(l1_weights);
-    const auto [num_experts_per_rank_, hidden_, intermediate_hidden] = check_weights_layout_3d(l2_weights);
+    const auto dimensions = [&](const torch::Tensor& weights, const torch::Tensor& scales, int rows, int columns) {
+        if (not tiled)
+            return check_weights_layout_3d(weights);
+        const auto [experts, row_tiles, k_tiles, tile_rows, tile_bytes] = get_shape<5>(weights);
+        DG_HOST_ASSERT(weights.is_contiguous() and weights.scalar_type() == kPackedFP4);
+        DG_HOST_ASSERT(weights.device() == y.device() and scales.device() == y.device());
+        DG_HOST_ASSERT(experts > 0 and experts <= 64 and tile_rows == 256 and tile_bytes == 128);
+        DG_HOST_ASSERT(row_tiles == rows / tile_rows and k_tiles == columns / (2 * tile_bytes));
+        return std::make_tuple(experts, rows, columns);
+    };
+    const auto [num_experts_per_rank, l1_n, hidden] = dimensions(l1_weights, l1_weights_sf, 10240, 7168);
+    const auto [num_experts_per_rank_, hidden_, intermediate_hidden] = dimensions(l2_weights, l2_weights_sf, 7168, 5120);
     DG_HOST_ASSERT(is_localized(l1_weights) == is_localized(l2_weights));
     DG_HOST_ASSERT(not use_shuffled_weights or not is_localized(l1_weights));
     DG_HOST_ASSERT(not use_interleaved_weights or not is_localized(l1_weights));
@@ -613,6 +624,7 @@ static void bf16_mega_moe(
     const auto num_tokens = static_cast<int>(y.size(0));
     const auto weight_layout = parse_weight_layout(weight_layout_str);
     DG_HOST_ASSERT(weight_layout != MegaMoEWeightLayout::GateUpInterleaved and
+                   weight_layout != MegaMoEWeightLayout::RowShuffledTile256 and
                    weight_layout != MegaMoEWeightLayout::UpGateBlock16);
     const bool use_shuffled_weights = weight_layout == MegaMoEWeightLayout::RowShuffled;
     DG_HOST_ASSERT(parse_activation(activation) == MegaMoEActivation::SwiGLU);
