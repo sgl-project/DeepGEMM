@@ -81,6 +81,14 @@ def check_decode_combine(hidden):
                 ids.fill_(-1)
                 if batch:
                     ids[-1, -1] = experts - 1
+            elif step == 2 and ranks > 16 and batch >= 4:
+                # Two and three routes fit in a count. Four need the source array.
+                # Include both ends of the 10-bit index range at batch 128.
+                ids.fill_(-1)
+                ids[:2, 1] = 1
+                ids[0, 0] = 2
+                ids[-2:, -1] = 2
+                ids[:4, 2] = 3
             elif step == 4 and ranks == 32:
                 # Put the only nonempty source in the high bit of the warp ballot.
                 if rank != 31:

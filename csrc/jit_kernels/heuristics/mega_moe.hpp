@@ -572,14 +572,6 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         .has_tile_override = has_tile_override,
     });
 
-    // Load two packed weight slices per stage on dense 96- and 128-row tiles.
-    // Keep the original 64-element MMA order and one scale word per 128 elements.
-    if (policy.mainloop == MegaMoEMainloop::SM107PackedK64 and policy.use_simt_pull and
-        not has_tile_override and native_weight_layout and not has_shared and
-        num_ranks > 16 and num_ranks <= layout::kMaxSentinelRanks and (block_m == 96 or block_m == 128) and
-        hidden % 256 == 0 and intermediate_hidden % 256 == 0)
-        block_k = 256;
-
     // The opt-in is collective. Even a prefill rank must be able to return
     // BF16 atomics to a small peer. Only the receiver applies the batch limit.
     const bool allow_atomic_peers =
@@ -596,6 +588,16 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         not with_post_expert_norm and num_ranks > 1 and num_ranks <= layout::kMaxSentinelRanks and num_topk <= 16 and
         (num_tokens <= layout::kMaxFastDispatchTokens or extended_dispatch) and hidden % 256 == 0 and
         layout::has_combine_space(num_ring_tokens, layout::kMaxFastDispatchTokens * num_topk, hidden);
+
+    // Load two packed weight slices per stage for wide decode and dense tiles.
+    // Keep the original 64-element MMA order and one scale word per 128 elements.
+    const bool wide_decode = sm107_decode and num_topk <= 8 and hidden >= 7168;
+    if (policy.mainloop == MegaMoEMainloop::SM107PackedK64 and policy.use_simt_pull and
+        not has_tile_override and native_weight_layout and not has_shared and
+        num_ranks > 16 and num_ranks <= layout::kMaxSentinelRanks and
+        (wide_decode or block_m == 96 or block_m == 128) and hidden % 256 == 0 and intermediate_hidden % 256 == 0)
+        block_k = 256;
+
     // Use one warpgroup for the two stores of a small tile. Larger batches
     // keep both warpgroups for combine, with shorter stores on 32-row tiles.
     if (sm107_decode and not has_tile_override and block_m <= 32) {

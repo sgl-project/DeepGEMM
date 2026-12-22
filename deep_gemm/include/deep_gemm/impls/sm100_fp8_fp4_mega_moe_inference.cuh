@@ -385,6 +385,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         not kHasShared and not kUsePowLU and not kBroadcastY and not kWithPostExpertNorm and
         not kUseFp8Combine and not kIsOutputFP32 and not kIsOutputMXFP8 and not kWithResidual and not kWithRMSNorm and
         not kAllowAtomicPeers and layout::has_combine_space(kNumRingTokens, kCombineRows, kHidden);
+    constexpr bool kInlineRoutes = kCanUseSentinel and kNumRanks > 16 and kNumTopk <= 8;
     constexpr bool kUseSentinel = kCanUseSentinel and kFastDispatchMode != 0 and not kUseInKernelCombine;
     // Keep the tail CTAs dedicated to sending. The remaining dispatch warps stride over
     // all received tokens, including when a peer has a much larger batch.
@@ -694,6 +695,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 ptx::sync_unaligned(kNumDispatchThreads + 32, kDispatchWithEpilogueBarrierIdx);
             } else if (warp_idx < kNumDispatchWarps) {
                 constexpr uint32_t kExperts = kNumExperts / kSendSMs;
+                constexpr bool kPack = kInlineRoutes and kSendSMs >= 4;
+                // A sender owns one slice of the shared histogram. Use three
+                // spare slices for the first three routes to each expert.
+                DG_STATIC_ASSERT(not kPack or layout::kMaxExtendedDispatchTokens * kNumTopk <= 1024,
+                                 "Each inline route must fit in 10 bits");
+                auto* const indices = shared_storage.expert_token_count + kExperts;
                 constexpr uint32_t kMaxTokens = kFastDispatchMode == 3 ?
                     layout::kMaxExtendedDispatchTokens : layout::kMaxFastDispatchTokens;
                 constexpr uint32_t kRouteIters = kFastDispatchMode == 1 ? 1 :
@@ -719,8 +726,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 for (uint32_t i = 0; i < kRouteIters; ++ i) {
                     const uint32_t e = routes[i] - begin;
                     const uint32_t idx = i * kNumDispatchThreads + thread_idx;
-                    if (e < kExperts)
-                        slots[i] = atomicAdd_block(shared_storage.expert_token_count + e, 1u | ((idx + 1u) << 12)) & kCountMask;
+                    if (e < kExperts) {
+                        const uint32_t prev = atomicAdd_block(shared_storage.expert_token_count + e, 1u | ((idx + 1u) << 12));
+                        slots[i] = prev & kCountMask;
+                        if (kPack and slots[i] < 3)
+                            indices[slots[i] * kExperts + e] = idx;
+                    }
                 }
                 ptx::sync_unaligned(kNumDispatchThreads + 32, kDispatchWithEpilogueBarrierIdx);
 
@@ -740,7 +751,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     #pragma unroll
                     for (uint32_t i = 0; i < kRouteIters; ++ i) {
                         const auto e = routes[i];
-                        if (e - begin < kExperts and (shared_storage.expert_token_count[e - begin] & kCountMask) != 1) {
+                        if (e - begin < kExperts and (shared_storage.expert_token_count[e - begin] & kCountMask) > (kPack ? 3 : 1)) {
                             auto ptr = workspace.get_src_token_topk_idx_ptr(e % kNumExpertsPerRank, sym_buffer.rank_idx, slots[i]);
                             ptx::st_relaxed_sys(sym_buffer.map(ptr, e / kNumExpertsPerRank), i * kNumDispatchThreads + thread_idx + 1u);
                         }
@@ -758,11 +769,18 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         const uint32_t rank = (begin + i) / kNumExpertsPerRank;
                         const uint32_t local_e = (begin + i) % kNumExpertsPerRank;
                         const uint32_t n = counts[j] & kCountMask;
-                        // Bits 32 and 33 retain the combine protocol, even for empty experts.
-                        const uint64_t single = n == 1 ? counts[j] >> 12 : 0;
+                        // Bits 32 and 33 retain the combine protocol. The 30
+                        // remaining bits hold up to three 10-bit route indices.
+                        // Add one to reserve zero for out-of-line routes. The
+                        // all-ones payload cannot occur since slots are distinct.
+                        uint64_t payload = n == 1 ? counts[j] >> 12 : 0;
+                        if (kPack and n >= 2 and n <= 3) {
+                            const uint32_t pair = indices[i] | (indices[kExperts + i] << 10);
+                            payload = 1u + (pair | (n == 3 ? indices[2 * kExperts + i] << 20 : 0));
+                        }
                         const auto send_count = [&]() {
                             ptx::st_relaxed_sys(sym_buffer.map(workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, local_e), rank),
-                                                kCountTag | (single << 34) | n);
+                                                kCountTag | (payload << 34) | n);
                         };
                         if constexpr (kIndicesFirst)
                             send_count();
@@ -784,6 +802,28 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             const uint32_t line = blockIdx.x * 32 + lane_idx;
             if (line < num_tokens * (kNumHiddenTokenBytes / 128))
                 asm volatile("prefetch.global.L2 [%0];" :: "l"(input + line * 8) : "memory");
+        }
+
+        // Hide part of the first FC1 weight read behind remote count arrival.
+        // The queue visits physical experts in order on decode. Warm the last
+        // K slices first, leaving the head for the normal TMA pipeline. These
+        // are cache hints only, so empty experts and routing skew are safe.
+        if constexpr (kNumRanks > 16 and kNumTopk <= 8 and BLOCK_K == 256 and kPackedFP4Weights and
+                      not kUseShuffledWeights and not kUseInterleavedWeights and kHidden >= 7168) {
+            constexpr uint32_t kTilesN = L1_SHAPE_N / BLOCK_N;
+            constexpr uint32_t kHalf = kTilesN / 2;
+            constexpr uint32_t kSlices = 12;
+            constexpr uint32_t kFirst = L1_SHAPE_K / BLOCK_K - kSlices;
+            if (warp_idx == kNumDispatchWarps + 1 and cute::elect_one_sync()) {
+                const uint32_t expert = blockIdx.x / kTilesN;
+                const uint32_t tile = blockIdx.x % kTilesN;
+                if (expert < kNumExpertsPerRank) {
+                    #pragma unroll
+                    for (uint32_t i = 0; i < kSlices; ++ i)
+                        cute::SM90_TMA_LOAD_4D::PREFETCH::copy(
+                            &tensor_map_l1_weights, (kFirst + i) * BLOCK_K, tile % kHalf * BLOCK_N, tile / kHalf, expert);
+                }
+            }
         }
     }
 
@@ -1377,7 +1417,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
         // Per-rank counts for current expert (re-loaded when expert changes)
         constexpr uint32_t kNumRanksPerLane = math::constexpr_ceil_div(kNumRanks, 32u);
-        uint32_t sentinel_ranks = 0, single_slot = 0;
+        uint32_t sentinel_ranks = 0, inline_slots = 0;
         int current_expert_idx = -1;
         uint32_t stored_rank_count[kNumRanksPerLane] = {};
         uint32_t expert_start_idx = 0, expert_end_idx = 0;
@@ -1390,7 +1430,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             expert_end_idx = __reduce_add_sync(0xffffffff, rank_count);
             if (current_expert_idx < kNumExpertsPerRank)
                 expert_pool_block_offset = scheduler.get_pool_block_offset(current_expert_idx);
-            single_slot = static_cast<uint32_t>(source_count >> 34);
+            inline_slots = static_cast<uint32_t>(source_count >> 34);
             sentinel_ranks = __ballot_sync(0xffffffff, source_count >= kSentinelCountTag);
             rank_end = math::warp_inclusive_sum(rank_count, lane_idx);
         }
@@ -1433,7 +1473,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     uint64_t value = 0;
                     while (j < kNumRanks and ((value = ptx::ld_acq_sys(workspace.get_expert_recv_count_ptr(j, phys_expert_idx))) >> 32) == 0);
                     stored_rank_count[i] = static_cast<uint32_t>(value);
-                    single_slot = static_cast<uint32_t>(value >> 34);
+                    inline_slots = static_cast<uint32_t>(value >> 34);
                     if constexpr (kCanUseSentinel)
                         sentinel_ranks = __ballot_sync(0xffffffff, value >= kSentinelCountTag);
                 }
@@ -1446,6 +1486,13 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 // Rank-major rows use a single prefix scan for every iteration.
                 current_rank_in_expert_idx = __popc(__ballot_sync(0xffffffff, rank_end <= token_idx));
                 token_idx_in_rank = token_idx - ptx::exchange(rank_end - rank_count, current_rank_in_expert_idx);
+            } else if constexpr (kDecode and kInlineRoutes) {
+                // With one lane per source, a prefix scan locates the row
+                // directly even if source counts are highly skewed.
+                const uint32_t count = stored_rank_count[0];
+                const uint32_t end = math::warp_inclusive_sum(count, lane_idx);
+                current_rank_in_expert_idx = __popc(__ballot_sync(0xffffffff, end <= token_idx_in_expert));
+                token_idx_in_rank = token_idx_in_expert - ptx::exchange(end - count, current_rank_in_expert_idx);
             } else {
                 // Round-robin rank selection via iterative min-peeling
                 uint32_t remaining[kNumRanksPerLane];
@@ -1497,8 +1544,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
             // Read source token-topk index (written by remote dispatch via NVLink, possibly after the counts)
             uint32_t src_token_topk_slot = 0;
-            if constexpr (kCanUseSentinel)
-                src_token_topk_slot = ptx::exchange(single_slot, current_rank_in_expert_idx);
+            if constexpr (kCanUseSentinel) {
+                src_token_topk_slot = ptx::exchange(inline_slots, current_rank_in_expert_idx);
+                if (kInlineRoutes and src_token_topk_slot != 0)
+                    src_token_topk_slot = 1u + (((src_token_topk_slot - 1u) >> (10 * token_idx_in_rank)) & 1023u);
+            }
             if (src_token_topk_slot == 0) {
                 const auto ptr = workspace.get_src_token_topk_idx_ptr(
                     phys_expert_idx, current_rank_in_expert_idx, token_idx_in_rank);
@@ -1799,7 +1849,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     const auto ptr = workspace.get_expert_recv_count_ptr(rank, expert);
                     uint64_t count;
                     while (((count = ptx::ld_volatile(ptr)) >> 32) == 0);
-                    // Singleton indices carried by the count never touched the source array.
+                    // Indices carried by the count never touched the source array.
                     if ((count >> 34) == 0) {
                         for (uint32_t j = lane_idx % kLanesPerPair; j < static_cast<uint32_t>(count); j += kLanesPerPair)
                             *workspace.get_src_token_topk_idx_ptr(expert, rank, j) = 0;
