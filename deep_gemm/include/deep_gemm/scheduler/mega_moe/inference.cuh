@@ -96,10 +96,6 @@ CUTLASS_HOST_DEVICE constexpr uint32_t vertical_row(uint32_t claim, uint32_t row
     return claim * 2u + uint32_t(claim * 2u + 1u < rows);
 }
 
-CUTLASS_HOST_DEVICE constexpr uint32_t packed_extent(uint32_t rows) {
-    return (rows << 16) | vertical_claims(rows);
-}
-
 struct ExpertScaleLayout {
     static constexpr uint32_t kRows = 128;
     uint32_t words_per_row;
@@ -180,11 +176,11 @@ struct ExpertPlan {
     }
 };
 
-template <uint32_t BlockM, uint32_t PageM>
+template <uint32_t BlockM, uint32_t PageM = BlockM>
 CUTLASS_HOST_DEVICE constexpr uint32_t expert_extent(uint32_t tokens) {
-    static_assert(BlockM % PageM == 0);
+    static_assert(BlockM == PageM or (BlockM == 256 and PageM == 64));
     const auto pages = math::constexpr_ceil_div(tokens, PageM);
-    if constexpr (BlockM == 256 and PageM == 64)
+    if constexpr (BlockM != PageM)
         return (pages << 16) | ExpertPlan{tokens}.claims();
     const auto rows = math::constexpr_ceil_div(tokens, BlockM);
     return (pages << 16) | vertical_claims(rows);
@@ -213,12 +209,12 @@ struct PairedTile {
     uint32_t row, column, pool, claim_end;
 };
 
-template <uint32_t LocalN, uint32_t PagesPerTile = 1>
+template <uint32_t LocalN>
 CUTLASS_HOST_DEVICE constexpr PairedTile paired_tile(uint32_t start, uint32_t rows, uint32_t linear,
                                                       uint32_t column, uint32_t domain) {
     const auto ticket = paired_claim<LocalN>(start, vertical_claims(rows), linear, column, domain);
     const auto row = vertical_row(ticket.claim, rows);
-    return {row, ticket.column, (start >> 16) + row * PagesPerTile, ticket.claim_end};
+    return {row, ticket.column, (start >> 16) + row, ticket.claim_end};
 }
 
 static constexpr uint32_t kExpertStripe = 14;
@@ -414,11 +410,11 @@ struct alignas(16) TaskInfo {
         return kWide and leading_m() == 256u and valid_m <= 64u;
     }
 
-    CUTLASS_HOST_DEVICE TaskInfo first_in_pair(uint32_t block_m, uint32_t pages_per_tile = kWide ? 4u : 1u) const {
+    CUTLASS_HOST_DEVICE TaskInfo first_in_pair(uint32_t block_m) const {
         auto first = *this;
         if (shares_weight()) {
             -- first.m_block_idx;
-            first.pool_block_idx -= kWide ? leading_m() / 64u : pages_per_tile;
+            first.pool_block_idx -= kWide ? leading_m() / 64u : 1u;
             first.valid_m = kWide ? leading_m() : block_m;
             first.local_expert_idx = expert_id();
         }
@@ -902,7 +898,7 @@ struct MegaMoEScheduler {
                                    plan.rows(), plan.leading_rows(tile.row));
             }
             const auto rows = math::ceil_div(tokens, BLOCK_M);
-            const auto tile = paired_tile<kNumLocalClusters, BLOCK_M / kPageM>(start, rows, linear_m_block, local_n_cluster_idx, domain_idx);
+            const auto tile = paired_tile<kNumLocalClusters>(start, rows, linear_m_block, local_n_cluster_idx, domain_idx);
             if (out_chunk_end_block != nullptr)
                 *out_chunk_end_block = tile.claim_end;
             return task_info_t(block_phase, expert, tile.row, tile.column, tile.pool,

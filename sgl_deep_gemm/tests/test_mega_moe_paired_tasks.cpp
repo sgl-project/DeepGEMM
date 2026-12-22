@@ -17,7 +17,7 @@ void check_prefixes() {
             for (uint32_t index = 0; index < ends.size(); ++ index) {
                 if (index >= first and index < experts)
                     rows[index] = (index - first + 1) % 7;
-                prefix += packed_extent(rows[index]);
+                prefix += expert_extent<64>(rows[index] * 64u);
                 ends[index] = prefix;
             }
             uint32_t linear = 0, pool = 0;
@@ -28,7 +28,7 @@ void check_prefixes() {
                     while (owner < part + 32 and linear >= (ends[owner] & 0xffffu))
                         ++ owner;
                     assert(owner == index);
-                    const auto start = ends[owner] - packed_extent(rows[owner]);
+                    const auto start = ends[owner] - expert_extent<64>(rows[owner] * 64u);
                     assert((start >> 16) == pool and (start & 0xffffu) == linear - row / 2);
                 }
                 pool += rows[index];
@@ -65,7 +65,6 @@ void check_stripes() {
         }
         for (uint32_t index = 0; index < rows * LocalN; ++ index)
             assert(seen[index]);
-        assert(packed_extent(rows) == (rows << 16) + claims);
     }
 }
 
@@ -90,7 +89,8 @@ template <uint32_t BlockM>
 void check_vertical() {
     for (uint32_t tokens = 0; tokens <= 16 * BlockM; ++ tokens) {
         const auto rows = (tokens + BlockM - 1) / BlockM;
-        assert(vertical_claims(rows) == (rows + 1) / 2);
+        const auto extent = expert_extent<BlockM>(tokens);
+        assert((extent >> 16) == rows and (extent & 0xffffu) == (rows + 1) / 2);
         for (const auto layer : {BlockPhase::Linear1, BlockPhase::Linear2}) {
             const bool linear1 = layer == BlockPhase::Linear1;
             uint32_t consumed = 0;
@@ -182,38 +182,6 @@ void check_windows(WindowEnds linear1_ends, WindowEnds linear2_ends) {
                 assert(windows.slot == slot and windows.phase == (generations[slot] & 1u));
             }
         }
-    }
-}
-
-void check_expert_tiles() {
-    static_assert(expert_extent<128, 64>(320) == (5u << 16) + 2u);
-    static_assert(expert_extent<128, 64>(384) == (6u << 16) + 2u);
-    uint32_t prefix = 0;
-    for (uint32_t tokens = 0; tokens <= 1024; ++ tokens) {
-        const auto rows = (tokens + 127u) / 128u;
-        const auto extent = expert_extent<128, 64>(tokens);
-        assert((extent & 0xffffu) == (tokens + 255u) / 256u);
-        assert((extent >> 16) == (tokens + 63u) / 64u);
-        std::array<bool, 8 * 20> seen{};
-        for (uint32_t claim = 0; claim < vertical_claims(rows); ++ claim) {
-            for (uint32_t column = 0; column < 20; ++ column) {
-                const auto tile = paired_tile<20, 2>(prefix, rows, (prefix & 0xffffu) + claim, column, 0);
-                const auto valid = std::min(tokens - tile.row * 128u, 128u);
-                const TaskInfo<false> last(BlockPhase::Linear1, 0, tile.row, tile.column, tile.pool, valid, 10240, 7168, rows);
-                for (uint32_t pass = 0; pass <= uint32_t(last.shares_weight()); ++ pass) {
-                    const auto task = pass ? last.first_in_pair(128, 2) : last;
-                    assert(task.pool_block_idx == (prefix >> 16) + 2u * task.m_block_idx);
-                    const auto end = task.pool_block_idx + (task.valid_m + 63u) / 64u;
-                    assert(end <= ((prefix + extent) >> 16));
-                    auto& visited = seen.at(task.m_block_idx * 20 + task.n_cluster_idx);
-                    assert(not visited);
-                    visited = true;
-                }
-            }
-        }
-        for (uint32_t index = 0; index < rows * 20; ++ index)
-            assert(seen[index]);
-        prefix += extent;
     }
 }
 
@@ -987,7 +955,6 @@ void check_accumulator_switches() {
 }
 
 int main() {
-    check_expert_tiles();
     check_combine_rows();
     check_expert_scales();
     check_wide_tiles();

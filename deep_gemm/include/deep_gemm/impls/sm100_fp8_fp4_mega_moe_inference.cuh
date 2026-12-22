@@ -404,7 +404,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t kNumMaxPoolTokens = layout::get_num_max_pool_tokens<uint32_t>(
         kNumRanks, kNumMaxTokensPerRank, kNumTopk, kNumExpertsPerRank);
     constexpr bool kRingCoversFullPool = kNumRingTokens >= kNumMaxPoolTokens;
-    constexpr uint32_t kPagesPerTile = BLOCK_M / kPageM;
     static_assert(not kExpertTiles or (kPairTasks and BLOCK_M == 256 and kRingCoversFullPool and
         kNumRingTokens % kPageM == 0 and kNumRingBlocks * SF_BLOCK_M <= kNumSFRingTokens));
     constexpr bool kUseFullPoolFP8FP4Path =
@@ -2437,7 +2436,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             const bool new_claim = not pending_second;
             pending_second = kPairTasks and new_claim and saved_task.shares_weight();
             const bool leading = kExpertTiles and saved_task.valid_m < BLOCK_M ? not new_claim : pending_second;
-            task_info = leading ? saved_task.first_in_pair(BLOCK_M, kPagesPerTile) : saved_task;
+            task_info = leading ? saved_task.first_in_pair(BLOCK_M) : saved_task;
             const bool swap_accum = kExpertTiles and pending_second and saved_task.valid_m == BLOCK_M;
             MegaMoEAccumulatorShadow shadow;
             const auto shared_cols = epilogue_tmem + kAccumStride + epilogue_wg_idx * MegaMoEAccumulatorShadow::kCols;
