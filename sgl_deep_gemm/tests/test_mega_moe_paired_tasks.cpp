@@ -146,8 +146,12 @@ void check_windows(WindowEnds linear1_ends, WindowEnds linear2_ends) {
                     assert(begin < end and end <= blocks and final_window == (end == blocks));
                     assert(begin % 3 == 0 and (final_window or end % 3 == 0));
                     assert(paired ? end - begin <= weights and end == ends.at(window) : end == blocks);
-                    for (uint32_t block = begin; block < end; ++ block) {
+                    uint32_t next_block = begin, waited = Depth;
+                    windows.load(begin, end, [&](uint32_t block) {
                         const auto slot = (split ? position : base + block) % Depth;
+                        assert(block == next_block and waited == slot);
+                        ++ next_block;
+                        waited = Depth;
                         assert(windows.slot == slot and windows.phase == (generations[slot] & 1u));
                         const auto weight = split ? windows.weight : slot;
                         assert(weight == (base + block) % weights);
@@ -157,8 +161,12 @@ void check_windows(WindowEnds linear1_ends, WindowEnds linear2_ends) {
                         last_read[weight] = ++ position;
                         resident[weight] = paired and not replay ? block + 1 : 0;
                         ++ generations[slot];
-                        windows.advance();
-                    }
+                    }, [&](uint32_t slot, uint32_t phase) {
+                        assert(waited == Depth and slot < Depth);
+                        assert(phase == ((generations.at(slot) & 1u) ^ 1u));
+                        waited = slot;
+                    });
+                    assert(next_block == end and waited == Depth);
                     progress[replay] = end;
                     completed[replay] += final_window;
                     expect_replay = paired and not replay;
@@ -634,10 +642,13 @@ void check_depth_transitions() {
             std::array<uint32_t, max_blocks> slots{}, phases{}, weight_slots{};
             const auto check_loader = [&](Windows& loader, bool load_weights) {
                 auto live = active;
+                auto cycles = previous_generations;
+                uint32_t waited = Windows::kMaxStages;
                 const auto wait = [&](uint32_t stage, uint32_t phase) {
-                    assert(stage < depth and (live & (1u << stage)));
-                    assert(phase == ((previous_generations.at(stage) & 1u) ^ 1u));
-                    live ^= 1u << stage;
+                    assert(stage == loader.slot or (stage < depth and (live & (1u << stage))));
+                    assert(phase == ((cycles.at(stage) & 1u) ^ 1u));
+                    live &= ~(1u << stage);
+                    waited = stage;
                 };
                 loader.prepare(rows, wait, load_weights);
                 const auto first_span = std::max(1u, rows / (256u >> previous.shift));
@@ -651,6 +662,9 @@ void check_depth_transitions() {
                     uint32_t cursor = begin;
                     loader.load(begin, end, [&](uint32_t block) {
                         assert(block == cursor and block < end);
+                        assert(waited == loader.slot and loader.phase == (cycles.at(waited) & 1u));
+                        ++ cycles[waited];
+                        waited = Windows::kMaxStages;
                         ++ cursor;
                         if (load_weights) {
                             assert(slots.at(issued) == loader.slot and phases.at(issued) == loader.phase);
@@ -660,10 +674,6 @@ void check_depth_transitions() {
                             phases.at(issued) = loader.phase;
                         }
                         ++ issued;
-                        if (live & (1u << loader.slot)) {
-                            assert(block < Windows::kTransitionStages and loader.slot == block);
-                            wait(loader.slot, loader.phase ^ 1u);
-                        }
                         assert((live & (1u << loader.slot)) == 0);
                         if (not load_weights and issued <= Windows::kTransitionStages)
                             assert(live == (active & ~((1u << (issued * first_span)) - 1u)));

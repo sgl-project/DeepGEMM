@@ -67,22 +67,25 @@ struct FixedWindows {
 
     template <typename Issue, typename Wait>
     CUTLASS_HOST_DEVICE void load(uint32_t begin, uint32_t end, Issue issue, Wait wait) {
+        const auto issue_stage = [&](uint32_t block) {
+            wait(slot, phase ^ 1u);
+            issue(block);
+            advance();
+        };
         if constexpr (Depth == 5) {
             static_assert(kTransitionStages == 2);
             if (deferred or wait_before_second) {
-                issue(begin ++);
-                advance();
+                issue_stage(begin ++);
                 wait_slots(wait_before_second, wait);
                 wait_before_second = 0;
-                issue(begin ++);
-                advance();
+                issue_stage(begin ++);
                 wait_slots(deferred, wait);
                 deferred = 0;
             }
         }
         #pragma unroll 1
-        for (uint32_t block = begin; block < end; ++ block, advance())
-            issue(block);
+        for (uint32_t block = begin; block < end; ++ block)
+            issue_stage(block);
     }
 
     CUTLASS_HOST_DEVICE void advance() {

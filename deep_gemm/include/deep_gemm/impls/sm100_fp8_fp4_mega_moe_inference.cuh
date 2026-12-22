@@ -1554,7 +1554,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     }
                     windows.load(begin, end, [&](uint32_t block) {
                         const auto slot = windows.slot;
-                        shared_storage.empty_barriers[slot].wait(windows.phase ^ 1);
                         if (kExpertTiles ? elected_loader : cute::elect_one_sync()) {
                             auto* ready = &shared_storage.full_barriers[slot];
                             auto* tile = math::advance_ptr<a_dtype_t>(smem_buffer, offsetof(SharedStorage, smem_a) +
@@ -1699,7 +1698,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 windows.visit(linear1, task_info.shares_weight(), [&](uint32_t begin, uint32_t end, bool replay, bool) {
                     windows.load(begin, end, [&](uint32_t block) {
                         const auto slot = windows.slot;
-                        shared_storage.empty_barriers[slot].wait(windows.phase ^ 1);
                         if (kExpertTiles ? elected_loader : cute::elect_one_sync()) {
                             auto* ready = &shared_storage.full_barriers[slot];
                             if (replay) {
