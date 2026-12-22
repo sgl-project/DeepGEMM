@@ -38,7 +38,7 @@ struct FixedWindows {
     }
 
     template <typename Wait>
-    CUTLASS_HOST_DEVICE void prepare(uint32_t rows, Wait wait, bool load_weights = false) {
+    CUTLASS_HOST_DEVICE void prepare(uint32_t rows, Wait wait, bool load_weights = false, uint32_t first_rows = 0) {
         static_assert(Depth == 5);
         const uint32_t next_shift = rows > 128u ? 0u : rows > 64u ? 1u : 2u;
         if (next_shift == shift)
@@ -53,9 +53,15 @@ struct FixedWindows {
         const auto tail = ((1u << tail_length) - 1u) << (slot + depth - tail_length);
         const auto safe = (tail | (tail >> depth)) & active;
         const auto prefix = (1u << kTransitionStages) - 1u;
-        const auto early = load_weights ? active ^ safe : (1u << act_span) - 1u;
+        auto early = load_weights ? active ^ safe : (1u << act_span) - 1u;
+        auto initial = load_weights ? early : (1u << (act_span / kTransitionStages)) - 1u;
+        if (not load_weights and first_rows and first_rows <= 128u and next_shift < shift) {
+            const auto data_stride = act_span / kTransitionStages;
+            const auto scale_stride = next_shift == 0u ? 2u : 1u;
+            initial = first_rows > (256u >> shift) ? 3u : 1u;
+            early = initial | (initial << data_stride) | (1u << scale_stride);
+        }
         deferred = active & ~(early | prefix);
-        const auto initial = load_weights ? early : (1u << (act_span / kTransitionStages)) - 1u;
         wait_before_second = active & early & ~(initial | prefix);
         wait_slots(active & initial & ~1u, wait);
         shift = next_shift;

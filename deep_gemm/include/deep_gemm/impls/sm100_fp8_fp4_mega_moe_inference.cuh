@@ -1519,7 +1519,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         while (scheduler.get_next_task(task_info)) {
             if constexpr (kPairTasks) {
                 if constexpr (kExpertTiles)
-                    windows.prepare(task_info.max_rows(), wait_empty);
+                    windows.prepare(task_info.max_rows(), wait_empty, false, task_info.valid_m);
                 const bool linear1 = task_info.block_phase == sched::BlockPhase::Linear1;
                 const bool pair = task_info.shares_weight();
                 const uint32_t last = task_info.pool_block_idx;

@@ -620,7 +620,15 @@ void check_writeback_rows() {
 void check_depth_transitions() {
     using Windows = FixedWindows<5>;
     static_assert(Windows::kMaxStages == 9);
-    constexpr uint32_t modes = 3 * 2 * 2 + 2;
+    struct Shape {
+        uint32_t rows, first_rows;
+        bool paired;
+    };
+    constexpr std::array<Shape, 9> shapes{{
+        {256, 256, false}, {256, 256, true}, {128, 128, false}, {128, 128, true},
+        {64, 64, false}, {64, 64, true}, {256, 64, true}, {256, 128, true}, {128, 16, true}
+    }};
+    constexpr uint32_t modes = 2 * shapes.size();
     for (uint32_t sequence = 0; sequence < modes * modes * modes * modes; ++ sequence) {
         Windows windows, activations, weights;
         std::array<uint32_t, Windows::kMaxStages> generations{}, resident{};
@@ -630,10 +638,10 @@ void check_depth_transitions() {
         for (uint32_t step = 0; step < 4; ++ step) {
             const auto mode = remaining % modes;
             remaining /= modes;
-            const bool extra = mode >= 12;
-            const auto rows = extra ? 256u : 256u >> (mode / 4);
+            const auto [rows, first_rows, paired] = shapes[mode / 2];
+            const bool extra = rows == 256 and first_rows <= 64;
             const auto next = rows == 256 ? 5u : rows == 128 ? 7u : 9u;
-            const bool paired = extra or (mode & 2u), linear1 = mode & 1u;
+            const bool linear1 = mode & 1u;
             const auto previous = windows;
             const auto previous_generations = generations;
             const auto previous_weights = last_weight;
@@ -650,8 +658,8 @@ void check_depth_transitions() {
                     live &= ~(1u << stage);
                     waited = stage;
                 };
-                loader.prepare(rows, wait, load_weights);
-                const auto first_span = std::max(1u, rows / (256u >> previous.shift));
+                loader.prepare(rows, wait, load_weights, load_weights ? 0u : first_rows);
+                auto expected_live = active;
                 if (active)
                     assert(live & 1u);
                 uint32_t issued = 0;
@@ -675,26 +683,29 @@ void check_depth_transitions() {
                         }
                         ++ issued;
                         assert((live & (1u << loader.slot)) == 0);
-                        if (not load_weights and issued <= Windows::kTransitionStages)
-                            assert(live == (active & ~((1u << (issued * first_span)) - 1u)));
-                        if (issued > Windows::kTransitionStages)
+                        if (issued > Windows::kTransitionStages) {
                             assert(live == 0);
-                        if (live == 0)
                             return;
+                        }
                         assert(block < Windows::kTransitionStages);
-                        const auto bytes = load_weights ? 16u : rows / 16u;
-                        const auto scale = load_weights or rows < 256 ? 2u : 4u;
-                        const auto start = load_weights ? 36u + loader.weight_slot() * 16u : loader.slot * bytes;
-                        const auto sf_start = load_weights ? 18u + loader.weight_slot() * 2u : loader.slot * scale;
+                        const auto bytes = load_weights ? 16u : first_rows / 16u;
+                        const auto scale = load_weights or first_rows <= 128 ? 2u : 4u;
+                        const auto start = load_weights ? 36u + loader.weight_slot() * 16u : loader.slot * (rows / 16u);
+                        const auto sf_start = load_weights ? 18u + loader.weight_slot() * 2u : loader.slot * (rows == 256 ? 4u : 2u);
                         const auto old_bytes = 16u >> previous.shift, old_scale = previous.shift ? 2u : 4u;
+                        expected_live &= ~(1u << loader.slot);
                         for (uint32_t old = 0; old < depth; ++ old) {
+                            if (overlaps(start, bytes, old * old_bytes, old_bytes) or
+                                overlaps(sf_start, scale, old * old_scale, old_scale))
+                                expected_live &= ~(1u << old);
                             if (not (live & (1u << old)))
                                 continue;
-                            assert(not overlaps(start, bytes, old * old_bytes, old_bytes));
-                            assert(not overlaps(sf_start, scale, old * old_scale, old_scale));
+                            assert(expected_live & (1u << old));
                             assert(not overlaps(start, bytes, 36u + previous_weights[old] * 16u, 16u));
                             assert(not overlaps(sf_start, scale, 18u + previous_weights[old] * 2u, 2u));
                         }
+                        if (not load_weights)
+                            assert(live == expected_live);
                     }, wait);
                     assert(cursor == end and live == 0);
                 }, extra);
