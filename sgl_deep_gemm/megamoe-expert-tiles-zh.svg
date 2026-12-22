@@ -115,24 +115,22 @@
   </g>
   <text class="muted" x="76" y="1421">只展示 4 个专家的相对顺序。蓝色同档中，E1 仍拆成 128 + 64 + 1，后两块共享权重。</text>
   <rect class="card" x="44" y="1474" width="1352" height="232" rx="16"/>
-  <text class="section" x="76" y="1520">06</text><text class="h" x="122" y="1522">条带边界：用单票专家填满前一带</text>
-  <text x="1364" y="1520" text-anchor="end" class="muted">常规条带 14 个位置 · 位置和票号从 0 开始</text>
-  <text x="76" y="1563">若多票专家从条带末位开始，向后查找 2、3、4 个位置，把最近的单票专家移到末位。两层 GEMM 使用相同顺序。</text>
+  <text class="section" x="76" y="1520">06</text><text class="h" x="122" y="1522">条带调度：同一套映射决定票号和列组</text>
+  <text x="1364" y="1520" text-anchor="end" class="muted">每带 14 张票 · 票号和列组从 0 开始</text>
+  <text x="76" y="1563">首带每张票取一列，再遍历下一列。后续完整条带每张票连续取两列。末带不足 14 张票时，逐票发完所有列。</text>
   <g class="center" transform="translate(76 1586)">
-    <rect width="282" height="50" rx="7" fill="#e3eaf3"/>
-    <rect x="332" width="336" height="50" rx="7" fill="#dfe8ff"/>
-    <rect x="683" width="336" height="50" rx="7" fill="#dfe8ff"/>
-    <line x1="307" x2="307" y1="-7" y2="58" stroke="#49617a" stroke-width="2" stroke-dasharray="5 4"/>
-    <text x="141" y="33">位置 13 → 票 15 · E3</text>
-    <text x="500" y="33" class="blue">位置 14 → 票 13 · E1 的 128</text>
-    <text x="851" y="33" class="blue">位置 15 → 票 14 · E1 的 64 + 1</text>
-    <text x="1158" y="33" class="teal">同列权重相邻访问</text>
+    <rect width="370" height="50" rx="7" fill="#dfe8ff"/>
+    <rect x="424" width="370" height="50" rx="7" fill="#dfe8ff"/>
+    <rect x="918" width="370" height="50" rx="7" fill="#d2f6ed"/>
+    <text x="185" y="33" class="blue">票 14 · 列组 0、1</text>
+    <text x="397" y="33">→</text><text x="609" y="33" class="blue">票 15 · 列组 0、1</text>
+    <text x="856" y="33">→ ⋯ →</text><text x="1103" y="33" class="teal">票 27 · 列组 0、1</text>
   </g>
-  <text class="muted" x="76" y="1677">示例：E3 前移两位，E1 的两张票各自加载 B。若 E1 有三张票，位置 13–16 可依次领取 16、13、14、15。</text>
+  <text class="muted" x="76" y="1677">示例：第二带发完列组 0、1 后，从票 14 开始发列组 2、3。每张票对应同一专家的一块或一对块。</text>
   <rect class="card" x="44" y="1730" width="1352" height="354" rx="16"/>
   <text class="section" x="76" y="1776">07</text><text class="h" x="122" y="1778">一个计数器发放两层 GEMM 的任务</text>
   <text x="1364" y="1776" text-anchor="end" class="muted">示例 · 54 张票，每票对应 40 个 GEMM1 和 28 个 GEMM2 任务</text>
-  <text x="76" y="1818">若一个大专家的 7 张票紧跟 8 张启动票，前两带取 15 和 13 个位置，恰好容纳它，第三带仍从位置 28 开始。</text>
+  <text x="76" y="1818">54 张票分成 14 + 14 + 14 + 12。两层 GEMM 共享票号和行偏移，各自按列组数展开，密集队列按 32 个任务交替。</text>
   <text class="muted" x="76" y="1857">本地至少有一个专家需要 3 块，且至少 15 个专家各有 64 行时，使用密集队列。其余情况使用稀疏队列。</text>
   <g transform="translate(76 1878)" class="center">
     <text x="46" y="32" class="teal">稀疏</text>

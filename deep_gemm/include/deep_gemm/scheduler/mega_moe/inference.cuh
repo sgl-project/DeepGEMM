@@ -194,64 +194,40 @@ struct PairedTile {
     uint32_t row, column, pool, claim_end;
 };
 
+static constexpr uint32_t kExpertStripe = 14;
+
+template <uint32_t LocalN, uint32_t Width, uint32_t Run = 1>
+CUTLASS_HOST_DEVICE constexpr PairedClaim stripe_claim(uint32_t linear, uint32_t column, uint32_t domain, uint32_t total) {
+    static_assert(Width > 0 and Run > 0);
+    const auto base = linear / Width * Width;
+    const auto end = base + Width;
+    const auto offset = domain * LocalN;
+    if (end > total)
+        return {linear, offset + column, linear + 1u};
+    const auto ticket = (linear - base) * LocalN + column;
+    if constexpr (LocalN % Run != 0) {
+        if (ticket >= LocalN / Run * Run * Width)
+            return {base + ticket % Width, offset + ticket / Width, end};
+    }
+    const auto col = ticket / (Width * Run) * Run + ticket % Run;
+    return {base + ticket / Run % Width, offset + col, end};
+}
+
 template <uint32_t LocalN>
 CUTLASS_HOST_DEVICE constexpr PairedTile paired_tile(uint32_t start, uint32_t rows, uint32_t linear,
                                                     uint32_t column, uint32_t domain) {
-    const uint32_t base = start & 0xffffu;
-    uint32_t claim = linear - base;
-    uint32_t claim_end = linear + 1u;
-    if ((claim | 1u) < vertical_claims(rows)) {
-        const auto ticket = (claim & 1u) * LocalN + column;
-        claim_end = base + (claim | 1u) + 1u;
-        claim = (claim & ~1u) + (ticket & 1u);
-        column = ticket >> 1;
-    }
-    const auto row = vertical_row(claim, rows);
-    return {row, domain * LocalN + column, (start >> 16) + row, claim_end};
+    const auto base = start & 0xffffu;
+    const auto ticket = stripe_claim<LocalN, 2>(linear - base, column, domain, vertical_claims(rows));
+    const auto row = vertical_row(ticket.claim, rows);
+    return {row, ticket.column, (start >> 16) + row, base + ticket.claim_end};
 }
 
-static constexpr uint32_t kExpertStripe = 14;
-
-struct ExpertStripeRotation {
-    uint32_t split = 0, single_at_two = 0, single_at_three = 0, single_at_four = 0;
-    bool extend_first = false;
-
-    CUTLASS_HOST_DEVICE static constexpr uint32_t stripe_bit(uint32_t index) {
-        return index < 32u ? 1u << (index & 31u) : 0u;
-    }
-
-    CUTLASS_HOST_DEVICE constexpr void record(uint32_t end, uint32_t claims) {
-        if (end == kExpertStripe + 1u and claims >= 3u)
-            extend_first = true;
-        const auto stripe = (end + 1u) / kExpertStripe;
-        const auto offset = end + 1u - stripe * kExpertStripe;
-        const auto bit = stripe_bit(stripe);
-        if (claims >= 2u and offset == claims)
-            split |= bit;
-        if (claims == 1u and offset == 3u)
-            single_at_two |= bit;
-        if (claims == 1u and offset == 4u)
-            single_at_three |= bit;
-        if (claims == 1u and offset == 5u)
-            single_at_four |= bit;
-    }
-
-    CUTLASS_HOST_DEVICE constexpr uint32_t distance(uint32_t stripe) const {
-        const auto bit = stripe_bit(stripe) & split;
-        return (single_at_two & bit) ? 2u : (single_at_three & bit) ? 3u : (single_at_four & bit) ? 4u : 0u;
-    }
-
-    CUTLASS_HOST_DEVICE static constexpr uint32_t stripe_for(uint32_t claim) {
-        return (claim + 2u) / kExpertStripe;
-    }
-
-    CUTLASS_HOST_DEVICE static constexpr uint32_t remap(uint32_t claim, uint32_t distance) {
-        const auto position = claim + 2u - stripe_for(claim) * kExpertStripe;
-        if (position >= 1u and position <= distance + 1u)
-            return position == 1u ? claim + distance : claim - 1u;
-        return claim;
-    }
-};
+template <uint32_t LocalN>
+CUTLASS_HOST_DEVICE constexpr PairedClaim expert_claim(uint32_t linear, uint32_t column, uint32_t domain, uint32_t total) {
+    if (linear < kExpertStripe)
+        return stripe_claim<LocalN, kExpertStripe>(linear, column, domain, total);
+    return stripe_claim<LocalN, kExpertStripe, 2>(linear, column, domain, total);
+}
 
 struct ExpertQueueTicket {
     bool linear1;
@@ -263,7 +239,7 @@ CUTLASS_HOST_DEVICE constexpr ExpertQueueTicket expert_queue_ticket(uint32_t tic
     static_assert(FirstN >= SecondN);
     constexpr uint32_t grain = 32u;
     const auto total = claims * FirstN;
-    const auto minimum = claims * (FirstN - SecondN) + (kExpertStripe + 1u) * SecondN + grain;
+    const auto minimum = claims * (FirstN - SecondN) + kExpertStripe * SecondN + grain;
     const auto lead = cute::max(minimum, math::constexpr_ceil_div(4u * total, 5u));
     const auto interleaved = dense and total > lead ? (total - lead) / grain * grain : 0u;
     const auto warmup = total - interleaved;
@@ -281,38 +257,16 @@ CUTLASS_HOST_DEVICE constexpr uint32_t dense_expert_priority(uint32_t tiles) {
     return tiles > 4u ? tiles : uint32_t(tiles != 0u);
 }
 
-template <uint32_t LocalN, uint32_t Width, uint32_t Run>
-CUTLASS_HOST_DEVICE constexpr PairedClaim stripe_claim(uint32_t base, uint32_t linear, uint32_t column,
-                                                       uint32_t domain, uint32_t total) {
-    if (base + Width > total)
-        return {linear, domain * LocalN + column, linear + 1u};
-    const auto ticket = (linear - base) * LocalN + column;
-    constexpr auto covered = LocalN / Run * Run;
-    if (ticket < covered * Width) {
-        const auto col = ticket / (Width * Run) * Run + ticket % Run;
-        return {base + (ticket / Run) % Width, domain * LocalN + col, base + Width};
-    }
-    return {base + ticket % Width, domain * LocalN + ticket / Width, base + Width};
-}
-
-template <uint32_t LocalN>
-CUTLASS_HOST_DEVICE constexpr PairedClaim expert_claim(uint32_t linear, uint32_t column, uint32_t domain,
-                                                       uint32_t total, bool extend_first = false) {
-    if (extend_first and linear < 2u * kExpertStripe) {
-        constexpr auto head = kExpertStripe + 1u;
-        if (linear < head)
-            return stripe_claim<LocalN, head, 1>(0, linear, column, domain, total);
-        return stripe_claim<LocalN, kExpertStripe - 1u, 2>(head, linear, column, domain, total);
-    }
-    if (linear < kExpertStripe)
-        return stripe_claim<LocalN, kExpertStripe, 1>(0, linear, column, domain, total);
-    const auto base = linear / kExpertStripe * kExpertStripe;
-    return stripe_claim<LocalN, kExpertStripe, 2>(base, linear, column, domain, total);
-}
-
 CUTLASS_HOST_DEVICE constexpr PairedTile expert_tile(uint32_t start, ExpertPlan plan, PairedClaim ticket) {
     const auto row = plan.row(ticket.claim - (start & 0xffffu));
     return {row, ticket.column, (start >> 16) + plan.offset(row) / 64u, ticket.claim_end};
+}
+
+CUTLASS_HOST_DEVICE constexpr bool supports_paired_tile(int block_m, int stages, int store_l1, int store_l2, bool expert_tiles) {
+    if (expert_tiles)
+        return block_m == 256 and stages == kMegaMoEExpertStages and store_l1 == 32 and store_l2 == 16;
+    return store_l1 == block_m / 4 and store_l2 == store_l1 and
+           ((block_m == 64 and stages == 9) or (block_m == 128 and stages == 7));
 }
 
 CUTLASS_HOST_DEVICE constexpr int paired_epilogue_stages(int block_m) {
@@ -513,7 +467,7 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
 struct MegaMoEScheduler {
     static constexpr bool kHasShared = kNumSharedExperts > 0;
     static constexpr bool kWide = kPairTasks and BLOCK_M == 256 and kPageM == 64;
-    static constexpr uint32_t kSwizzleGroupM = kWide ? kExpertStripe + 1u : kPairTasks ? 2u :
+    static constexpr uint32_t kSwizzleGroupM = kWide ? kExpertStripe : kPairTasks ? 2u :
                                                (kEnableLPTSwizzle and not kHasShared) ? 4u : 1u;
     static_assert(not kPairTasks or (kEnableLPTSwizzle and not kHasShared and not kL1Lead and
                                     kNumExpertsPerLane <= 2 and kNumRingBlocks < 65536u));
@@ -557,8 +511,6 @@ struct MegaMoEScheduler {
     uint32_t stored_expert_id[kNumExpertsPerLane] = {};
     uint32_t paired_ends[kNumExpertsPerLane] = {};
     uint32_t paired_split = 0;
-    uint32_t stripe_distance = 0;
-    bool extend_first = false;
     bool dense_schedule = false;
     uint32_t num_total_m_blocks = 0;
 
@@ -685,13 +637,10 @@ struct MegaMoEScheduler {
                         experts_with_full_page += uint32_t(raw_tokens[part] >= kPageM);
                     dense_schedule = __reduce_add_sync(0xffffffffu, experts_with_full_page) > kExpertStripe;
                     if (dense_schedule) {
-                        lane_max_nb = 0;
                         #pragma unroll
-                        for (uint32_t part = 0; part < kNumExpertsPerLane; ++ part) {
+                        for (uint32_t part = 0; part < kNumExpertsPerLane; ++ part)
                             num_m_blocks[part] = dense_expert_priority(num_m_blocks[part]);
-                            lane_max_nb = cute::max(lane_max_nb, num_m_blocks[part]);
-                        }
-                        max_m_blocks = __reduce_max_sync(0xffffffffu, lane_max_nb);
+                        max_m_blocks = dense_expert_priority(max_m_blocks);
                     }
                 }
                 if constexpr (kPairTasks) {
@@ -800,27 +749,16 @@ struct MegaMoEScheduler {
 
     CUTLASS_DEVICE void init_l1_schedule() {
         if constexpr (kPairTasks) {
-            ExpertStripeRotation rotation;
             uint32_t prefix = 0;
             #pragma unroll
             for (uint32_t part = 0; part < kNumExpertsPerLane; ++ part) {
                 const auto extent = expert_extent<BLOCK_M, kPageM>(stored_num_tokens_per_expert[part]);
                 paired_ends[part] = prefix + math::warp_inclusive_sum(extent, ptx::get_lane_idx());
-                if constexpr (kWide)
-                    rotation.record(paired_ends[part] & 0xffffu, extent & 0xffffu);
                 prefix = ptx::exchange(paired_ends[part], 31);
                 if (part == 0)
                     paired_split = prefix & 0xffffu;
             }
             num_total_m_blocks = prefix & 0xffffu;
-            if constexpr (kWide) {
-                rotation.split = __reduce_or_sync(0xffffffffu, rotation.split);
-                rotation.single_at_two = __reduce_or_sync(0xffffffffu, rotation.single_at_two);
-                rotation.single_at_three = __reduce_or_sync(0xffffffffu, rotation.single_at_three);
-                rotation.single_at_four = __reduce_or_sync(0xffffffffu, rotation.single_at_four);
-                stripe_distance = rotation.distance(ptx::get_lane_idx());
-                extend_first = __any_sync(0xffffffffu, rotation.extend_first);
-            }
         }
         if constexpr (kWide)
             return;
@@ -868,12 +806,8 @@ struct MegaMoEScheduler {
         constexpr uint32_t kNumLocalClusters = kNumClusters / kNumLocalityDomains;
         if constexpr (kPairTasks) {
             PairedClaim ticket{linear_m_block, local_n_cluster_idx, linear_m_block + 1u};
-            if constexpr (kWide) {
-                ticket = expert_claim<kNumLocalClusters>(linear_m_block, local_n_cluster_idx, domain_idx, num_total_m_blocks, extend_first);
-                const auto stripe = ExpertStripeRotation::stripe_for(ticket.claim);
-                const auto distance = ptx::exchange(stripe_distance, stripe & 31u);
-                ticket.claim = ExpertStripeRotation::remap(ticket.claim, stripe < 32u ? distance : 0u);
-            }
+            if constexpr (kWide)
+                ticket = expert_claim<kNumLocalClusters>(linear_m_block, local_n_cluster_idx, domain_idx, num_total_m_blocks);
             const auto part = uint32_t(kNumExpertsPerLane == 2 and ticket.claim >= paired_split);
             const auto end = paired_ends[part];
             const auto mask = __ballot_sync(0xffffffffu, ticket.claim < (end & 0xffffu));

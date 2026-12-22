@@ -202,31 +202,26 @@ static void sm100_fp8_fp4_mega_moe(
         not config.use_l1_lead and num_experts_per_rank <= 64 and
         hidden == 7168 and intermediate_hidden == 5120 and config.block_k == 256 and
         config.num_ring_tokens >= layout::get_num_max_pool_tokens(num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
+    const auto supports_pairing = [](const MegaMoEConfig& tile, bool per_expert) {
+        return tile.mainloop == MegaMoEMainloop::SM103UltraK96 and tile.use_simt_pull and tile.num_epilogue_threads == 256 and
+               sched::supports_paired_tile(tile.block_m, tile.num_stages, tile.store_block_m_l1, tile.store_block_m_l2, per_expert) and
+               tile.smem_size + sched::paired_barrier_bytes(tile.block_m) <= SM100ArchSpec::smem_capacity;
+    };
     bool expert_tiles = false;
     if (eligible and deep_jit::get_env<int>("DG_MEGA_MOE_EXPERT_TILES", 0) == 1 and
         get_sm10x_arch() == SM10xArch::SM103 and mma_kind == MmaKind::NVFP4 and gran_k == 16 and
         deep_jit::get_env<std::string>("DG_MEGA_MOE_TILES").empty() and
         num_ring_tokens % kMegaMoEExpertPageM == 0 and num_ring_tokens / kMegaMoEExpertPageM < 65536) {
         const auto candidate = get_mega_moe_config(params, true);
-        if (candidate.mainloop == MegaMoEMainloop::SM103UltraK96 and candidate.use_simt_pull and
-            candidate.num_stages == kMegaMoEExpertStages and sched::paired_epilogue_stages(candidate.block_m) == 2 and
-            candidate.num_epilogue_threads == 256 and
-            candidate.store_block_m_l1 == 32 and candidate.store_block_m_l2 == 16 and
-            num_ring_tokens / kMegaMoEExpertPageM * candidate.sf_block_m <= num_sf_ring_tokens and
-            candidate.smem_size <= SM100ArchSpec::smem_capacity) {
+        if (supports_pairing(candidate, true) and num_ring_tokens / kMegaMoEExpertPageM * candidate.sf_block_m <= num_sf_ring_tokens) {
             config = candidate;
             expert_tiles = true;
         }
     }
     if (tiled and not expert_tiles)
         DG_HOST_UNREACHABLE("trtllm_tile256 requires the SM103 expert-tile path: enable DG_MEGA_MOE_EXPERT_TILES and unset DG_MEGA_MOE_TILES");
-    const auto pair_bytes = sched::paired_barrier_bytes(config.block_m);
-    const bool pair_tasks = expert_tiles or (eligible and config.mainloop == MegaMoEMainloop::SM103UltraK96 and
-        config.use_simt_pull and config.num_ring_tokens / config.block_m < 65536 and
-        config.smem_size + pair_bytes <= SM100ArchSpec::smem_capacity and
-        config.num_epilogue_threads == 256 and config.store_block_m_l1 == config.block_m / 4 and
-        config.store_block_m_l2 == config.block_m / 4 and
-        ((config.block_m == 64 and config.num_stages == 9) or (config.block_m == 128 and config.num_stages == 7)) and
+    const bool pair_tasks = expert_tiles or (eligible and supports_pairing(config, false) and
+        config.num_ring_tokens / config.block_m < 65536 and
         deep_jit::get_env<int>("DG_MEGA_MOE_PAIR_TASKS", 0) == 1);
 
     // Make tensormap
@@ -457,7 +452,7 @@ static void __instantiate_kernel() {{
     config.use_async_l2_release ? "true" : "false",
     pair_tasks ? "true" : "false",
     expert_tiles ? "true" : "false"));
-    const int launch_smem = config.smem_size + (pair_tasks ? pair_bytes : 0);
+    const int launch_smem = config.smem_size + (pair_tasks ? sched::paired_barrier_bytes(config.block_m) : 0);
     // Launch
     launch_with_shared_memory_mode(
         get_smem_mode_for_mega_moe(launch_smem), kernel, {

@@ -341,60 +341,16 @@ void check_wide_tiles() {
     }
 }
 
-uint32_t rotated_claim(const ExpertStripeRotation& rotation, uint32_t claim) {
-    const auto stripe = ExpertStripeRotation::stripe_for(claim);
-    const auto distance = rotation.distance(stripe & 31u);
-    return ExpertStripeRotation::remap(claim, stripe < 32u ? distance : 0u);
-}
-
-void check_stripe_rotations() {
-    static_assert(ExpertStripeRotation::stripe_bit(32) == 0);
-    for (uint32_t end = 1; end <= 32; ++ end) {
-        for (uint32_t claims = 1; claims <= end; ++ claims) {
-            ExpertStripeRotation rotation;
-            rotation.record(end, claims);
-            assert(rotation.extend_first == (end == 15 and claims >= 3));
-        }
-    }
-    for (uint32_t stripe = 1; stripe <= 33; ++ stripe) {
-        const auto boundary = stripe * kExpertStripe;
-        for (uint32_t length = 2; length <= 5; ++ length) {
-            ExpertStripeRotation rotation;
-            rotation.record(boundary - 1 + length, length);
-            assert(rotation.distance(stripe) == 0);
-            rotation.record(boundary + length, 1);
-            rotation.record(boundary + length + 1, 1);
-            const auto distance = stripe < 32 and length <= 4 ? length : 0u;
-            assert(rotation.distance(stripe) == distance);
-            for (uint32_t claim = boundary - 3; claim < boundary + 6; ++ claim) {
-                auto expected = claim;
-                if (claim == boundary - 1)
-                    expected += distance;
-                if (claim >= boundary and claim < boundary + distance)
-                    -- expected;
-                assert(rotated_claim(rotation, claim) == expected);
-            }
-        }
-        ExpertStripeRotation blocked;
-        blocked.record(boundary + 1, 2);
-        blocked.record(boundary + 3, 2);
-        assert(blocked.distance(stripe) == 0);
-        blocked.record(boundary + 4, 1);
-        assert(blocked.distance(stripe) == (stripe < 32 ? 4u : 0u));
-        ExpertStripeRotation aligned;
-        aligned.record(boundary + 1, 3);
-        aligned.record(boundary + 2, 1);
-        assert(aligned.distance(stripe) == 0);
-    }
-}
-
-template <uint32_t Columns>
-void check_extended_columns() {
-    for (uint32_t claims = 15; claims <= 42; ++ claims) {
-        std::array<uint32_t, 42> next{};
+template <uint32_t Columns, uint32_t Width, uint32_t Run>
+void check_stripe_mapping() {
+    for (uint32_t claims = 1; claims <= 3 * Width; ++ claims) {
+        std::array<uint32_t, 3 * Width> next{};
         for (uint32_t index = 0; index < claims * Columns; ++ index) {
-            const auto ticket = expert_claim<Columns>(index / Columns, index % Columns, 1, claims, true);
-            assert(ticket.claim < claims and ticket.column / Columns == 1);
+            const auto linear = index / Columns;
+            const auto ticket = stripe_claim<Columns, Width, Run>(linear, index % Columns, 1, claims);
+            const auto end = (linear / Width + 1u) * Width;
+            assert(ticket.claim < claims and ticket.claim / Width == linear / Width);
+            assert(ticket.claim_end == (end <= claims ? end : linear + 1u));
             assert(ticket.column == Columns + next.at(ticket.claim));
             ++ next[ticket.claim];
         }
@@ -422,47 +378,32 @@ void check_expert_queue() {
         assert(issued_first == claims * first and issued_second == claims * second);
     };
     for (uint32_t claims = 1; claims <= capacity; ++ claims) {
-        for (const bool extend : {false, true}) {
-            if (extend and claims < 15)
-                continue;
-            std::array<uint32_t, capacity> produced{}, consumed{};
-            ExpertStripeRotation rotation;
-            if (claims >= 30) {
-                const auto length = std::min(4u, claims - 28u);
-                rotation.record(27u + length, length);
-                rotation.record(28u + length, 1u);
+        std::array<uint32_t, capacity> produced{}, consumed{};
+        check_order(claims, [&](uint32_t index, ExpertQueueTicket task, uint32_t issued_first) {
+            const auto sparse = expert_queue_ticket<first, second>(index, claims, false);
+            assert(sparse.linear1 == (index < claims * first));
+            assert(sparse.index == (sparse.linear1 ? index : index - claims * first));
+            const auto columns = task.linear1 ? first : second;
+            const auto linear = task.index / columns, column = task.index % columns;
+            assert(linear < claims);
+            const auto ticket = task.linear1 ? expert_claim<first>(linear, column, 0, claims) :
+                                               expert_claim<second>(linear, column, 0, claims);
+            assert(ticket.column < columns and ticket.claim < claims);
+            if (not task.linear1) {
+                assert(issued_first >= ticket.claim_end * first);
+                assert(produced.at(ticket.claim) == first);
             }
-            check_order(claims, [&](uint32_t index, ExpertQueueTicket task, uint32_t issued_first) {
-                const auto sparse = expert_queue_ticket<first, second>(index, claims, false);
-                assert(sparse.linear1 == (index < claims * first));
-                assert(sparse.index == (sparse.linear1 ? index : index - claims * first));
-                const auto columns = task.linear1 ? first : second;
-                const auto linear = task.index / columns, column = task.index % columns;
-                assert(linear < claims);
-                const auto ticket = task.linear1 ? expert_claim<first>(linear, column, 0, claims, extend) :
-                                                   expert_claim<second>(linear, column, 0, claims, extend);
-                assert(ticket.column < columns and ticket.claim < claims);
-                if (extend and linear < 28) {
-                    const auto end = linear < 15 ? 15u : claims >= 28 ? 28u : linear + 1u;
-                    assert(ticket.claim_end == end);
-                }
-                const auto claim = rotated_claim(rotation, ticket.claim);
-                if (not task.linear1) {
-                    assert(issued_first >= ticket.claim_end * first);
-                    assert(produced.at(claim) == first);
-                }
-                auto& next = (task.linear1 ? produced : consumed).at(claim);
-                assert(next == ticket.column);
-                ++ next;
-            });
-            for (uint32_t claim = 0; claim < claims; ++ claim)
-                assert(produced[claim] == first and consumed[claim] == second);
-        }
+            auto& next = (task.linear1 ? produced : consumed).at(ticket.claim);
+            assert(next == ticket.column);
+            ++ next;
+        });
+        for (uint32_t claim = 0; claim < claims; ++ claim)
+            assert(produced[claim] == first and consumed[claim] == second);
     }
     for (const auto claims : {255u, 512u, 1023u, 65535u}) {
         check_order(claims, [&](uint32_t, ExpertQueueTicket task, uint32_t issued_first) {
             if (not task.linear1) {
-                const auto end = std::min(claims, task.index / second + kExpertStripe + 1u);
+                const auto end = std::min(claims, task.index / second + kExpertStripe);
                 assert(issued_first >= end * first);
             }
         });
@@ -473,12 +414,10 @@ template <uint32_t Domains>
 void check_expert_stripes() {
     constexpr uint32_t first_columns = 40 / Domains, second_columns = 28 / Domains;
     constexpr uint32_t experts = 64;
-    uint32_t rotations = 0;
     for (uint32_t total = 1; total <= experts; ++ total) {
         std::array<uint32_t, experts + 1> ends{};
         std::array<uint32_t, experts> counts{};
         uint32_t remaining = total;
-        ExpertStripeRotation rotation;
         constexpr std::array<uint32_t, 9> tails{1, 63, 65, 127, 129, 256, 320, 384, 512};
         constexpr std::array<uint32_t, 4> triples{193, 255, 321, 383};
         for (uint32_t index = 0; index < experts; ++ index) {
@@ -489,7 +428,6 @@ void check_expert_stripes() {
             else
                 counts[index] = claims == 0 ? 0 : (claims - 1) * 512 + tails[(index + total) % tails.size()];
             ends[index + 1] = ends[index] + expert_extent<256, 64>(counts[index]);
-            rotation.record(ends[index + 1] & 0xffffu, claims);
         }
         assert((ends.back() & 0xffffu) == total);
         std::array<uint32_t, experts> last_l1{};
@@ -499,13 +437,10 @@ void check_expert_stripes() {
             for (uint32_t domain = 0; domain < Domains; ++ domain) {
                 for (uint32_t ticket = 0; ticket < total * columns; ++ ticket) {
                     const auto linear = ticket / columns, column = ticket % columns;
-                    auto claim = linear1 ? expert_claim<first_columns>(linear, column, domain, total) :
-                                           expert_claim<second_columns>(linear, column, domain, total);
+                    const auto claim = linear1 ? expert_claim<first_columns>(linear, column, domain, total) :
+                                                 expert_claim<second_columns>(linear, column, domain, total);
                     assert(claim.claim < total and claim.column / columns == domain);
                     assert(claim.claim_end > linear and claim.claim_end <= total);
-                    const auto original = claim.claim;
-                    claim.claim = rotated_claim(rotation, original);
-                    rotations += uint32_t(claim.claim != original);
                     mark_once(seen.at(claim.claim * columns * Domains + claim.column));
                     uint32_t owner = 0;
                     while ((ends.at(owner + 1) & 0xffffu) <= claim.claim)
@@ -517,11 +452,11 @@ void check_expert_stripes() {
                     assert(tile.row / 2 + (ends[owner] & 0xffffu) == claim.claim);
                     assert(tile.pool == (ends[owner] >> 16) + plan.offset(tile.row) / 64);
                     if (linear / kExpertStripe == total / kExpertStripe) {
-                        assert(original == linear and claim.column == domain * columns + column);
+                        assert(claim.claim == linear and claim.column == domain * columns + column);
                         assert(claim.claim_end == linear + 1);
                     } else {
                         const auto run = linear < kExpertStripe ? 1u : 2u;
-                        assert(original % kExpertStripe == ticket / run % kExpertStripe);
+                        assert(claim.claim % kExpertStripe == ticket / run % kExpertStripe);
                         assert(claim.column % run == ticket % run);
                     }
                     if (linear1)
@@ -533,7 +468,6 @@ void check_expert_stripes() {
             check_all_seen(seen, total * columns * Domains);
         }
     }
-    assert(rotations > 0);
 }
 
 template <uint32_t StoreRows>
@@ -945,9 +879,9 @@ int main() {
     check_combine_rows();
     check_expert_scales();
     check_wide_tiles();
-    check_stripe_rotations();
-    check_extended_columns<3>();
-    check_extended_columns<20>();
+    check_stripe_mapping<3, 5, 2>();
+    check_stripe_mapping<20, 2, 1>();
+    check_stripe_mapping<28, kExpertStripe, 2>();
     check_expert_queue();
     check_expert_stripes<1>();
     check_expert_stripes<2>();
@@ -978,6 +912,12 @@ int main() {
     check_windows<9>({6, 12, 21, 28}, {6, 12, 20});
     check_windows<7>({6, 12, 18, 24, 28}, {6, 12, 15, 20});
     check_windows<5>({6, 12, 18, 24, 28}, {6, 12, 15, 20});
+    static_assert(supports_paired_tile(64, 9, 16, 16, false));
+    static_assert(supports_paired_tile(128, 7, 32, 32, false));
+    static_assert(supports_paired_tile(256, 5, 32, 16, true));
+    static_assert(not supports_paired_tile(256, 5, 32, 16, false));
+    static_assert(not supports_paired_tile(256, 5, 32, 32, true));
+    static_assert(not supports_paired_tile(128, 9, 32, 32, false));
     static_assert(paired_barrier_bytes(64) == 32 and paired_barrier_bytes(128) == 16);
     static_assert(paired_epilogue_stages(256) == 2 and paired_barrier_bytes(256) == 0);
 }

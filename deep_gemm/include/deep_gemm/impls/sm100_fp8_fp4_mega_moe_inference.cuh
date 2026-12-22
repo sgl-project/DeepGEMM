@@ -536,9 +536,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         BLOCK_K == 256 and kNumSFStagesPerLoad == 1 and L1_SHAPE_N / BLOCK_N > 64 and
         kRingCoversFullPool and kUseSimtPull and not kUseL1Lead and not kHasShared and kIsGated and
         kNumEpilogueWarpgroups == 2 and kNumDispatchThreads == 128 and kNumExpertsPerRank <= 64 and
-        STORE_BLOCK_M_L1 == (kExpertTiles ? 32 : BLOCK_M / 4) and STORE_BLOCK_M_L2 == (kExpertTiles ? 16 : STORE_BLOCK_M_L1) and
-        ((BLOCK_M == 64 and kNumStages == 9) or (BLOCK_M == 128 and kNumStages == 7) or
-         (kExpertTiles and kNumStages == kMegaMoEExpertStages))));
+        sched::supports_paired_tile(BLOCK_M, kNumStages, STORE_BLOCK_M_L1, STORE_BLOCK_M_L2, kExpertTiles)));
     constexpr uint32_t kNumEpilogueStages = kPairTasks ? sched::paired_epilogue_stages(BLOCK_M) : 2;
     constexpr uint32_t kNumTMAStoreStages = 2;
     // Prefetch so the TMEM stage is released earlier, keeping the epilogue off the critical path
