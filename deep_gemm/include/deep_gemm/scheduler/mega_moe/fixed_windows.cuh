@@ -103,14 +103,10 @@ struct FixedWindows {
     }
 
     CUTLASS_HOST_DEVICE static constexpr bool load_leading(bool linear1, uint32_t begin, bool replay, bool full) {
-        if constexpr (Depth == 5)
-            return full ? first_tile(linear1, begin, replay) : replay;
-        return not replay;
-    }
-
-    CUTLASS_HOST_DEVICE static constexpr bool first_tile(bool linear1, uint32_t begin, bool replay) {
-        const bool reverse = Depth == 5 and (linear1 ? begin == 6 or begin == 18 : begin == 0 or begin == 12);
-        return replay == reverse;
+        if constexpr (Depth != 5)
+            return not replay;
+        const bool reverse = linear1 ? begin == 6 or begin == 18 : begin == 0 or begin == 12;
+        return full ? replay == reverse : replay;
     }
 
     CUTLASS_HOST_DEVICE static constexpr uint32_t intermediate_swaps(bool linear1) {

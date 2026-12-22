@@ -9,6 +9,16 @@
 
 using namespace deep_gemm::sched;
 
+static void mark_once(bool& visited) {
+    assert(not visited);
+    visited = true;
+}
+
+static void check_all_seen(const auto& seen, uint32_t count) {
+    for (uint32_t index = 0; index < count; ++ index)
+        assert(seen[index]);
+}
+
 void check_prefixes() {
     for (uint32_t experts : {1u, 32u, 33u, 48u, 64u}) {
         for (uint32_t first = 0; first < experts; ++ first) {
@@ -56,15 +66,11 @@ void check_stripes() {
                     assert(tile.column == peer.column and tile.claim_end == peer.claim_end);
                     assert((tile.row / 2 ^ 1u) == peer.row / 2);
                 }
-                for (auto row = tile.row & ~1u; row <= tile.row; ++ row) {
-                    auto& visited = seen[row * LocalN + tile.column % LocalN];
-                    assert(not visited);
-                    visited = true;
-                }
+                for (auto row = tile.row & ~1u; row <= tile.row; ++ row)
+                    mark_once(seen[row * LocalN + tile.column % LocalN]);
             }
         }
-        for (uint32_t index = 0; index < rows * LocalN; ++ index)
-            assert(seen[index]);
+        check_all_seen(seen, rows * LocalN);
     }
 }
 
@@ -119,24 +125,40 @@ void check_vertical() {
 
 using WindowEnds = std::array<uint32_t, 9>;
 
+template <uint32_t Modes, uint32_t Steps>
+void for_each_sequence(auto check) {
+    uint32_t count = 1;
+    for (uint32_t step = 0; step < Steps; ++ step)
+        count *= Modes;
+    for (uint32_t index = 0; index < count; ++ index) {
+        auto remaining = index;
+        std::array<uint32_t, Steps> sequence{};
+        for (auto& mode : sequence) {
+            mode = remaining % Modes;
+            remaining /= Modes;
+        }
+        check(sequence);
+    }
+}
+
 template <uint32_t Depth>
 void check_windows(WindowEnds linear1_ends, WindowEnds linear2_ends) {
     constexpr auto weights = FixedWindows<Depth>::kWeightStages;
     constexpr bool split = weights != Depth;
     for (uint32_t seed = 0; seed < (split ? weights * Depth : Depth); ++ seed) {
-        for (uint32_t sequence = 0; sequence < 4096; ++ sequence) {
+        for_each_sequence<4, 6>([&](const auto& sequence) {
             FixedWindows<Depth> windows;
             std::array<uint32_t, Depth> generations{};
             std::array<uint32_t, weights> resident{}, last_read{};
-            uint32_t base = seed + Depth * (sequence & 1u);
+            uint32_t base = seed + Depth * (sequence.front() & 1u);
             uint32_t position = base;
             for (uint32_t prefix = 0; prefix < base; ++ prefix) {
                 ++ generations[prefix % Depth];
                 windows.advance();
             }
-            for (uint32_t step = 0; step < 6; ++ step) {
-                const bool paired = (sequence >> (2 * step)) & 1u;
-                const bool linear1 = (sequence >> (2 * step + 1)) & 1u;
+            for (const auto mode : sequence) {
+                const bool paired = mode & 1u;
+                const bool linear1 = mode & 2u;
                 const auto blocks = linear1 ? 28u : 20u;
                 const auto& ends = linear1 ? linear1_ends : linear2_ends;
                 uint32_t progress[2] = {}, completed[2] = {}, window = 0;
@@ -181,7 +203,7 @@ void check_windows(WindowEnds linear1_ends, WindowEnds linear2_ends) {
                 const auto slot = (split ? position : base) % Depth;
                 assert(windows.slot == slot and windows.phase == (generations[slot] & 1u));
             }
-        }
+        });
     }
 }
 
@@ -225,8 +247,7 @@ void check_expert_scales() {
                             for (uint32_t chunk = 0; chunk < 4; ++ chunk) {
                                 const auto index = layout.offset(page, first + row, word + chunk);
                                 assert(index == begin + chunk * 128u + row % 32u * 4u + row / 32u);
-                                assert(not seen.at(index - begin));
-                                seen[index - begin] = true;
+                                mark_once(seen.at(index - begin));
                             }
                         }
                     }
@@ -308,17 +329,14 @@ void check_wide_tiles() {
                     assert(width <= 128u or (width == 256u and task.valid_m == 256u));
                     assert(task.pool_block_idx == pool + offsets[row] / 64u);
                     assert(task.n_cluster_idx == tile.column and task.num_m_blocks == rows);
-                    auto& visited = seen.at(row * columns + tile.column % columns);
-                    assert(not visited);
-                    visited = true;
+                    mark_once(seen.at(row * columns + tile.column % columns));
                     if (linear1)
                         last_l1[row] = ticket + 1;
                     else
                         assert(last_l1[row] and last_l1[row] <= (tile.claim_end - base) * 20);
                 }
             }
-            for (uint32_t index = 0; index < rows * columns; ++ index)
-                assert(seen[index]);
+            check_all_seen(seen, rows * columns);
         }
     }
 }
@@ -392,6 +410,17 @@ void check_expert_queue() {
     static_assert(expert_queue_ticket<first, second>(1776, 54, true).index == 1744);
     static_assert(expert_queue_ticket<first, second>(2159, 54, false).linear1);
     static_assert(not expert_queue_ticket<first, second>(2160, 54, false).linear1);
+    const auto check_order = [](uint32_t claims, auto check_ticket) {
+        uint32_t issued_first = 0, issued_second = 0;
+        for (uint32_t index = 0; index < claims * (first + second); ++ index) {
+            const auto task = expert_queue_ticket<first, second>(index, claims, true);
+            auto& issued = task.linear1 ? issued_first : issued_second;
+            assert(task.index == issued);
+            check_ticket(index, task, issued_first);
+            ++ issued;
+        }
+        assert(issued_first == claims * first and issued_second == claims * second);
+    };
     for (uint32_t claims = 1; claims <= capacity; ++ claims) {
         for (const bool extend : {false, true}) {
             if (extend and claims < 15)
@@ -403,57 +432,40 @@ void check_expert_queue() {
                 rotation.record(27u + length, length);
                 rotation.record(28u + length, 1u);
             }
-            uint32_t issued_first = 0, issued_second = 0;
-            for (uint32_t index = 0; index < claims * (first + second); ++ index) {
+            check_order(claims, [&](uint32_t index, ExpertQueueTicket task, uint32_t issued_first) {
                 const auto sparse = expert_queue_ticket<first, second>(index, claims, false);
                 assert(sparse.linear1 == (index < claims * first));
                 assert(sparse.index == (sparse.linear1 ? index : index - claims * first));
-                const auto task = expert_queue_ticket<first, second>(index, claims, true);
                 const auto columns = task.linear1 ? first : second;
                 const auto linear = task.index / columns, column = task.index % columns;
                 assert(linear < claims);
-                auto ticket = task.linear1 ? expert_claim<first>(linear, column, 0, claims, extend) :
-                                             expert_claim<second>(linear, column, 0, claims, extend);
+                const auto ticket = task.linear1 ? expert_claim<first>(linear, column, 0, claims, extend) :
+                                                   expert_claim<second>(linear, column, 0, claims, extend);
                 assert(ticket.column < columns and ticket.claim < claims);
                 if (extend and linear < 28) {
                     const auto end = linear < 15 ? 15u : claims >= 28 ? 28u : linear + 1u;
                     assert(ticket.claim_end == end);
                 }
-                ticket.claim = rotated_claim(rotation, ticket.claim);
-                if (task.linear1) {
-                    assert(task.index == issued_first);
-                    ++ issued_first;
-                    assert(produced.at(ticket.claim) == ticket.column);
-                    ++ produced[ticket.claim];
-                } else {
-                    assert(task.index == issued_second);
-                    ++ issued_second;
+                const auto claim = rotated_claim(rotation, ticket.claim);
+                if (not task.linear1) {
                     assert(issued_first >= ticket.claim_end * first);
-                    assert(produced.at(ticket.claim) == first);
-                    assert(consumed.at(ticket.claim) == ticket.column);
-                    ++ consumed[ticket.claim];
+                    assert(produced.at(claim) == first);
                 }
-            }
-            assert(issued_first == claims * first and issued_second == claims * second);
+                auto& next = (task.linear1 ? produced : consumed).at(claim);
+                assert(next == ticket.column);
+                ++ next;
+            });
             for (uint32_t claim = 0; claim < claims; ++ claim)
                 assert(produced[claim] == first and consumed[claim] == second);
         }
     }
     for (const auto claims : {255u, 512u, 1023u, 65535u}) {
-        uint32_t issued_first = 0, issued_second = 0;
-        for (uint32_t index = 0; index < claims * (first + second); ++ index) {
-            const auto task = expert_queue_ticket<first, second>(index, claims, true);
-            if (task.linear1) {
-                assert(task.index == issued_first);
-                ++ issued_first;
-            } else {
-                assert(task.index == issued_second);
+        check_order(claims, [&](uint32_t, ExpertQueueTicket task, uint32_t issued_first) {
+            if (not task.linear1) {
                 const auto end = std::min(claims, task.index / second + kExpertStripe + 1u);
                 assert(issued_first >= end * first);
-                ++ issued_second;
             }
-        }
-        assert(issued_first == claims * first and issued_second == claims * second);
+        });
     }
 }
 
@@ -494,9 +506,7 @@ void check_expert_stripes() {
                     const auto original = claim.claim;
                     claim.claim = rotated_claim(rotation, original);
                     rotations += uint32_t(claim.claim != original);
-                    auto& visited = seen.at(claim.claim * columns * Domains + claim.column);
-                    assert(not visited);
-                    visited = true;
+                    mark_once(seen.at(claim.claim * columns * Domains + claim.column));
                     uint32_t owner = 0;
                     while ((ends.at(owner + 1) & 0xffffu) <= claim.claim)
                         ++ owner;
@@ -520,8 +530,7 @@ void check_expert_stripes() {
                         assert(last_l1[claim.claim] <= tile.claim_end * first_columns);
                 }
             }
-            for (uint32_t index = 0; index < total * columns * Domains; ++ index)
-                assert(seen[index]);
+            check_all_seen(seen, total * columns * Domains);
         }
     }
     assert(rotations > 0);
@@ -566,17 +575,8 @@ void check_writeback_rows() {
                     for (uint32_t block = 0; block < blocks; ++ block) {
                         const auto base = ExpertPlan::store_row(block, width, start, group, bank, handoff);
                         assert(base < rows and base % width == 0);
-                        for (uint32_t atom = 0; atom < 2; ++ atom) {
-                            for (uint32_t warp = 0; warp < 4; ++ warp) {
-                                for (uint32_t half = 0; half < 2; ++ half) {
-                                    const auto row = base + atom * 8 + warp * 2 + half;
-                                    if (row < rows) {
-                                        assert(not written.at(row));
-                                        written[row] = true;
-                                    }
-                                }
-                            }
-                        }
+                        for (uint32_t row = base; row < std::min(base + width, rows); ++ row)
+                            mark_once(written.at(row));
                     }
                 }
                 assert(std::count(written.begin(), written.end(), true) == rows);
@@ -592,33 +592,29 @@ void check_depth_transitions() {
         uint32_t rows, first_rows;
         bool paired;
     };
+    struct LoadedStage {
+        uint32_t slot, phase, weight;
+    };
     constexpr std::array<Shape, 9> shapes{{
         {256, 256, false}, {256, 256, true}, {128, 128, false}, {128, 128, true},
         {64, 64, false}, {64, 64, true}, {256, 64, true}, {256, 128, true}, {128, 16, true}
     }};
-    constexpr uint32_t modes = 2 * shapes.size();
-    for (uint32_t sequence = 0; sequence < modes * modes * modes * modes; ++ sequence) {
+    for_each_sequence<2 * shapes.size(), 4>([&](const auto& sequence) {
         Windows windows, activations, weights;
         std::array<uint32_t, Windows::kMaxStages> generations{}, resident{};
         std::array<uint32_t, Windows::kMaxStages> last_weight{};
-        auto remaining = sequence;
         uint32_t depth = 5, weight_depth = 6, position = 0, weight_base = 0;
-        for (uint32_t step = 0; step < 4; ++ step) {
-            const auto mode = remaining % modes;
-            remaining /= modes;
+        for (const auto mode : sequence) {
             const auto [rows, first_rows, paired] = shapes[mode / 2];
             const bool extra = rows == 256 and first_rows <= 64;
             const auto next = rows == 256 ? 5u : rows == 128 ? 7u : 9u;
             const bool linear1 = mode & 1u;
-            const auto previous = windows;
-            const auto previous_generations = generations;
-            const auto previous_weights = last_weight;
+            const auto blocks = linear1 ? 28u : 20u;
             const auto active = next == depth ? 0u : (1u << depth) - 1u;
-            constexpr auto max_blocks = 2 * (7168 / 256);
-            std::array<uint32_t, max_blocks> slots{}, phases{}, weight_slots{};
+            std::array<LoadedStage, 2 * (7168 / 256)> loaded{};
             const auto check_loader = [&](Windows& loader, bool load_weights) {
                 auto live = active;
-                auto cycles = previous_generations;
+                auto cycles = generations;
                 uint32_t waited = Windows::kMaxStages;
                 const auto wait = [&](uint32_t stage, uint32_t phase) {
                     assert(stage == loader.slot or (stage < depth and (live & (1u << stage))));
@@ -642,12 +638,12 @@ void check_depth_transitions() {
                         ++ cycles[waited];
                         waited = Windows::kMaxStages;
                         ++ cursor;
+                        auto& stage = loaded.at(issued);
                         if (load_weights) {
-                            assert(slots.at(issued) == loader.slot and phases.at(issued) == loader.phase);
-                            weight_slots.at(issued) = loader.weight_slot();
+                            assert(stage.slot == loader.slot and stage.phase == loader.phase);
+                            stage.weight = loader.weight_slot();
                         } else {
-                            slots.at(issued) = loader.slot;
-                            phases.at(issued) = loader.phase;
+                            stage = {loader.slot, loader.phase, 0};
                         }
                         ++ issued;
                         assert((live & (1u << loader.slot)) == 0);
@@ -660,7 +656,7 @@ void check_depth_transitions() {
                         const auto scale = load_weights or first_rows <= 128 ? 2u : 4u;
                         const auto start = load_weights ? 36u + loader.weight_slot() * 16u : loader.slot * (rows / 16u);
                         const auto sf_start = load_weights ? 18u + loader.weight_slot() * 2u : loader.slot * (rows == 256 ? 4u : 2u);
-                        const auto old_bytes = 16u >> previous.shift, old_scale = previous.shift ? 2u : 4u;
+                        const auto old_bytes = 16u >> windows.shift, old_scale = windows.shift ? 2u : 4u;
                         expected_live &= ~(1u << loader.slot);
                         for (uint32_t old = 0; old < depth; ++ old) {
                             if (overlaps(start, bytes, old * old_bytes, old_bytes) or
@@ -669,27 +665,27 @@ void check_depth_transitions() {
                             if (not (live & (1u << old)))
                                 continue;
                             assert(expected_live & (1u << old));
-                            assert(not overlaps(start, bytes, 36u + previous_weights[old] * 16u, 16u));
-                            assert(not overlaps(sf_start, scale, 18u + previous_weights[old] * 2u, 2u));
+                            assert(not overlaps(start, bytes, 36u + last_weight[old] * 16u, 16u));
+                            assert(not overlaps(sf_start, scale, 18u + last_weight[old] * 2u, 2u));
                         }
                         if (not load_weights)
                             assert(live == expected_live);
                     }, wait);
                     assert(cursor == end and live == 0);
                 }, extra);
-                assert(issued == (linear1 ? 28u : 20u) * (1u + uint32_t(paired)));
+                assert(issued == blocks * (1u + uint32_t(paired)));
             };
             check_loader(activations, false);
             check_loader(weights, true);
-            windows.prepare(rows, [](uint32_t, uint32_t) {});
             if (next != depth) {
                 position = 0;
                 depth = next;
                 weight_depth = std::max(6u, depth);
-                const auto prior = previous.weight_slot();
+                const auto prior = windows.weight_slot();
                 const auto first = prior >= 3u and prior <= 7u ? prior : 3u;
                 weight_base = first + weight_depth - Windows::kMaxStages;
             }
+            windows.prepare(rows, [](uint32_t, uint32_t) {});
             assert(windows.act_depth() == depth and windows.weight_depth() == weight_depth);
             assert(depth * (rows / 16u) + weight_depth * 16u <= 180u);
             assert(depth * (rows == 256 ? 4u : 2u) + weight_depth * 2u <= 36u);
@@ -712,8 +708,9 @@ void check_depth_transitions() {
                     assert(windows.slot == slot and windows.phase == (generations.at(slot) & 1u));
                     assert(windows.weight == weight);
                     assert(windows.weight_slot() == weight + Windows::kMaxStages - weight_depth);
-                    assert(slots.at(consumed) == slot and phases.at(consumed) == windows.phase);
-                    assert(weight_slots.at(consumed) == windows.weight_slot());
+                    const auto& stage = loaded.at(consumed);
+                    assert(stage.slot == slot and stage.phase == windows.phase);
+                    assert(stage.weight == windows.weight_slot());
                     retired = std::max(retired, release.at(slot));
                     if (not replay)
                         assert(last_read.at(weight) <= retired);
@@ -729,17 +726,17 @@ void check_depth_transitions() {
                 assert(position < depth);
             }, extra);
             assert(extra_uses == (extra ? (linear1 ? 4u : 2u) : 0u));
-            assert(progress[0] == (linear1 ? 28u : 20u));
+            assert(progress[0] == blocks);
             assert(progress[1] == (paired ? progress[0] : 0u));
             for (const auto& loader : {activations, weights}) {
                 assert(loader.slot == windows.slot and loader.phase == windows.phase);
                 assert(loader.weight_slot() == windows.weight_slot());
             }
-            weight_base += linear1 ? 28u : 20u;
+            weight_base += blocks;
             for (const auto pending : resident)
                 assert(pending == 0);
         }
-    }
+    });
 }
 
 void check_tail_first() {
@@ -783,7 +780,6 @@ void check_tail_first() {
 }
 
 void check_expert_scale_slots() {
-    constexpr uint32_t modes = 14;
     static_assert(ExpertScaleSlots::k64(18, 3) == 3);
     static_assert(ExpertScaleSlots::k64(19, 3) == 4);
     static_assert(ExpertScaleSlots::k64(27, 3) == 4);
@@ -794,16 +790,13 @@ void check_expert_scale_slots() {
             for (uint32_t slot = 0; slot < stores; ++ slot) {
                 const auto base = 432u + slot * 12u * chunks;
                 for (uint32_t chunk = 0; chunk < chunks; ++ chunk) {
-                    const auto activation = base + chunk * (rows > 128 ? 8u : 4u);
+                    const auto act_columns = rows > 128 ? 8u : 4u;
+                    const auto activation = base + chunk * act_columns;
                     const auto weight = base + chunks * 8u + chunk * 4u;
-                    for (uint32_t column = 0; column < (rows > 128 ? 8u : 4u); ++ column) {
-                        assert(not written.at(activation + column));
-                        written[activation + column] = true;
-                    }
-                    for (uint32_t column = 0; column < 4; ++ column) {
-                        assert(not written.at(weight + column));
-                        written[weight + column] = true;
-                    }
+                    for (uint32_t column = 0; column < act_columns; ++ column)
+                        mark_once(written.at(activation + column));
+                    for (uint32_t column = 0; column < 4; ++ column)
+                        mark_once(written.at(weight + column));
                 }
             }
             assert(std::count(written.begin(), written.end(), true) == (rows > 128 ? 72 : 48));
@@ -811,17 +804,15 @@ void check_expert_scale_slots() {
             assert(std::none_of(written.begin() + 504, written.end(), [](bool used) { return used; }));
         }
     }
-    for (uint32_t sequence = 0; sequence < modes * modes * modes; ++ sequence) {
+    for_each_sequence<14, 3>([](const auto& sequence) {
         FixedWindows<5> windows;
-        uint32_t previous = 0, remaining = sequence;
+        uint32_t previous = 0;
         const auto issue = [&](uint32_t mask) {
             assert(mask != 0 and mask < (1u << 6));
             assert((mask & previous) == 0);
             previous = mask;
         };
-        for (uint32_t task = 0; task < 3; ++ task) {
-            const auto mode = remaining % modes;
-            remaining /= modes;
+        for (const auto mode : sequence) {
             const bool linear1 = mode & 1u, extra = mode >= 12;
             const bool paired = extra or (mode & 2u);
             const auto rows = extra ? 256u : 256u >> (mode / 4);
@@ -855,7 +846,7 @@ void check_expert_scale_slots() {
             assert(processed[0] == (linear1 ? 7168u : 5120u));
             assert(processed[1] == (paired ? processed[0] : 0u));
         }
-    }
+    });
 }
 
 void check_overlap_handoff() {
@@ -875,8 +866,7 @@ void check_overlap_handoff() {
                         const auto column = bank * gap + row + lane;
                         if (step >= handoff)
                             assert(column < gap or column >= tile);
-                        assert(not read.at(row + lane));
-                        read[row + lane] = true;
+                        mark_once(read.at(row + lane));
                     }
                 }
                 if (step + 1 == handoff)
@@ -889,16 +879,13 @@ void check_overlap_handoff() {
 }
 
 void check_empty_phases() {
-    constexpr uint32_t modes = 6;
-    for (uint32_t sequence = 0; sequence < modes * modes * modes * modes * modes; ++ sequence) {
+    for_each_sequence<6, 5>([](const auto& sequence) {
         FixedWindows<5> windows;
         std::array<bool, 2> pending{};
         std::array<uint32_t, 2> phase{};
         bool previous_wide = false;
-        uint32_t cursor = 0, remaining = sequence;
-        for (uint32_t task = 0; task < 5; ++ task) {
-            const auto mode = remaining % modes;
-            remaining /= modes;
+        uint32_t cursor = 0;
+        for (const auto mode : sequence) {
             const bool paired = mode >= 2, compact = mode == 2 or mode == 3;
             const bool linear1 = mode != 5;
             windows.prepare(mode == 0 or mode == 2 ? 128 : 256, [](uint32_t, uint32_t) {});
@@ -926,7 +913,7 @@ void check_empty_phases() {
                 cursor += compact ? 2u * uint32_t(replay and final_window) : uint32_t(publish);
             });
         }
-    }
+    });
 }
 
 void check_accumulator_switches() {

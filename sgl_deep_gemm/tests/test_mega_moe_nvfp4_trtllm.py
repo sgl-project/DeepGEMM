@@ -125,23 +125,24 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     x_packed, x_sf = per_token_cast_to_nvfp4(x, gran_k=GRAN_K, use_packed_ue4m3=True)
     scores = torch.randn((num_tokens, num_global_experts), dtype=torch.float, device='cuda')
     hot_counts = []
-    if args.check_pairs and num_tokens >= 512 and num_experts >= 4 and 4 <= num_topk <= num_global_experts - 4:
+    max_hot_experts = min(num_experts, num_global_experts - num_topk)
+    if args.check_pairs and num_tokens >= 512 and num_topk >= 4 and max_hot_experts >= 4:
         hot_counts = [512, 256, 193, 255] if num_tokens < 1024 else [1024, 512, 193, 255]
-        if num_tokens == 3072 and num_experts >= 28 and num_global_experts >= num_topk + 28:
+        if num_tokens == 3072 and max_hot_experts >= 28:
             hot_counts = [8] * 8 + [3061, 1277] + [448] * 17 + [270]
-        elif num_tokens == 736 and num_experts >= 15 and num_global_experts >= num_topk + 15:
+        elif num_tokens == 736 and max_hot_experts >= 15:
             hot_counts = [192] * 13 + [321, 127]
-        elif num_tokens in (928, 944) and num_experts >= 28 and num_global_experts >= num_topk + 28:
+        elif num_tokens in (928, 944) and max_hot_experts >= 28:
             hot_counts = [128] * 25 + [193, 193, 126] if num_tokens == 928 else [192] * 13 + [321, 127] + [64] * 13
-        elif num_tokens >= 1120 and num_experts >= 14 and num_global_experts >= num_topk + 14:
+        elif num_tokens >= 1120 and max_hot_experts >= 14:
             hot_counts = [1025, 512, 193, 255, 65, 127, 320, 448, 511, 513, 64, 64, 128, 255]
-            if num_tokens >= 1152 and num_experts >= 15 and num_global_experts >= num_topk + 15:
+            if num_tokens >= 1152 and max_hot_experts >= 15:
                 hot_counts.append(128)
-        elif num_tokens >= 1024 and num_experts >= 10 and num_global_experts >= num_topk + 10:
+        elif num_tokens >= 1024 and max_hot_experts >= 10:
             hot_counts.extend([65, 127, 320, 448, 511, 513])
-        elif num_tokens < 1024 and num_experts >= 6 and num_global_experts >= num_topk + 6:
+        elif num_tokens < 1024 and max_hot_experts >= 6:
             hot_counts.extend([321, 383])
-            if num_tokens >= 704 and num_experts >= 9 and num_global_experts >= num_topk + 9:
+            if num_tokens >= 704 and max_hot_experts >= 9:
                 hot_counts.extend([257, 288, 319])
         assert sum(hot_counts) <= num_tokens * num_topk
         scores[:, :len(hot_counts)] = -torch.inf
@@ -242,11 +243,14 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             blocks = (counts + block_m - 1) // block_m
             assert (blocks >= 2).any() and (blocks % 2 == 1).any(), 'need both shared weights and unpaired tails'
 
+        def check_bitwise(weights, layout, repeats=5):
+            for _ in range(repeats):
+                result = run(weights, layout)
+                assert torch.equal(result.view(torch.int16), y_trt.view(torch.int16)), layout
+
         single_sources = jit_sources(cache.name)
         os.environ['DG_MEGA_MOE_PAIR_TASKS'] = '1'
-        for _ in range(5):
-            paired = run(arms['trtllm'], 'trtllm')
-            assert torch.equal(paired.view(torch.int16), y_trt.view(torch.int16))
+        check_bitwise(arms['trtllm'], 'trtllm')
         new_sources = jit_sources(cache.name) - single_sources
         if supports_fixed_pairs:
             assert len(new_sources) == 1, 'expected a new paired JIT specialization'
@@ -260,9 +264,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         if not os.getenv('DG_MEGA_MOE_TILES'):
             previous = jit_sources(cache.name)
             os.environ['DG_MEGA_MOE_EXPERT_TILES'] = '1'
-            for _ in range(5):
-                expert_output = run(arms['trtllm'], 'trtllm')
-                assert torch.equal(expert_output.view(torch.int16), y_trt.view(torch.int16))
+            check_bitwise(arms['trtllm'], 'trtllm')
             os.environ['DG_MEGA_MOE_EXPERT_TILES'] = '0'
             check_expert_specialization(jit_sources(cache.name) - previous)
             check_pack_bits(arms['trtllm'][0])
@@ -272,24 +274,22 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             for (data, factors), (expected, expected_factors) in zip(direct, tiled):
                 assert data.is_contiguous() and torch.equal(data, expected)
                 assert factors.is_contiguous() and torch.equal(factors, expected_factors)
-            for pair, source in ((canonical[0], 'trtllm'), (arms['trtllm'][1], 'canonical'), (canonical[1], 'unknown')):
+
+            def reject_pack(pair, message, **kwargs):
                 try:
-                    deep_gemm.tile_trtllm_nvfp4(pair, source_layout=source)
+                    deep_gemm.tile_trtllm_nvfp4(pair, **kwargs)
                 except ValueError:
-                    pass
-                else:
-                    raise AssertionError(f'accepted invalid source for {source}')
+                    return
+                raise AssertionError(message)
+
+            for pair, source in ((canonical[0], 'trtllm'), (arms['trtllm'][1], 'canonical'), (canonical[1], 'unknown')):
+                reject_pack(pair, f'accepted invalid source for {source}', source_layout=source)
             for (blocked, scales), (plain, original_scales) in zip(tiled, arms['trtllm']):
                 assert scales is original_scales and blocked.is_contiguous()
                 assert blocked.shape == (num_experts, plain.size(1) // 256, plain.size(2) // 128, 256, 128)
                 assert torch.equal(blocked.transpose(2, 3).reshape_as(plain), plain)
                 for invalid in ((blocked, scales), (plain, scales[..., :-1]), (plain.view(torch.uint8), scales)):
-                    try:
-                        deep_gemm.tile_trtllm_nvfp4(invalid)
-                    except ValueError:
-                        pass
-                    else:
-                        raise AssertionError('accepted invalid input for TRT-LLM packing')
+                    reject_pack(invalid, 'accepted invalid input for TRT-LLM packing')
 
             def reject_layout(weights, layout='trtllm_tile256'):
                 try:
@@ -311,14 +311,11 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             reject_layout(tiled)
             os.environ.pop('DG_MEGA_MOE_TILES')
             assert jit_sources(cache.name) == previous
-            for _ in range(5):
-                result = run(tiled, 'trtllm_tile256')
-                assert torch.equal(result.view(torch.int16), y_trt.view(torch.int16))
+            check_bitwise(tiled, 'trtllm_tile256')
             added = jit_sources(cache.name) - previous
             check_expert_specialization(added)
             assert 'RowShuffledTile256' in next(iter(added))
-            result = run(direct, 'trtllm_tile256')
-            assert torch.equal(result.view(torch.int16), y_trt.view(torch.int16))
+            check_bitwise(direct, 'trtllm_tile256', repeats=1)
             assert jit_sources(cache.name) - previous == added
             del direct
             os.environ['DG_MEGA_MOE_EXPERT_TILES'] = '0'

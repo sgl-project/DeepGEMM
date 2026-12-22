@@ -190,31 +190,24 @@ struct PairedClaim {
     uint32_t claim, column, claim_end;
 };
 
-template <uint32_t LocalN>
-CUTLASS_HOST_DEVICE constexpr PairedClaim paired_claim(uint32_t start, uint32_t claims, uint32_t linear,
-                                                        uint32_t column, uint32_t domain) {
-    const uint32_t base = start & 0xffffu;
-    uint32_t claim = linear - base;
-    uint32_t claim_end = linear + 1u;
-    if ((claim | 1u) < claims) {
-        const auto ticket = (claim & 1u) * LocalN + column;
-        claim_end = base + (claim | 1u) + 1u;
-        claim = (claim & ~1u) + (ticket & 1u);
-        column = ticket >> 1;
-    }
-    return {claim, domain * LocalN + column, claim_end};
-}
-
 struct PairedTile {
     uint32_t row, column, pool, claim_end;
 };
 
 template <uint32_t LocalN>
 CUTLASS_HOST_DEVICE constexpr PairedTile paired_tile(uint32_t start, uint32_t rows, uint32_t linear,
-                                                      uint32_t column, uint32_t domain) {
-    const auto ticket = paired_claim<LocalN>(start, vertical_claims(rows), linear, column, domain);
-    const auto row = vertical_row(ticket.claim, rows);
-    return {row, ticket.column, (start >> 16) + row, ticket.claim_end};
+                                                    uint32_t column, uint32_t domain) {
+    const uint32_t base = start & 0xffffu;
+    uint32_t claim = linear - base;
+    uint32_t claim_end = linear + 1u;
+    if ((claim | 1u) < vertical_claims(rows)) {
+        const auto ticket = (claim & 1u) * LocalN + column;
+        claim_end = base + (claim | 1u) + 1u;
+        claim = (claim & ~1u) + (ticket & 1u);
+        column = ticket >> 1;
+    }
+    const auto row = vertical_row(claim, rows);
+    return {row, domain * LocalN + column, (start >> 16) + row, claim_end};
 }
 
 static constexpr uint32_t kExpertStripe = 14;
@@ -874,35 +867,30 @@ struct MegaMoEScheduler {
                                            uint32_t* out_chunk_end_block = nullptr) const {
         constexpr uint32_t kNumLocalClusters = kNumClusters / kNumLocalityDomains;
         if constexpr (kPairTasks) {
-            auto ticket = expert_claim<kNumLocalClusters>(linear_m_block, local_n_cluster_idx, domain_idx, num_total_m_blocks, extend_first);
+            PairedClaim ticket{linear_m_block, local_n_cluster_idx, linear_m_block + 1u};
             if constexpr (kWide) {
+                ticket = expert_claim<kNumLocalClusters>(linear_m_block, local_n_cluster_idx, domain_idx, num_total_m_blocks, extend_first);
                 const auto stripe = ExpertStripeRotation::stripe_for(ticket.claim);
                 const auto distance = ptx::exchange(stripe_distance, stripe & 31u);
                 ticket.claim = ExpertStripeRotation::remap(ticket.claim, stripe < 32u ? distance : 0u);
             }
-            const auto claim = kWide ? ticket.claim : linear_m_block;
-            const auto part = uint32_t(kNumExpertsPerLane == 2 and claim >= paired_split);
+            const auto part = uint32_t(kNumExpertsPerLane == 2 and ticket.claim >= paired_split);
             const auto end = paired_ends[part];
-            const auto mask = __ballot_sync(0xffffffffu, claim < (end & 0xffffu));
+            const auto mask = __ballot_sync(0xffffffffu, ticket.claim < (end & 0xffffu));
             const uint32_t owner = __ffs(mask) - 1;
             const auto tokens = ptx::exchange(stored_num_tokens_per_expert[part], owner);
             const auto expert = ptx::exchange(stored_expert_id[part], owner);
             const auto start = ptx::exchange(end, owner) - expert_extent<BLOCK_M, kPageM>(tokens);
-            if constexpr (kWide) {
-                const ExpertPlan plan{tokens};
-                const auto tile = expert_tile(start, plan, ticket);
-                if (out_chunk_end_block != nullptr)
-                    *out_chunk_end_block = tile.claim_end;
-                const auto valid_m = plan.offset(tile.row + 1u) - plan.offset(tile.row);
-                return task_info_t(block_phase, expert, tile.row, tile.column, tile.pool, valid_m, shape_n, shape_k,
-                                   plan.rows(), plan.leading_rows(tile.row));
-            }
-            const auto rows = math::ceil_div(tokens, BLOCK_M);
-            const auto tile = paired_tile<kNumLocalClusters>(start, rows, linear_m_block, local_n_cluster_idx, domain_idx);
+            const ExpertPlan plan{tokens};
+            const auto rows = kWide ? plan.rows() : math::ceil_div(tokens, BLOCK_M);
+            const auto tile = kWide ? expert_tile(start, plan, ticket) :
+                paired_tile<kNumLocalClusters>(start, rows, ticket.claim, ticket.column, domain_idx);
             if (out_chunk_end_block != nullptr)
                 *out_chunk_end_block = tile.claim_end;
-            return task_info_t(block_phase, expert, tile.row, tile.column, tile.pool,
-                               cute::min(tokens - tile.row * BLOCK_M, BLOCK_M), shape_n, shape_k, rows);
+            const auto valid_m = kWide ? plan.offset(tile.row + 1u) - plan.offset(tile.row) :
+                cute::min(tokens - tile.row * BLOCK_M, BLOCK_M);
+            return task_info_t(block_phase, expert, tile.row, tile.column, tile.pool, valid_m, shape_n, shape_k,
+                               rows, kWide ? plan.leading_rows(tile.row) : 0u);
         }
         const uint32_t lane_idx = ptx::get_lane_idx();
         const uint32_t base_n_cluster = domain_idx * kNumLocalClusters + local_n_cluster_idx;

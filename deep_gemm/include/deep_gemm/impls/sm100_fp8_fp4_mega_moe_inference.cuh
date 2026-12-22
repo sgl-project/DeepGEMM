@@ -2003,6 +2003,32 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     __syncwarp();
                 };
 
+                struct ScaleSlot {
+                    uint32_t act, weight;
+                };
+                const uint32_t sfa_chunk_stride = row_bound > 128u ? 8u : 4u;
+                const auto utccp_sf_chunk = [&](uint32_t act_stage, uint32_t weight_stage_idx, uint32_t chunk,
+                                                ScaleSlot slot, uint32_t chunk_in_slot = 0) {
+                    using Copy = cute::SM100_UTCCP_4x32dp128bit_2cta;
+                    const auto sfa_dst = slot.act + chunk_in_slot * sfa_chunk_stride;
+                    const auto sfb_dst = slot.weight + chunk_in_slot * 4u;
+                    #pragma unroll
+                    for (uint32_t group = 0; group < SF_BLOCK_M / kNumUTCCPAlignedElems; ++ group) {
+                        if (group == 0u or group * kNumUTCCPAlignedElems < (kExpertTiles ? row_bound : task_info.valid_m)) {
+                            sf_desc.lo = sfa_lo(act_stage, sfa_word_offset(chunk, group));
+                            if (issue_lane()) Copy::copy(sf_desc, sfa_dst + group * 4u);
+                        }
+                    }
+                    #pragma unroll
+                    for (uint32_t group = 0; group < SF_BLOCK_N / kNumUTCCPAlignedElems; ++ group) {
+                        const auto word = (kUseShuffledWeights or kUseInterleavedWeights) ?
+                            (group * kNumSFWordsPerStage + chunk) * kNumUTCCPAlignedElems :
+                            chunk * SF_BLOCK_N + group * kNumUTCCPAlignedElems;
+                        sf_desc.lo = sfb_lo(weight_stage_idx, word);
+                        if (issue_lane()) Copy::copy(sf_desc, sfb_dst + group * 4u);
+                    }
+                };
+
                 if constexpr (kMainloop == MegaMoEMainloop::SM103UltraK96) {
                     // SM103 Ultra K=96 mainloop: 3 BLOCK_K=256 stages (768 FP4) -> 8 K=96 MMAs (1.5x TC peak).
                     // Any remainder stages (`num_k_blocks % 3 != 0`) fall through to the `Default` loop below.
@@ -2012,52 +2038,26 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     b_desc_k96.lbo_mode_ = 1u;
                     auto instr_desc_k96 = instr_desc;
                     instr_desc_k96.k_size_ = 1u;
-                    const uint32_t sfa_chunk_stride = (row_bound > 128u) ? 8u : 4u;
-
-                    auto next_k96_slot = [&](uint32_t pair, uint32_t& slot_sfa, uint32_t& slot_sfb) {
+                    const auto next_k96_slot = [&](uint32_t pair) {
                         const uint32_t slot = kExpertTiles ? sched::ExpertScaleSlots::k96(pair) :
                                                             take_slot(sf_ring_slot_counter, kMainloopPlan.num_ring_slots);
-                        slot_sfa = tmem_base + kTmemStartColOfSFA + slot * kMainloopPlan.cols_per_ring_slot;
-                        slot_sfb = slot_sfa + 3u * kNumSFATmemCols;
-                    };
-
-                    auto utccp_sf_chunk = [&](const uint32_t stg, const uint32_t weight_stg, const uint32_t sf_chunk,
-                                              const uint32_t slot_sfa_base, const uint32_t slot_sfb_base,
-                                              const uint32_t chunk_in_pair) {
-                        using cute_utccp_t = cute::SM100_UTCCP_4x32dp128bit_2cta;
-                        const uint32_t sfa_dst = slot_sfa_base + chunk_in_pair * sfa_chunk_stride;
-                        const uint32_t sfb_dst = slot_sfb_base + chunk_in_pair * 4u;
-                        #pragma unroll
-                        for (uint32_t i = 0; i < SF_BLOCK_M / kNumUTCCPAlignedElems; ++ i) {
-                            if (i == 0u or i * kNumUTCCPAlignedElems < (kExpertTiles ? row_bound : task_info.valid_m)) {
-                                sf_desc.lo = sfa_lo(stg, sfa_word_offset(sf_chunk, i));
-                                if (issue_lane()) cute_utccp_t::copy(sf_desc, sfa_dst + i * 4u);
-                            }
-                        }
-                        #pragma unroll
-                        for (uint32_t i = 0; i < SF_BLOCK_N / kNumUTCCPAlignedElems; ++ i) {
-                            sf_desc.lo = sfb_lo(weight_stg,
-                                ((kUseShuffledWeights or kUseInterleavedWeights)
-                                    ? i * (kNumSFWordsPerStage * kNumUTCCPAlignedElems) + sf_chunk * kNumUTCCPAlignedElems
-                                    : sf_chunk * SF_BLOCK_N + i * kNumUTCCPAlignedElems));
-                            if (issue_lane()) cute_utccp_t::copy(sf_desc, sfb_dst + i * 4u);
-                        }
+                        const auto base = tmem_base + kTmemStartColOfSFA + slot * kMainloopPlan.cols_per_ring_slot;
+                        return ScaleSlot{base, base + 3u * kNumSFATmemCols};
                     };
 
                     // `lo` = current stage start (bits 0..15) | next stage start (bits 16..31, LBO mode 1);
                     // the K offset (< 8 units) never carries out of the start address field
                     auto k96_lo = [](const uint32_t cur, const uint32_t nxt) { return cur | (nxt << 16u); };
-                    auto issue_k96_mma = [&](const uint32_t a_lo, const uint32_t b_lo,
-                                             const uint32_t k_off_16b,
-                                             const uint32_t sfa_col, const uint32_t sfb_col,
-                                             const uint32_t sf_id, const bool acc) {
+                    const auto issue_k96_mma = [&](uint32_t a_lo, uint32_t b_lo, uint32_t k_off_16b,
+                                                   ScaleSlot slot, uint32_t half, bool acc = true) {
                         a_desc_k96.lo = a_lo + k_off_16b;
                         b_desc_k96.lo = b_lo + k_off_16b;
+                        const uint32_t sf_id = half * 2u;
                         const uint64_t runtime_idesc =
                             mma::sm100::make_runtime_instr_desc_with_sf_id(instr_desc_k96, sf_id, sf_id);
                         if (issue_lane()) ptx::SM100_MMA_MXF4NVF4_2x1SM_SS::fma(
                             b_desc_k96, a_desc_k96, accum_addr,
-                            acc, runtime_idesc, sfb_col, sfa_col);
+                            acc, runtime_idesc, slot.weight + half * 4u, slot.act + half * sfa_chunk_stride);
                     };
 
                     for (; k_block_idx + 2u < num_k_blocks; k_block_idx += 3u) {
@@ -2078,20 +2078,19 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         const uint32_t b00 = k96_lo(b0, b0), b01 = k96_lo(b0, b1), b11 = k96_lo(b1, b1), b12 = k96_lo(b1, b2), b22 = k96_lo(b2, b2);
 
                         // The 4 SF ring slots of this group, taken in pair order by every lane ahead of the waits
-                        uint32_t sfa_b, sfb_b, p1_sfa_b, p1_sfb_b, p2_sfa_b, p2_sfb_b, p3_sfa_b, p3_sfb_b;
                         if constexpr (kPairTasks and not kExpertTiles)
                             sf_ring_slot_counter = 0;
-                        next_k96_slot(0u, sfa_b, sfb_b);
-                        next_k96_slot(1u, p1_sfa_b, p1_sfb_b);
-                        next_k96_slot(2u, p2_sfa_b, p2_sfb_b);
-                        next_k96_slot(3u, p3_sfa_b, p3_sfb_b);
+                        const auto sf0 = next_k96_slot(0);
+                        const auto sf1 = next_k96_slot(1);
+                        const auto sf2 = next_k96_slot(2);
+                        const auto sf3 = next_k96_slot(3);
 
                         // Pair 0 (K = 0..191): MMA 0 (s0+0B), MMA 1 (s0+48B)
                         shared_storage.full_barriers[s0].wait(p0);
                         ptx::tcgen05_after_thread_sync();
-                        utccp_sf_chunk(s0, weight0, 0u, sfa_b, sfb_b, 0u);
-                        utccp_sf_chunk(s0, weight0, 1u, sfa_b, sfb_b, 1u);
-                        utccp_sf_chunk(s0, weight0, 2u, sfa_b, sfb_b, 2u);
+                        utccp_sf_chunk(s0, weight0, 0, sf0, 0);
+                        utccp_sf_chunk(s0, weight0, 1, sf0, 1);
+                        utccp_sf_chunk(s0, weight0, 2, sf0, 2);
                         if constexpr (kExpertTiles) {
                             if (k_block_idx == first_block) {
                                 if (RowBound == BLOCK_M and final_second) {
@@ -2109,41 +2108,41 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 previous_wide = publish_accum and row_bound > 128;
                             }
                         }
-                        issue_k96_mma(a00, b00, 0u, sfa_b, sfb_b, 0u, k_block_idx > 0u);
-                        issue_k96_mma(a00, b00, 3u, sfa_b + sfa_chunk_stride, sfb_b + 4u, 2u, true);
+                        issue_k96_mma(a00, b00, 0, sf0, 0, k_block_idx > 0u);
+                        issue_k96_mma(a00, b00, 3, sf0, 1);
                         __syncwarp();
 
                         // Pair 1 (K = 192..383): wait s1, MMA 2 (s0+96B -> s1+0B), release s0
                         shared_storage.full_barriers[s1].wait(p1);
                         ptx::tcgen05_after_thread_sync();
-                        utccp_sf_chunk(s0, weight0, 3u, p1_sfa_b, p1_sfb_b, 0u);
-                        utccp_sf_chunk(s1, weight1, 0u, p1_sfa_b, p1_sfb_b, 1u);
-                        utccp_sf_chunk(s1, weight1, 1u, p1_sfa_b, p1_sfb_b, 2u);
-                        issue_k96_mma(a01, b01, 6u, p1_sfa_b, p1_sfb_b, 0u, true);
+                        utccp_sf_chunk(s0, weight0, 3, sf1, 0);
+                        utccp_sf_chunk(s1, weight1, 0, sf1, 1);
+                        utccp_sf_chunk(s1, weight1, 1, sf1, 2);
+                        issue_k96_mma(a01, b01, 6, sf1, 0);
                         __syncwarp();
                         empty_barrier_arrive_stage(s0, false);
 
                         // MMA 3 (s1+16B) + Pair 2 head: UTCCP (s1,2..3) & MMA 4 (s1+64B) before waiting on s2
-                        issue_k96_mma(a11, b11, 1u, p1_sfa_b + sfa_chunk_stride, p1_sfb_b + 4u, 2u, true);
-                        utccp_sf_chunk(s1, weight1, 2u, p2_sfa_b, p2_sfb_b, 0u);
-                        utccp_sf_chunk(s1, weight1, 3u, p2_sfa_b, p2_sfb_b, 1u);
-                        issue_k96_mma(a11, b11, 4u, p2_sfa_b, p2_sfb_b, 0u, true);
+                        issue_k96_mma(a11, b11, 1, sf1, 1);
+                        utccp_sf_chunk(s1, weight1, 2, sf2, 0);
+                        utccp_sf_chunk(s1, weight1, 3, sf2, 1);
+                        issue_k96_mma(a11, b11, 4, sf2, 0);
                         __syncwarp();
 
                         // Pair 2 tail (K = 480..575): wait s2, UTCCP (s2,0), MMA 5 (s1+112B -> s2+0B), release s1
                         shared_storage.full_barriers[s2].wait(p2);
                         ptx::tcgen05_after_thread_sync();
-                        utccp_sf_chunk(s2, weight2, 0u, p2_sfa_b, p2_sfb_b, 2u);
-                        issue_k96_mma(a12, b12, 7u, p2_sfa_b + sfa_chunk_stride, p2_sfb_b + 4u, 2u, true);
+                        utccp_sf_chunk(s2, weight2, 0, sf2, 2);
+                        issue_k96_mma(a12, b12, 7, sf2, 1);
                         __syncwarp();
                         empty_barrier_arrive_stage(s1, false);
 
                         // Pair 3 (K = 576..767): UTCCP (s2,1..3), MMA 6 (s2+32B), MMA 7 (s2+80B), release s2
-                        utccp_sf_chunk(s2, weight2, 1u, p3_sfa_b, p3_sfb_b, 0u);
-                        utccp_sf_chunk(s2, weight2, 2u, p3_sfa_b, p3_sfb_b, 1u);
-                        utccp_sf_chunk(s2, weight2, 3u, p3_sfa_b, p3_sfb_b, 2u);
-                        issue_k96_mma(a22, b22, 2u, p3_sfa_b, p3_sfb_b, 0u, true);
-                        issue_k96_mma(a22, b22, 5u, p3_sfa_b + sfa_chunk_stride, p3_sfb_b + 4u, 2u, true);
+                        utccp_sf_chunk(s2, weight2, 1, sf3, 0);
+                        utccp_sf_chunk(s2, weight2, 2, sf3, 1);
+                        utccp_sf_chunk(s2, weight2, 3, sf3, 2);
+                        issue_k96_mma(a22, b22, 2, sf3, 0);
+                        issue_k96_mma(a22, b22, 5, sf3, 1);
                         __syncwarp();
                         empty_barrier_arrive_stage(s2, k_block_idx + 2u == num_k_blocks - 1u);
                     }
@@ -2158,7 +2157,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     // {k_size_upper_=bit3, k_size_lower_=bit31} = {1, 0} selects dense K=128.
                     auto instr_desc_k128 = instr_desc;
                     instr_desc_k128.desc_ = (instr_desc.desc_ & ~(1u << 31u)) | (1u << 3u);
-                    const uint32_t sfa_chunk_stride = (row_bound > 128u) ? 8u : 4u;
                     const uint64_t runtime_idesc_k128 =
                         mma::sm100::make_runtime_instr_desc_with_sf_id(instr_desc_k128, 0u, 0u);
 
@@ -2174,28 +2172,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             const uint32_t slot = take_slot(sf_ring_slot_counter, kMainloopPlan.num_ring_slots);
                             const uint32_t slot_sfa = tmem_base + kTmemStartColOfSFA + slot * kMainloopPlan.cols_per_ring_slot;
                             const uint32_t slot_sfb = slot_sfa + kMainloopPlan.k128_chunks_per_mma * kNumSFATmemCols;
-                            using cute_utccp_t = cute::SM100_UTCCP_4x32dp128bit_2cta;
                             #pragma unroll
-                            for (uint32_t c = 0u; c < kMainloopPlan.k128_chunks_per_mma; ++ c) {
-                                const uint32_t sf_chunk = k_sub * kMainloopPlan.k128_chunks_per_mma + c;
-                                const uint32_t sfa_dst = slot_sfa + c * sfa_chunk_stride;
-                                const uint32_t sfb_dst = slot_sfb + c * 4u;
-                                #pragma unroll
-                                for (uint32_t i = 0u; i < SF_BLOCK_M / kNumUTCCPAlignedElems; ++ i) {
-                                    if (i == 0u or i * kNumUTCCPAlignedElems < task_info.valid_m) {
-                                        sf_desc.lo = sfa_lo(stage_idx, sf_chunk * SF_BLOCK_M + i * kNumUTCCPAlignedElems);
-                                        if (cute::elect_one_sync()) cute_utccp_t::copy(sf_desc, sfa_dst + i * 4u);
-                                    }
-                                }
-                                #pragma unroll
-                                for (uint32_t i = 0u; i < SF_BLOCK_N / kNumUTCCPAlignedElems; ++ i) {
-                                    sf_desc.lo = sfb_lo(stage_idx,
-                                        ((kUseShuffledWeights or kUseInterleavedWeights)
-                                            ? i * (kNumSFWordsPerStage * kNumUTCCPAlignedElems) + sf_chunk * kNumUTCCPAlignedElems
-                                            : sf_chunk * SF_BLOCK_N + i * kNumUTCCPAlignedElems));
-                                    if (cute::elect_one_sync()) cute_utccp_t::copy(sf_desc, sfb_dst + i * 4u);
-                                }
-                            }
+                            for (uint32_t chunk = 0; chunk < kMainloopPlan.k128_chunks_per_mma; ++ chunk)
+                                utccp_sf_chunk(stage_idx, stage_idx, k_sub * kMainloopPlan.k128_chunks_per_mma + chunk,
+                                               {slot_sfa, slot_sfb}, chunk);
                             // 128 FP4 elements = 64 bytes = 4 x 16B units inside the 128B swizzle atom
                             a_desc.lo = a_desc_base_lo + k_sub * 4u;
                             b_desc.lo = b_desc_base_lo + k_sub * 4u;
@@ -2238,26 +2218,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             const uint32_t sfa_tmem_col = tmem_base + kTmemStartColOfSFA + sf_slot * kNumSFColsPerSlot;
                             const uint32_t sfb_tmem_col = sfa_tmem_col + kNumSFATmemCols;
 
-                            // UTCCP copy SFA and SFB to TMEM
-                            using cute_utccp_t = cute::SM100_UTCCP_4x32dp128bit_2cta;
                             // Blockwise-128 reuses the word UTCCP'd by the group's first K block, activations and weights alike
-                            if ((k_block_idx % kNumSFStagesPerLoad) == 0) {
-                                #pragma unroll
-                                for (uint32_t i = 0; i < SF_BLOCK_M / kNumUTCCPAlignedElems; ++ i) {
-                                    if (i == 0u or i * kNumUTCCPAlignedElems < (kExpertTiles ? row_bound : task_info.valid_m)) {
-                                        sf_desc.lo = sfa_lo(stage_idx, sfa_word_offset(sf_chunk_idx, i));
-                                        if (issue_lane()) cute_utccp_t::copy(sf_desc, sfa_tmem_col + i * 4);
-                                    }
-                                }
-                                #pragma unroll
-                                for (uint32_t i = 0; i < SF_BLOCK_N / kNumUTCCPAlignedElems; ++ i) {
-                                    sf_desc.lo = sfb_lo(weight_stage(),
-                                        ((kUseShuffledWeights or kUseInterleavedWeights)
-                                            ? i * (kNumSFWordsPerStage * kNumUTCCPAlignedElems) + sf_chunk_idx * kNumUTCCPAlignedElems
-                                            : sf_chunk_idx * SF_BLOCK_N + i * kNumUTCCPAlignedElems));
-                                    if (issue_lane()) cute_utccp_t::copy(sf_desc, sfb_tmem_col + i * 4);
-                                }
-                            }
+                            if ((k_block_idx % kNumSFStagesPerLoad) == 0)
+                                utccp_sf_chunk(stage_idx, weight_stage(), sf_chunk_idx, {sfa_tmem_col, sfb_tmem_col});
 
                             // Issue UMMA
                             if constexpr (kPackedFP4Weights) {
@@ -2489,35 +2452,22 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     return wg_start_m + index * width;
                 return sched::ExpertPlan::store_row(index, width, wg_start_m, epilogue_wg_idx, accum_stage_idx, swap_accum);
             };
-            const auto load_32_rows = [](uint32_t base, uint32_t (&raw)[4][ATOM_M]) {
+            const auto load_tmem_rows = []<uint32_t Atoms>(uint32_t base, uint32_t (&raw)[Atoms][ATOM_M]) {
+                static_assert(Atoms == 2 or Atoms == 4);
+                using Load = cute::conditional_t<Atoms == 4, cute::SM100_TMEM_LOAD_16dp256b4x, cute::SM100_TMEM_LOAD_16dp256b2x>;
                 #pragma unroll
                 for (uint32_t half = 0; half < 2; ++ half) {
-                    const auto offset = half * 4;
-                    cute::SM100_TMEM_LOAD_16dp256b4x::copy(base | (half << 20),
-                        raw[0][offset], raw[0][offset + 1], raw[0][offset + 2], raw[0][offset + 3],
-                        raw[1][offset], raw[1][offset + 1], raw[1][offset + 2], raw[1][offset + 3],
-                        raw[2][offset], raw[2][offset + 1], raw[2][offset + 2], raw[2][offset + 3],
-                        raw[3][offset], raw[3][offset + 1], raw[3][offset + 2], raw[3][offset + 3]);
+                    [&]<size_t... Indices>(cute::index_sequence<Indices...>) {
+                        Load::copy(base | (half << 20), raw[Indices / 4][half * 4 + Indices % 4]...);
+                    }(cute::make_index_sequence<Atoms * 4>{});
                 }
             };
             // Store blocks are loaded from TMEM into a ring of registers ahead of use
             const auto load_epi_block = [&]<uint32_t kNumBuffers, uint32_t kNumAtomsPerStore>(
                     const uint32_t& s, uint32_t (&raw_values)[kNumBuffers][kNumAtomsPerStore][ATOM_M]) {
                 if constexpr (kExpertTiles) {
-                    static_assert(kNumAtomsPerStore == 4 or kNumAtomsPerStore == 2);
                     const auto base = epilogue_tmem + accum_offset(accum_stage_idx, valid_m) + row_for(s, kNumAtomsPerStore * ATOM_M);
-                    auto& raw = raw_values[s % kNumBuffers];
-                    if constexpr (kNumAtomsPerStore == 4) {
-                        load_32_rows(base, raw);
-                    } else {
-                        #pragma unroll
-                        for (uint32_t half = 0; half < 2; ++ half) {
-                            const auto offset = half * 4;
-                            cute::SM100_TMEM_LOAD_16dp256b2x::copy(base | (half << 20),
-                                raw[0][offset], raw[0][offset + 1], raw[0][offset + 2], raw[0][offset + 3],
-                                raw[1][offset], raw[1][offset + 1], raw[1][offset + 2], raw[1][offset + 3]);
-                        }
-                    }
+                    load_tmem_rows(base, raw_values[s % kNumBuffers]);
                 } else {
                     #pragma unroll
                     for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
@@ -2561,7 +2511,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     for (uint32_t block = 0; block < 2; ++ block) {
                         const uint32_t row = wg_start_m + block * 32;
                         const uint32_t base = epilogue_tmem + accum_stage_idx * UMMA_N + (row < valid_m ? row : 0);
-                        load_32_rows(base, raw_values[block]);
+                        load_tmem_rows(base, raw_values[block]);
                     }
                     cutlass::arch::fence_view_async_tmem_load();
                     release_tmem();
