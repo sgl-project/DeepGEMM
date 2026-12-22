@@ -501,6 +501,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr bool kSplitPull = kDecode or (kCanUseSentinel and kNumRanks > 16 and BLOCK_M == 128);
     constexpr uint32_t kWarpsPerPull = kSplitPull and kNumHiddenTokenBytes >= 7168 and
         kNumHiddenTokenBytes % 1024 == 0 and kHidden % (2 * kSFChunkK) == 0 and kNumDispatchWarps % 2 == 0 ? 2 : 1;
+    constexpr bool kWidePull = kInlineRoutes and kWarpsPerPull == 2;
     constexpr uint32_t kNumUTCCPAlignedElems = 128;
     // SF words held by one stage, and how many K blocks one TMA load feeds.
     constexpr uint32_t kNumSFWordsPerStage = math::constexpr_ceil_div(BLOCK_K, kSFChunkK);
@@ -803,32 +804,31 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             if (line < num_tokens * (kNumHiddenTokenBytes / 128))
                 asm volatile("prefetch.global.L2 [%0];" :: "l"(input + line * 8) : "memory");
         }
-
-        // Hide part of the first FC1 weight read behind remote count arrival.
-        // The queue visits physical experts in order on decode. Warm the last
-        // K slices first, leaving the head for the normal TMA pipeline. These
-        // are cache hints only, so empty experts and routing skew are safe.
-        if constexpr (kNumRanks > 16 and kNumTopk <= 8 and BLOCK_K == 256 and kPackedFP4Weights and
-                      not kUseShuffledWeights and not kUseInterleavedWeights and kHidden >= 7168) {
-            constexpr uint32_t kTilesN = L1_SHAPE_N / BLOCK_N;
-            constexpr uint32_t kHalf = kTilesN / 2;
-            constexpr uint32_t kSlices = 12;
-            constexpr uint32_t kFirst = L1_SHAPE_K / BLOCK_K - kSlices;
-            if (warp_idx == kNumDispatchWarps + 1 and cute::elect_one_sync()) {
-                const uint32_t expert = blockIdx.x / kTilesN;
-                const uint32_t tile = blockIdx.x % kTilesN;
-                if (expert < kNumExpertsPerRank) {
-                    #pragma unroll
-                    for (uint32_t i = 0; i < kSlices; ++ i)
-                        cute::SM90_TMA_LOAD_4D::PREFETCH::copy(
-                            &tensor_map_l1_weights, (kFirst + i) * BLOCK_K, tile % kHalf * BLOCK_N, tile / kHalf, expert);
-                }
-            }
-        }
     }
 
     // A cluster sync is essential for 2CTA tensor memory allocation
     comm::cluster_sync_with_relaxed_arrive();
+
+    // Issue FC1 prefetches after cluster arrival so the other warps can
+    // initialize barriers and allocate tensor memory concurrently. Warm
+    // the last K slices of the first experts in physical queue order.
+    if constexpr (kDecode and kInlineRoutes and BLOCK_K == 256 and kPackedFP4Weights and
+                  not kUseShuffledWeights and not kUseInterleavedWeights and kHidden >= 7168) {
+        constexpr uint32_t kTilesN = L1_SHAPE_N / BLOCK_N;
+        constexpr uint32_t kHalf = kTilesN / 2;
+        constexpr uint32_t kSlices = 12;
+        constexpr uint32_t kFirst = L1_SHAPE_K / BLOCK_K - kSlices;
+        if (warp_idx == kNumDispatchWarps + 1 and cute::elect_one_sync()) {
+            const uint32_t expert = blockIdx.x / kTilesN;
+            const uint32_t tile = blockIdx.x % kTilesN;
+            if (expert < kNumExpertsPerRank) {
+                #pragma unroll
+                for (uint32_t i = 0; i < kSlices; ++ i)
+                    cute::SM90_TMA_LOAD_4D::PREFETCH::copy(
+                        &tensor_map_l1_weights, (kFirst + i) * BLOCK_K, tile % kHalf * BLOCK_N, tile / kHalf, expert);
+            }
+        }
+    }
 
     // Initialization
     if (warp_idx == 0 and not kDecode) {
@@ -1042,6 +1042,85 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         ptx::red_add_rel_sys(sym_buffer.map(workspace.get_combine_ready_count_ptr(sym_buffer.rank_idx), peer), uint64_t(1));
     };
 
+    constexpr uint32_t kLanesPerPair = 4;
+    constexpr uint32_t kPairsPerCTA = kNumDispatchThreads / kLanesPerPair;
+    constexpr uint32_t kCleanCTAs = math::constexpr_min(
+        kNumSMs - 1u, math::constexpr_ceil_div(kNumExperts, kPairsPerCTA));
+    // CTA 0 and the following kCleanCTAs own workspace cleanup. After the
+    // local FC2 handoff the other dispatch warps can reduce disjoint stripes
+    // of the output without waiting for those CTAs or for another grid sync.
+    constexpr bool kShareCombine = kDecode and kWidePull and BLOCK_M >= 64;
+    constexpr uint32_t kHelperCTAs = kShareCombine ? kNumSMs - 1 - kCleanCTAs : 0;
+    constexpr uint32_t kEpilogueWorkers = kNumSMs * kNumEpilogueWarps;
+    constexpr uint32_t kNumCombineWarps = kEpilogueWorkers + kHelperCTAs * kNumDispatchWarps;
+    const auto combine_stripes = [&](const uint32_t worker) {
+        if constexpr (kUseSentinel) {
+            // Use two vectors per lane on larger tiles to avoid an extra pass.
+            // A vector store can arrive one word at a time. Check all words,
+            // consume in slot order to match TMA combine, then clear the slot
+            // before the next launch can publish this rank's routes.
+            constexpr uint32_t kVectors = kShareCombine and BLOCK_M >= 96 and kHidden % 512 == 0 ? 2 : 1;
+            constexpr uint32_t kStripes = kHidden / (256 * kVectors);
+            for (uint32_t stripe = worker; stripe < num_tokens * kStripes; stripe += kNumCombineWarps) {
+                const uint32_t token = stripe / kStripes;
+                const uint32_t base = stripe % kStripes * (32 * kVectors) + lane_idx;
+                const auto ids = buffer.input_topk_idx_buffer.get_base_ptr<int64_t>() + token * kNumTopk;
+                const uint32_t mask = __ballot_sync(0xffffffff, lane_idx < kNumTopk and ids[lane_idx] >= 0);
+
+                uint4 values[kNumTopk][kVectors];
+                comm::wait_until([&]() {
+                    #pragma unroll
+                    for (uint32_t s = 0; s < kNumTopk; ++ s) {
+                        #pragma unroll
+                        for (uint32_t i = 0; i < kVectors; ++ i) {
+                            auto& v = values[s][i];
+                            asm volatile("ld.relaxed.sys.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+                                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                                         : "l"(combine_slot(token, s) + base + i * 32) : "memory");
+                        }
+                    }
+                    // Each encoded word is unsigned and nonzero when present.
+                    uint32_t ready = 0;
+                    #pragma unroll
+                    for (uint32_t s = 0; s < kNumTopk; ++ s) {
+                        bool complete = true;
+                        #pragma unroll
+                        for (uint32_t i = 0; i < kVectors; ++ i) {
+                            const auto v = values[s][i];
+                            complete &= min(min(v.x, v.y), min(v.z, v.w)) != 0;
+                        }
+                        if (complete)
+                            ready |= 1u << s;
+                    }
+                    return (ready & mask) == mask;
+                }, [&]() { printf("DeepGEMM sentinel combine timeout: rank=%u, token=%u\n", sym_buffer.rank_idx, token); });
+
+                #pragma unroll
+                for (uint32_t i = 0; i < kVectors; ++ i) {
+                    const uint32_t col = base + i * 32;
+                    float2 acc[4] = {};
+                    #pragma unroll
+                    for (uint32_t s = 0; s < kNumTopk; ++ s) {
+                        if (mask & (1u << s)) {
+                            combine_slot(token, s)[col] = make_uint4(0, 0, 0, 0);
+                            const auto v = values[s][i];
+                            const uint4 decoded = make_uint4(v.x ^ kSentinelXor, v.y ^ kSentinelXor,
+                                                             v.z ^ kSentinelXor, v.w ^ kSentinelXor);
+                            #pragma unroll
+                            for (uint32_t j = 0; j < 4; ++ j)
+                                ptx::accumulate(acc[j], reinterpret_cast<const nv_bfloat162*>(&decoded)[j]);
+                        }
+                    }
+                    uint4 out;
+                    #pragma unroll
+                    for (uint32_t j = 0; j < 4; ++ j)
+                        reinterpret_cast<nv_bfloat162*>(&out)[j] = __float22bfloat162_rn(acc[j]);
+                    ptx::st_evict_first(reinterpret_cast<uint4*>(y) + (stripe * kVectors + i) * 32 + lane_idx, out);
+                }
+            }
+        }
+    };
+
     // Different warp roles
     if (warp_idx < kNumDispatchWarps) {
         // Adjust registers
@@ -1191,6 +1270,15 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 }
             }
         } else if constexpr (not kDecode) {
+        // Bring one cache line per dispatch thread into L2 while peers are
+        // still computing their histograms. Bound the work for large prefills.
+        if constexpr (kWidePull) {
+            const auto input = buffer.input_token_buffer.get_data_buffer(0).get_base_ptr<uint4>();
+            const uint32_t line = sm_idx * kNumDispatchThreads + thread_idx;
+            if (line < num_tokens * (kNumHiddenTokenBytes / 128))
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(input + line * 8) : "memory");
+        }
+
         // Count experts' tokens
         read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
            atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
@@ -1217,29 +1305,55 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         });
         ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
 
-        // The last SM to arrive publishes every expert's count to its owner rank; no SM waits for the others
-        if (warp_idx == 0) {
+        // Publish indices first for wide groups so every dispatch warp can
+        // help send counts. Receivers still poll each out-of-line slot.
+        constexpr uint32_t kPublishThreads = kWidePull ? kNumDispatchThreads : 32;
+        const auto send_indices = [&]() {
+            read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
+                const auto dst_rank_idx = expert_idx / kNumExpertsPerRank;
+                const auto dst_slot_idx = atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
+                const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
+                    expert_idx % kNumExpertsPerRank, sym_buffer.rank_idx, dst_slot_idx);
+                ptx::st_relaxed_sys(sym_buffer.map(dst_ptr, dst_rank_idx), token_topk_idx + 1);
+            });
+        };
+        if constexpr (kWidePull)
+            send_indices();
+
+        // Only the last arriving CTA publishes the counts. No CTA waits for another.
+        if (thread_idx < kPublishThreads) {
             const auto arrival_ptr = workspace.get_dispatch_arrival_count_ptr();
             bool is_last_sm = false;
-            if (lane_idx == 0) {
+            if (thread_idx == 0) {
                 is_last_sm = ptx::atomic_add_acq_rel(arrival_ptr, 1u) == kNumSMs - 1;
                 if (is_last_sm)
                     *arrival_ptr = 0;
             }
-            __syncwarp();
-            if (__shfl_sync(0xffffffff, is_last_sm, 0)) {
+            if constexpr (kWidePull) {
+                // Broadcast thread zero's acquire to the dispatch warps only.
+                uint32_t last;
+                asm volatile("{ .reg .pred p, q; setp.ne.u32 p, %1, 0; "
+                             "barrier.red.or.pred q, %2, %3, p; selp.u32 %0, 1, 0, q; }"
+                             : "=r"(last) : "r"(static_cast<uint32_t>(is_last_sm)),
+                               "r"(kDispatchBarrierIdx), "r"(kPublishThreads) : "memory");
+                is_last_sm = last != 0;
+            } else {
+                __syncwarp();
+                is_last_sm = __shfl_sync(0xffffffff, is_last_sm, 0);
+            }
+            if (is_last_sm) {
                 // Load every count before the first remote write, which would otherwise serialize each load behind it
-                constexpr uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExperts, 32u);
+                constexpr uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExperts, kPublishThreads);
                 uint32_t send_counts[kNumExpertsPerLane];
                 #pragma unroll
                 for (uint32_t k = 0; k < kNumExpertsPerLane; ++ k) {
-                    const uint32_t i = k * 32 + lane_idx;
+                    const uint32_t i = k * kPublishThreads + thread_idx;
                     send_counts[k] = i < kNumExperts ? static_cast<uint32_t>(*workspace.get_expert_send_count_ptr(i)) : 0;
                 }
                 const auto for_each_expert = [&](const auto& process) {
                     #pragma unroll
                     for (uint32_t k = 0; k < kNumExpertsPerLane; ++ k) {
-                        const uint32_t i = k * 32 + lane_idx;
+                        const uint32_t i = k * kPublishThreads + thread_idx;
                         if (i < kNumExperts)
                             process(i, i / kNumExpertsPerRank, i % kNumExpertsPerRank, send_counts[k]);
                     }
@@ -1261,14 +1375,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             __syncwarp();
         }
 
-        // Write source indices (~2 us with 512 tokens); a slot holds `token_topk_idx + 1`, so zero means not yet written
-        read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
-            const auto dst_rank_idx = expert_idx / kNumExpertsPerRank;
-            const auto dst_slot_idx = atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
-            const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
-                expert_idx % kNumExpertsPerRank, sym_buffer.rank_idx, dst_slot_idx);
-            ptx::st_relaxed_sys(sym_buffer.map(dst_ptr, dst_rank_idx), token_topk_idx + 1);
-        });
+        if constexpr (not kWidePull)
+            send_indices();
         }
 
         constexpr uint32_t kNumPullGroups = kNumPullSMs * kNumDispatchWarps / kWarpsPerPull;
@@ -1486,7 +1594,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 // Rank-major rows use a single prefix scan for every iteration.
                 current_rank_in_expert_idx = __popc(__ballot_sync(0xffffffff, rank_end <= token_idx));
                 token_idx_in_rank = token_idx - ptx::exchange(rank_end - rank_count, current_rank_in_expert_idx);
-            } else if constexpr (kDecode and kInlineRoutes) {
+            } else if constexpr (kInlineRoutes) {
                 // With one lane per source, a prefix scan locates the row
                 // directly even if source counts are highly skewed.
                 const uint32_t count = stored_rank_count[0];
@@ -1621,7 +1729,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 #pragma unroll
                 for (uint32_t j = 0; j < kNumPullUint4PerLane; ++ j) {
                     const auto ptr = reinterpret_cast<const uint4*>(src_base_ptr) + data_offset + j * 32;
-                    pulled[j] = kDecode ? __ldcg(ptr) : __ldcs(ptr);
+                    pulled[j] = (kDecode or kWidePull) ? __ldcg(ptr) : __ldcs(ptr);
                 }
                 uint32_t pulled_sf[kNumSFUint32PerLane];
                 #pragma unroll
@@ -1801,10 +1909,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         if constexpr (kDecode) {
             // CTA 0 resets the scheduler and ring. Use a few more CTAs to clear
             // source indices, with 4 lanes per (expert, rank) instead of a warp.
-            constexpr uint32_t kLanesPerPair = 4;
-            constexpr uint32_t kPairsPerCTA = kNumDispatchThreads / kLanesPerPair;
-            constexpr uint32_t kCleanCTAs = math::constexpr_min(
-                kNumSMs - 1u, math::constexpr_ceil_div(kNumExperts, kPairsPerCTA));
             if (sm_idx <= kCleanCTAs) {
                 // The local barrier above covers the producers. Only dispatch needs the acquire below.
                 comm::grid_sync<kNumSMs, kEpilogueGridSyncIndex>(workspace, sm_idx, thread_idx, []() {});
@@ -1858,6 +1962,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     if (lane_idx % kLanesPerPair == 0)
                         *ptr = 0;
                 }
+            }
+            if constexpr (kShareCombine) {
+                if (sm_idx > kCleanCTAs)
+                    combine_stripes(kEpilogueWorkers + warp_idx * kHelperCTAs + sm_idx - kCleanCTAs - 1);
             }
         } else if (sm_idx == 0) {
             // SM 0: clear expert send count and schedule task counters
@@ -3592,56 +3700,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 }
             }
         } else if constexpr (kUseSentinel) {
-            // One warp per 256 columns. Each lane polls its own four 32-bit words per route:
-            // a vector store need not arrive atomically. Consume in slot order to match the
-            // TMA combine, then reset before the next launch can publish this rank's routes.
-            constexpr uint32_t kStripes = kHidden / 256;
-            for (uint32_t stripe = epilogue_warp_idx * kNumSMs + sm_idx; stripe < num_tokens * kStripes;
-                 stripe += kNumSMs * kNumEpilogueWarps) {
-                const uint32_t token = stripe / kStripes;
-                const uint32_t col = stripe % kStripes * 32 + lane_idx;
-                const auto ids = buffer.input_topk_idx_buffer.get_base_ptr<int64_t>() + token * kNumTopk;
-                const uint32_t mask = __ballot_sync(0xffffffff, lane_idx < kNumTopk and ids[lane_idx] >= 0);
-
-                uint4 values[kNumTopk];
-                comm::wait_until([&]() {
-                    #pragma unroll
-                    for (uint32_t s = 0; s < kNumTopk; ++ s) {
-                        auto& v = values[s];
-                        asm volatile("ld.relaxed.sys.global.v4.u32 {%0, %1, %2, %3}, [%4];"
-                                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                                     : "l"(combine_slot(token, s) + col) : "memory");
-                    }
-                    // Each encoded word is unsigned and nonzero when present.
-                    uint32_t ready = 0;
-                    #pragma unroll
-                    for (uint32_t s = 0; s < kNumTopk; ++ s) {
-                        const auto v = values[s];
-                        if (min(min(v.x, v.y), min(v.z, v.w)) != 0)
-                            ready |= 1u << s;
-                    }
-                    return (ready & mask) == mask;
-                }, [&]() { printf("DeepGEMM sentinel combine timeout: rank=%u, token=%u\n", sym_buffer.rank_idx, token); });
-
-                float2 acc[4] = {};
-                #pragma unroll
-                for (uint32_t s = 0; s < kNumTopk; ++ s) {
-                    if (mask & (1u << s)) {
-                        combine_slot(token, s)[col] = make_uint4(0, 0, 0, 0);
-                        const auto v = values[s];
-                        const uint4 decoded = make_uint4(v.x ^ kSentinelXor, v.y ^ kSentinelXor,
-                                                         v.z ^ kSentinelXor, v.w ^ kSentinelXor);
-                        #pragma unroll
-                        for (uint32_t j = 0; j < 4; ++ j)
-                            ptx::accumulate(acc[j], reinterpret_cast<const nv_bfloat162*>(&decoded)[j]);
-                    }
-                }
-                uint4 out;
-                #pragma unroll
-                for (uint32_t j = 0; j < 4; ++ j)
-                    reinterpret_cast<nv_bfloat162*>(&out)[j] = __float22bfloat162_rn(acc[j]);
-                ptx::st_evict_first(reinterpret_cast<uint4*>(y) + stripe * 32 + lane_idx, out);
-            }
+            combine_stripes(epilogue_warp_idx * kNumSMs + sm_idx);
         } else {
 
         // Cache RMSNorm weights once as FP32 in shared memory only when not using direct L1-cached uint4 loads
