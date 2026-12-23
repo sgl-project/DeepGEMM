@@ -11,7 +11,8 @@ static int get_sm90_mega_gate_prefill_splits(const int token_tiles, const int hi
     using Tile = layout::mega_gate::Sm90PrefillTile;
     const int limit = std::max(1, num_sms / (expert_groups * token_tiles));
     int splits = 1;
-    for (int s = 2; s <= limit; ++s)
+    for (int s = 2; s <= limit and
+         expert_groups * s < static_cast<int>(layout::mega_gate::kSm90NumMaxLogicalCtas); ++s)
         if (hidden % (Tile::kHidden * s) == 0) splits = s;
     return splits;
 }
@@ -138,6 +139,7 @@ static void __instantiate_kernel() {{
         .num_smem_bytes = Tile::kStageBytes * config.stages + (config.tma_output ? Tile::kOutputBytes : 0),
         .grid_dim = dim3(config.workers * config.groups * config.splits, 1, 1),
         .block_dim = dim3(config.threads, 1, 1),
+        .cooperative = true,
     }, tx, tw, td, x.const_data_ptr(),
        bias ? bias->const_data_ptr() : nullptr, image_bias ? image_bias->const_data_ptr() : nullptr,
        image_mask ? image_mask->const_data_ptr() : nullptr, mask ? mask->const_data_ptr() : nullptr,

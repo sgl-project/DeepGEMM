@@ -148,7 +148,8 @@ static SM90BF16MegaGateConfig get_sm90_bf16_mega_gate_config(
         }
         stages_per_merge = not (is_v41_flash_gate and num_tokens >= 4096) and
                            hidden % (2 * kBlockK * num_split_k) == 0 ? 2 : 1;
-        num_ctas = num_tiles * num_split_k;
+        // Each resident CTA walks logical tiles; keep whole routing clusters.
+        num_ctas = std::min(num_tiles * num_split_k, num_sms / cluster_ctas * cluster_ctas);
     }
     const int num_expert_groups = aligned_experts / block_experts; // prefill 384/192=2 decode 384/64=6
     const int bytes_per_stage = (block_tokens + block_experts) * stages_per_merge *
@@ -213,13 +214,16 @@ static void __instantiate_kernel() {{
         unmapped_topk_idx.has_value(), to_physical_map.has_value(), trace, config.cluster_ctas, config.persistent,
         config.swap_operands, fuse_pre_dispatch));
 
+    auto launch_options = deep_jit::cuda::LaunchOptions {
+        .num_smem_bytes = smem,
+        .grid_dim = dim3(config.num_ctas, 1, 1),
+        .block_dim = dim3(config.num_threads, 1, 1),
+        .cluster_dim = dim3(config.cluster_ctas, 1, 1),
+    };
+    // Global score waits require all producer CTAs to be resident together.
+    launch_options.cooperative = config.persistent;
     jit->launch(
-        kernel, {
-            .num_smem_bytes = smem,
-            .grid_dim = dim3(config.num_ctas, 1, 1),
-            .block_dim = dim3(config.num_threads, 1, 1),
-            .cluster_dim = dim3(config.cluster_ctas, 1, 1),
-        },
+        kernel, launch_options,
         tensor_map_x, tensor_map_weight, bias ? bias->data_ptr() : nullptr,
         image_bias ? image_bias->data_ptr() : nullptr, image_token_mask ? image_token_mask->data_ptr() : nullptr,
         mask ? mask->data_ptr() : nullptr, to_physical_map ? to_physical_map->data_ptr() : nullptr,

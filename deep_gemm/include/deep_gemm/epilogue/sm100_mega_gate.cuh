@@ -8,6 +8,7 @@
 #include <cutlass/arch/barrier.h>
 
 #include <deep_gemm/common/math.cuh>
+#include <deep_gemm/epilogue/mega_gate.cuh>
 #include <deep_gemm/layout/mega_gate.cuh>
 #include <deep_gemm/ptx/tcgen05.cuh>
 #include <deep_gemm/ptx/utils.cuh>
@@ -74,96 +75,18 @@ CUTLASS_DEVICE void sm100_store_tmem_scores_to_global(float* scores, const uint3
     }
 }
 
-CUTLASS_DEVICE void warp_reduce_best(const float& score, int& expert_idx) {
-    const auto best_score = ptx::reduce_max_sync(score);
-    // Ties resolve to the smallest expert index
-    const auto tied_expert_idx = score == best_score and expert_idx >= 0 ?
-        static_cast<uint32_t>(expert_idx) : 0xffffffffu;
-    expert_idx = static_cast<int>(__reduce_min_sync(0xffffffff, tied_expert_idx));
-}
-
-CUTLASS_DEVICE void compare_swap_best_first(float& lhs_score, int& lhs_expert_idx, float& rhs_score, int& rhs_expert_idx) {
-    if (rhs_score > lhs_score or (rhs_score == lhs_score and rhs_expert_idx < lhs_expert_idx)) {
-        const auto score = lhs_score;
-        const auto expert_idx = lhs_expert_idx;
-        lhs_score = rhs_score, lhs_expert_idx = rhs_expert_idx;
-        rhs_score = score, rhs_expert_idx = expert_idx;
-    }
-}
-
-CUTLASS_DEVICE uint32_t sort4_best_first(float& score_0, float& score_1, float& score_2, float& score_3) {
-    int idx_0 = 0, idx_1 = 1, idx_2 = 2, idx_3 = 3;
-    compare_swap_best_first(score_0, idx_0, score_1, idx_1);
-    compare_swap_best_first(score_2, idx_2, score_3, idx_3);
-    compare_swap_best_first(score_0, idx_0, score_2, idx_2);
-    compare_swap_best_first(score_1, idx_1, score_3, idx_3);
-    compare_swap_best_first(score_1, idx_1, score_2, idx_2);
-    return static_cast<uint32_t>(idx_0 | idx_1 << 2 | idx_2 << 4 | idx_3 << 6);
-}
-
+// Preserve the SM100 call signatures while sharing the routing implementation.
 template <uint32_t kNumExpertWaves, uint32_t kNumTopk>
-CUTLASS_DEVICE void select_warp_topk(float (&scores)[kNumExpertWaves * kNumExpertsPerLaneVector], int& selected_expert_idx) {
+CUTLASS_DEVICE void select_warp_topk(float (&scores)[kNumExpertWaves * kNumExpertsPerLaneVector],
+                                     int& selected_expert_idx) {
     DG_STATIC_ASSERT(kNumExpertsPerLaneVector == 4, "The lane vector is sorted with a 4-element network");
-    uint32_t permutations[kNumExpertWaves];
-    #pragma unroll
-    for (uint32_t expert_wave_idx = 0; expert_wave_idx < kNumExpertWaves; ++ expert_wave_idx) {
-        const auto local_expert_base_idx = expert_wave_idx * kNumExpertsPerLaneVector;
-        permutations[expert_wave_idx] = sort4_best_first(scores[local_expert_base_idx + 0],
-                                                         scores[local_expert_base_idx + 1],
-                                                         scores[local_expert_base_idx + 2],
-                                                         scores[local_expert_base_idx + 3]);
-    }
-
-    // Every round, each lane offers the best unconsumed candidate of each wave (a 3-bit cursor into the
-    // 2-bit permutation), the warp picks the best one and only the winning lane advances that cursor
-    const auto lane_idx = ptx::get_lane_idx();
-    uint32_t packed_cursors = 0;
-    #pragma unroll
-    for (uint32_t output_idx = 0; output_idx < kNumTopk; ++ output_idx) {
-        auto best_score = -cute::numeric_limits<float>::infinity();
-        int best_expert_idx = -1;
-        uint32_t best_expert_wave_idx = 0;
-        #pragma unroll
-        for (uint32_t expert_wave_idx = 0; expert_wave_idx < kNumExpertWaves; ++ expert_wave_idx) {
-            const auto cursor = packed_cursors >> (expert_wave_idx * 3) & 7;
-            const auto local_expert_base_idx = expert_wave_idx * kNumExpertsPerLaneVector;
-            const auto candidate_score = cursor == 4 ? -cute::numeric_limits<float>::infinity() :
-                                         cursor & 2 ? (cursor & 1 ? scores[local_expert_base_idx + 3] : scores[local_expert_base_idx + 2]) :
-                                                      (cursor & 1 ? scores[local_expert_base_idx + 1] : scores[local_expert_base_idx + 0]);
-            const auto candidate_offset = permutations[expert_wave_idx] >> (cursor * 2) & 3;
-            const auto candidate_expert_idx = static_cast<int>(expert_wave_idx * kNumExpertsPerWave +
-                                                               lane_idx * kNumExpertsPerLaneVector + candidate_offset);
-            if (candidate_score > best_score) {
-                best_score = candidate_score;
-                best_expert_idx = candidate_expert_idx;
-                best_expert_wave_idx = expert_wave_idx;
-            }
-        }
-        const auto local_best_expert_idx = best_expert_idx;
-        warp_reduce_best(best_score, best_expert_idx);
-        if (local_best_expert_idx == best_expert_idx)
-            packed_cursors += 1u << (best_expert_wave_idx * 3);
-        if (lane_idx == output_idx)
-            selected_expert_idx = best_expert_idx;
-    }
+    select_warp_topk<kNumExpertWaves, kNumTopk>(scores, 0, selected_expert_idx);
 }
 
 template <uint32_t kNumExpertWaves>
 CUTLASS_DEVICE float select_warp_expert_value(const float (&values)[kNumExpertWaves * kNumExpertsPerLaneVector],
                                               const int& expert_idx) {
-    const auto selected_value_idx = expert_idx >= 0 ?
-        expert_idx / static_cast<int>(kNumExpertsPerWave) * static_cast<int>(kNumExpertsPerLaneVector) +
-        expert_idx % static_cast<int>(kNumExpertsPerLaneVector) : -1;
-    const auto source_lane_idx = expert_idx >= 0 ?
-        static_cast<uint32_t>(expert_idx % static_cast<int>(kNumExpertsPerWave) / static_cast<int>(kNumExpertsPerLaneVector)) : 0u;
-    auto selected_value = 0.0f;
-    #pragma unroll
-    for (uint32_t value_idx = 0; value_idx < kNumExpertWaves * kNumExpertsPerLaneVector; ++ value_idx) {
-        const auto exchanged = ptx::exchange(values[value_idx], source_lane_idx);
-        if (selected_value_idx == static_cast<int>(value_idx))
-            selected_value = exchanged;
-    }
-    return selected_value;
+    return select_warp_expert_value<kNumExpertWaves>(values, 0, expert_idx);
 }
 
 template <uint32_t kNumTopk, bool kHasUnmappedTopkIdx>

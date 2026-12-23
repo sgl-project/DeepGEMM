@@ -43,12 +43,18 @@ ids, weights = deep_gemm.bf16_mega_gate(
 
 On SM90, X and router weights are contiguous BF16 tensors, hidden size is a
 multiple of 256, and routed expert count is at most 512 and a multiple of four.
+X, router weights, optional bias/image bias and FP8 activation output must have
+16-byte-aligned data pointers; contiguity alone does not guarantee this for
+offset views. Scalar masks and routing outputs do not need that vector alignment.
 Top-K is at most 32. Optimized prefill currently requires H5120/E384 and K≤8;
 other supported configurations use the general path.
 
 For T active rows and capacity C≥T, `activation_fp8` is `[C,H]` E4M3,
 `activation_scales` is `[C,H/128]` FP32, `route_ids` is `[C,K']` int64 and
 `route_weights` is `[C,K']` FP32. K' includes any appended shared experts.
+Supplying `pre_dispatch_out` requires H≤8192, including when the standalone
+gate supports a larger hidden size. Invalid arguments are rejected before
+writing caller-provided outputs.
 Active activations use per-token, 128-element scales. Routing rows `[T,C)` are
 initialized to IDs -1 and weights zero. Masked active rows produce the same
 invalid routing output. Quantization and routing have separate validity rules:
@@ -63,6 +69,11 @@ Score-barrier storage is private to a recording stream within each CUDA graph
 capture, with allocation lifetime attached to the graph. Independent graphs
 can replay concurrently without sharing mutable barrier state. Runtime launch
 metadata is available through `get_bf16_mega_gate_config(T,H,E,K)`.
+Persistent SM90 launches are cooperative so peer producer CTAs can be resident
+together. The general path bounds its grid to `set_num_sms()` and walks logical
+tiles without waiting for producers that may still be queued. Graph destruction
+only enqueues barrier owners; the next non-capturing gate call releases their
+tensors on its host thread. No graph destructor creates detached threads.
 
 ## Validation and benchmarking
 
@@ -72,6 +83,7 @@ After building and installing the SGL wheel as described in
 ```bash
 CUDA_VISIBLE_DEVICES=0 python sgl_deep_gemm/tests/test_sm90_mega_gate.py
 CUDA_VISIBLE_DEVICES=0 python sgl_deep_gemm/tests/test_sm90_mega_gate_pre_dispatch.py
+CUDA_VISIBLE_DEVICES=0 python sgl_deep_gemm/tests/test_sm90_mega_gate_review.py
 CUDA_VISIBLE_DEVICES=0 python sgl_deep_gemm/tests/test_mega_moe_pre_dispatch_sm90.py
 CUDA_VISIBLE_DEVICES=0 python sgl_deep_gemm/tests/bench_sm90_megagate.py \
   --tokens 32 64 128 512 2048 4096 8192 --scope both --output timing.json

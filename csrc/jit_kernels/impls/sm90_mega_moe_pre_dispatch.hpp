@@ -9,6 +9,10 @@ namespace deep_gemm {
 
 class SM90MegaMoEPreDispatchRuntime final {
 public:
+    static constexpr int kVectorElements = 8;
+    static constexpr int kMaxThreads = 1024;
+    static constexpr int kMaxHidden = kVectorElements * kMaxThreads;
+
     struct Args {
         int group_size;
         bool use_pdl;
@@ -107,9 +111,9 @@ static void sm90_mega_moe_pre_dispatch(
     const auto num_groups = hidden / group_size;
     DG_HOST_ASSERT(static_cast<int>(buf_x_sf.size(0)) == padded_max);
     DG_HOST_ASSERT(static_cast<int>(buf_x_sf.size(1)) == num_groups);
-    DG_HOST_ASSERT(hidden % 8 == 0);
-    const auto num_threads = hidden / 8;
-    DG_HOST_ASSERT(num_threads <= 1024);
+    DG_HOST_ASSERT(hidden % SM90MegaMoEPreDispatchRuntime::kVectorElements == 0);
+    const auto num_threads = hidden / SM90MegaMoEPreDispatchRuntime::kVectorElements;
+    DG_HOST_ASSERT(num_threads <= SM90MegaMoEPreDispatchRuntime::kMaxThreads);
     DG_HOST_ASSERT(num_threads >= top_k);
 
     const auto pad_slots = (padded_max - num_tokens) * top_k;

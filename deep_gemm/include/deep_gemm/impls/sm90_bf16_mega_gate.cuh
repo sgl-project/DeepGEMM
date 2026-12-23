@@ -169,9 +169,9 @@ sm90_bf16_mega_gate_impl(const __grid_constant__ cute::TmaDescriptor tensor_map_
     __shared__ bool route_here;
 
     const uint32_t first_token_block = blockIdx.x / kProducers;
-    const uint32_t producer = blockIdx.x % kProducers;
-    const uint32_t expert_base = (producer % kExpertTiles) * kBlockExperts;
-    const uint32_t split = producer / kExpertTiles;
+    uint32_t producer = blockIdx.x % kProducers;
+    uint32_t expert_base = (producer % kExpertTiles) * kBlockExperts;
+    uint32_t split = producer / kExpertTiles;
     const uint32_t k_blocks = hidden / (kBlockK * kNumSplitK);
     const uint32_t warp = cutlass::canonical_warp_idx_sync();
     const uint32_t lane = ptx::get_lane_idx();
@@ -753,37 +753,50 @@ sm90_bf16_mega_gate_impl(const __grid_constant__ cute::TmaDescriptor tensor_map_
         cute::cluster_arrive();
         cute::cluster_wait();
     } else {
-        if (threadIdx.x == 128)
-            produce_tile(first_token_block, 0);
-        else if (warp < 4)
-            project_tile(first_token_block, 0);
+        const uint32_t token_blocks = (num_tokens + kBlockTokens - 1) / kBlockTokens;
+        for (uint32_t logical_cta = blockIdx.x, iteration = 0;
+             logical_cta < token_blocks * kProducers; logical_cta += gridDim.x, ++iteration) {
+            const uint32_t tile = logical_cta / kProducers;
+            producer = logical_cta % kProducers;
+            expert_base = (producer % kExpertTiles) * kBlockExperts;
+            split = producer / kExpertTiles;
+            if (threadIdx.x == 128)
+                produce_tile(tile, iteration);
+            else if (warp < 4)
+                project_tile(tile, iteration);
 
-        TraceTrack publish_trace(trace_buffer, trace_cta, 2, threadIdx.x == 0);
-        if constexpr (kClusterRoute) {
-            publish_trace.record(trace::PublishBegin);
-            cute::cluster_arrive();
-            cute::cluster_wait();
-            publish_trace.record(trace::PublishEnd);
-            publish_trace.record(trace::RouteWinner);
-            publish_trace.finish();
-            route_tile(first_token_block, 0, cute::block_rank_in_cluster());
-        } else {
-            // Only the last producer routes. A CTA never waits for work that may still be queued.
-            __syncthreads();
-            if (threadIdx.x == 0) {
-                cuda::atomic_ref<uint64_t, cuda::thread_scope_device> arrivals(*workspace.get_score_barrier_ptr(first_token_block));
+            TraceTrack publish_trace(trace_buffer, trace_cta, 2, threadIdx.x == 0 and iteration == 0);
+            if constexpr (kClusterRoute) {
                 publish_trace.record(trace::PublishBegin);
-                route_here = arrivals.fetch_add(1, cuda::memory_order_acq_rel) == kProducers - 1;
-                if (route_here)
-                    arrivals.store(0, cuda::memory_order_relaxed);
+                cute::cluster_arrive();
+                cute::cluster_wait();
                 publish_trace.record(trace::PublishEnd);
-                if (route_here)
-                    publish_trace.record(trace::RouteWinner);
+                publish_trace.record(trace::RouteWinner);
                 publish_trace.finish();
+                route_tile(tile, iteration, cute::block_rank_in_cluster());
+                // Both ranks finish routing before reusing the cluster's pipeline.
+                cute::cluster_arrive();
+                cute::cluster_wait();
+            } else {
+                // Only the last producer routes. No CTA waits for queued work.
+                __syncthreads();
+                if (threadIdx.x == 0) {
+                    cuda::atomic_ref<uint64_t, cuda::thread_scope_device> arrivals(*workspace.get_score_barrier_ptr(tile));
+                    publish_trace.record(trace::PublishBegin);
+                    route_here = arrivals.fetch_add(1, cuda::memory_order_acq_rel) == kProducers - 1;
+                    if (route_here)
+                        arrivals.store(0, cuda::memory_order_relaxed);
+                    publish_trace.record(trace::PublishEnd);
+                    if (route_here)
+                        publish_trace.record(trace::RouteWinner);
+                    publish_trace.finish();
+                }
+                __syncthreads();
+                if (route_here)
+                    route_tile(tile, iteration, 0);
+                // Continue full/empty phases and release all per-tile readers.
+                __syncthreads();
             }
-            __syncthreads();
-            if (route_here)
-                route_tile(first_token_block, 0, 0);
         }
     }
 #else

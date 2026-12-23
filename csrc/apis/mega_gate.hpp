@@ -9,9 +9,9 @@
 #include <mutex>
 #include <optional>
 #include <string>
-#include <thread>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <c10/cuda/CUDAGraphsC10Utils.h>
@@ -25,6 +25,53 @@
 #include "../utils/layout.hpp"
 
 namespace deep_gemm::mega_gate {
+
+struct CapturedBarriers {
+    std::array<torch::Tensor, 2> buffers;
+    // Earlier nodes still reference allocations retired by a later capture call.
+    std::vector<torch::Tensor> retired;
+};
+
+struct CapturedBarrierOwner {
+    std::shared_ptr<CapturedBarriers> barriers;
+    CapturedBarrierOwner* next = nullptr;
+};
+
+struct DeferredBarrierReleases {
+    std::mutex mutex;
+    CapturedBarrierOwner* pending = nullptr;
+};
+
+static DeferredBarrierReleases& deferred_barrier_releases() {
+    // CUDA may invoke graph destructors during process teardown. Keep this
+    // host-only queue alive; remaining owners can safely outlive the allocator.
+    static auto* releases = new DeferredBarrierReleases;
+    return *releases;
+}
+
+static void defer_barrier_release(void* pointer) {
+    auto* owner = static_cast<CapturedBarrierOwner*>(pointer);
+    auto& releases = deferred_barrier_releases();
+    const std::lock_guard lock(releases.mutex);
+    // The callback only links a preallocated owner: no allocation or CUDA calls.
+    owner->next = releases.pending;
+    releases.pending = owner;
+}
+
+static void drain_barrier_releases() {
+    auto& releases = deferred_barrier_releases();
+    CapturedBarrierOwner* pending;
+    {
+        const std::lock_guard lock(releases.mutex);
+        pending = std::exchange(releases.pending, nullptr);
+    }
+    while (pending != nullptr) {
+        auto* owner = pending;
+        pending = owner->next;
+        // Tensor destruction runs on the calling host thread, outside the lock.
+        delete owner;
+    }
+}
 
 static int get_scoring_type(const std::string& scoring_func) {
     if (scoring_func == "sigmoid")
@@ -40,19 +87,17 @@ static torch::Tensor get_score_barriers(const torch::TensorOptions& options, con
                                        const bool grid_epoch = true) {
     const auto stream = at::cuda::getCurrentCUDAStream();
     DG_HOST_ASSERT(options.device() == stream.device());
+    const auto capture_status = c10::cuda::currentStreamCaptureStatusMayInitCtx();
+    // Avoid freeing a retired graph pool while another capture is active.
+    if (capture_status == c10::cuda::CaptureStatus::None)
+        drain_barrier_releases();
     static std::mutex mutex;
     // Epoch barriers retain their grid ID. Counter barriers return to zero.
     static std::unordered_map<c10::cuda::CUDAStream, std::array<torch::Tensor, 2>> score_barriers_by_stream;
     const std::lock_guard lock(mutex);
     // Captured kernels may replay on another stream. Even after an eager warmup,
     // independent captures must not share mutable score-barrier state.
-    if (c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::Active) {
-        struct CapturedBarriers {
-            std::array<torch::Tensor, 2> buffers;
-            // Earlier nodes still reference the old allocation when a later
-            // invocation in the same capture requires a larger workspace.
-            std::vector<torch::Tensor> retired;
-        };
+    if (capture_status == c10::cuda::CaptureStatus::Active) {
         // Different recording streams can form parallel branches of one graph.
         using CaptureKey = std::tuple<int, unsigned long long, uintptr_t>;
         static std::map<CaptureKey, std::weak_ptr<CapturedBarriers>> captures;
@@ -76,15 +121,13 @@ static torch::Tensor get_score_barriers(const torch::TensorOptions& options, con
                 else ++it;
             }
             captured = std::make_shared<CapturedBarriers>();
-            auto owner = std::make_unique<std::shared_ptr<CapturedBarriers>>(captured);
+            auto owner = std::make_unique<CapturedBarrierOwner>(CapturedBarrierOwner{captured});
+            // Initialize the process-lifetime queue on this host thread, not
+            // on the first CUDA destructor callback during shutdown.
+            deferred_barrier_releases();
             cudaUserObject_t object;
-            DG_CUDA_RUNTIME_CHECK(cudaUserObjectCreate(&object, owner.get(), [](void* pointer) {
-                // CUDA callbacks cannot call CUDA; destroying a Tensor may
-                // reach the CUDA allocator, so release it on a separate thread.
-                std::thread([pointer] {
-                    delete static_cast<std::shared_ptr<CapturedBarriers>*>(pointer);
-                }).detach();
-            }, 1, cudaUserObjectNoDestructorSync));
+            DG_CUDA_RUNTIME_CHECK(cudaUserObjectCreate(&object, owner.get(), defer_barrier_release,
+                                                      1, cudaUserObjectNoDestructorSync));
             owner.release();
             const auto retained = cudaGraphRetainUserObject(graph, object, 1, cudaGraphUserObjectMove);
             if (retained != cudaSuccess) {
@@ -140,7 +183,7 @@ static torch::Tensor get_score_barriers(const torch::TensorOptions& options, con
  *
  * Notes:
  *     S = num_shared_experts when use_shared_as_routed, else 0; K' = K + S.
- *     pre_dispatch_out requires out with C rows. Active rows are quantized per
+ *     pre_dispatch_out requires out with C rows and H <= 8192. Active rows are quantized per
  *     128 elements; routing rows [T,C) become (-1,0). Eligible persistent decode
  *     projections fuse this work. Eligible prefill calls fuse their two-warpgroup
  *     projection, routing and optional quantization; other SM90 calls use pre-dispatch afterward.
@@ -179,13 +222,19 @@ bf16_mega_gate(const torch::Tensor& x,
                    num_routed_experts % static_cast<int>(mega_gate_layout::kNumExpertsPerLaneVector) == 0);
 
     const auto device = x.device();
-    const auto check_dense = [&](const torch::Tensor& tensor, const at::IntArrayRef& shape, const torch::ScalarType& dtype) {
+    const auto check_dense = [&](const torch::Tensor& tensor, const at::IntArrayRef& shape,
+                                 const torch::ScalarType& dtype, const uintptr_t alignment = 1) {
         DG_HOST_ASSERT(tensor.sizes() == shape and tensor.scalar_type() == dtype);
         DG_HOST_ASSERT(tensor.is_contiguous());
         DG_HOST_ASSERT(tensor.device() == device);
+        DG_HOST_ASSERT(reinterpret_cast<uintptr_t>(tensor.data_ptr()) % alignment == 0);
     };
-    check_dense(x, {num_tokens, hidden}, torch::kBFloat16);
-    check_dense(weight, {num_routed_experts, hidden}, torch::kBFloat16);
+    // TMA descriptors and float4/uint4 accesses need aligned storage offsets.
+    constexpr uintptr_t kVectorAlignment = 16;
+    // SM100 first copies bias scalars into its aligned shared cache.
+    const uintptr_t bias_alignment = arch_major == 9 ? kVectorAlignment : alignof(float);
+    check_dense(x, {num_tokens, hidden}, torch::kBFloat16, kVectorAlignment);
+    check_dense(weight, {num_routed_experts, hidden}, torch::kBFloat16, kVectorAlignment);
 
     DG_HOST_ASSERT(num_topk > 0 and num_topk <= num_routed_experts);
     DG_HOST_ASSERT(ep_rank >= 0);
@@ -205,11 +254,11 @@ bf16_mega_gate(const torch::Tensor& x,
     if (mask.has_value())
         check_dense(mask.value(), {num_tokens}, torch::kBool);
     if (bias.has_value())
-        check_dense(bias.value(), {num_routed_experts}, torch::kFloat);
+        check_dense(bias.value(), {num_routed_experts}, torch::kFloat, bias_alignment);
 
     DG_HOST_ASSERT(image_bias.has_value() == image_token_mask.has_value());
     if (image_bias.has_value()) {
-        check_dense(image_bias.value(), {num_routed_experts}, torch::kFloat);
+        check_dense(image_bias.value(), {num_routed_experts}, torch::kFloat, bias_alignment);
         check_dense(image_token_mask.value(), {num_tokens}, torch::kBool);
     }
 
@@ -238,11 +287,14 @@ bf16_mega_gate(const torch::Tensor& x,
     int64_t capacity = num_tokens;
     if (pre_dispatch_out) {
         DG_HOST_ASSERT(out.has_value() and jit->device.get_arch_major() == 9);
+        // All paths must satisfy the separate pre-dispatch fallback's limit,
+        // before the gate can modify caller-provided routing outputs.
+        DG_HOST_ASSERT(hidden <= SM90MegaMoEPreDispatchRuntime::kMaxHidden);
         const auto& [qx, sf] = *pre_dispatch_out;
         DG_HOST_ASSERT(qx.dim() == 2);
         capacity = qx.size(0);
         DG_HOST_ASSERT(capacity >= num_tokens and capacity <= layout::mega_gate::kNumMaxTokens);
-        check_dense(qx, {capacity, hidden}, torch::kFloat8_e4m3fn);
+        check_dense(qx, {capacity, hidden}, torch::kFloat8_e4m3fn, kVectorAlignment);
         check_dense(sf, {capacity, hidden / 128}, torch::kFloat32);
     }
     torch::Tensor topk_idx, topk_weights;
