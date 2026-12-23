@@ -822,22 +822,24 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     // Issue FC1 prefetches after cluster arrival so the other warps can
     // initialize barriers and allocate tensor memory concurrently. Warm
     // the last K slices of the first experts in physical queue order.
-    if constexpr (kDecode and kInlineRoutes and BLOCK_K == 256 and kPackedFP4Weights and
-                  not kUseShuffledWeights and not kUseInterleavedWeights and kHidden >= 7168) {
+    constexpr bool kPrefetchFC1 = kDecode and kInlineRoutes and BLOCK_K == 256 and kPackedFP4Weights and
+        not kUseShuffledWeights and not kUseInterleavedWeights and kHidden >= 7168;
+    constexpr uint32_t kPrefetchSlices = 12;
+    const auto prefetch_fc1 = [&](uint32_t id, uint32_t first) {
         constexpr uint32_t kTilesN = L1_SHAPE_N / BLOCK_N;
         constexpr uint32_t kHalf = kTilesN / 2;
-        constexpr uint32_t kSlices = 12;
-        constexpr uint32_t kFirst = L1_SHAPE_K / BLOCK_K - kSlices;
-        if (warp_idx == kNumDispatchWarps + 1 and cute::elect_one_sync()) {
-            const uint32_t expert = blockIdx.x / kTilesN;
-            const uint32_t tile = blockIdx.x % kTilesN;
-            if (expert < kNumExpertsPerRank) {
-                #pragma unroll
-                for (uint32_t i = 0; i < kSlices; ++ i)
-                    cute::SM90_TMA_LOAD_4D::PREFETCH::copy(
-                        &tensor_map_l1_weights, (kFirst + i) * BLOCK_K, tile % kHalf * BLOCK_N, tile / kHalf, expert);
-            }
+        const uint32_t expert = id / kTilesN;
+        const uint32_t tile = id % kTilesN;
+        if (expert < kNumExpertsPerRank) {
+            #pragma unroll
+            for (uint32_t i = 0; i < kPrefetchSlices; ++ i)
+                cute::SM90_TMA_LOAD_4D::PREFETCH::copy(
+                    &tensor_map_l1_weights, (first + i) * BLOCK_K, tile % kHalf * BLOCK_N, tile / kHalf, expert);
         }
+    };
+    if constexpr (kPrefetchFC1) {
+        if (warp_idx == kNumDispatchWarps + 1 and cute::elect_one_sync())
+            prefetch_fc1(blockIdx.x, L1_SHAPE_K / BLOCK_K - kPrefetchSlices);
     }
 
     // Initialization
@@ -2848,9 +2850,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
-        // Do mainloop by the leader CTA
-        if (is_leader_cta)
+        if (is_leader_cta) {
             scheduler.mainloop(num_tokens, sm_locality_domains);
+        } else if constexpr (kPrefetchFC1 and kHidden == 7168) {
+            // While the leader waits for routing counts, its partner warms
+            // the first K slices of one weight tile per CTA pair.
+            if (cute::elect_one_sync())
+                prefetch_fc1(blockIdx.x & ~1u, 0);
+        }
     } else if (warp_idx >= kNumDispatchWarps + kNumMMANonEpilogueWarps) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_alloc<kNumEpilogueRegisters>();
