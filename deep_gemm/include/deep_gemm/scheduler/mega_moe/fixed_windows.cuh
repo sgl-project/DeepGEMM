@@ -96,15 +96,6 @@ struct FixedWindows {
         weight = weight + 1u == weight_depth() ? 0u : weight + 1u;
     }
 
-    CUTLASS_HOST_DEVICE static constexpr bool load_leading(bool linear1, uint32_t begin, bool replay, bool full) {
-        const bool reverse = linear1 ? begin == 6 or begin == 18 : begin == 0 or begin == 12;
-        return full ? replay == reverse : replay;
-    }
-
-    CUTLASS_HOST_DEVICE static constexpr uint32_t intermediate_swaps(bool linear1) {
-        return linear1 ? 4u : 3u;
-    }
-
     template <typename Run>
     CUTLASS_HOST_DEVICE void visit(bool linear1, bool paired, Run run, bool extra_act_slot = false) {
         const bool deep = shift == 2;

@@ -101,32 +101,6 @@ struct MegaMoEMainloopPlan {
     bool run_base_loop;
 };
 
-struct MegaMoEAccumulatorShadow {
-    static constexpr uint32_t kCols = 40;
-    uint32_t values[kCols];
-
-    CUTLASS_DEVICE void restore(uint32_t addr) const {
-        [&]<size_t... Indices>(cute::index_sequence<Indices...>) {
-            cute::SM100_TMEM_STORE_32dp32b32x::copy(values[Indices]..., addr);
-        }(cute::make_index_sequence<32>{});
-        cute::SM100_TMEM_STORE_32dp32b8x::copy(values[32], values[33], values[34], values[35],
-                                               values[36], values[37], values[38], values[39], addr + 32);
-        cutlass::arch::fence_view_async_tmem_store();
-    }
-
-    CUTLASS_DEVICE void exchange(uint32_t addr, bool initialized) {
-        uint32_t partial[kCols];
-        ptx::tmem_load_32dp32b<32>(addr, partial);
-        ptx::tmem_load_32dp32b<8>(addr + 32, partial + 32);
-        cutlass::arch::fence_view_async_tmem_load();
-        if (initialized)
-            restore(addr);
-        #pragma unroll
-        for (uint32_t col = 0; col < kCols; ++ col)
-            values[col] = partial[col];
-    }
-};
-
 template <
     MegaMoEMainloop kMainloop,
     MmaKind kMmaKind,
@@ -609,7 +583,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                       offsetof(SharedStorage, smem_sfa) + kBarrierStages * sizeof(SharedStorage::smem_sfa[0]) / 2 <= kSFBBase));
     auto* weight_base = math::advance_ptr<b_dtype_t>(smem_buffer, kBBase);
     auto* weight_sf_base = math::advance_ptr<uint32_t>(smem_buffer, kSFBBase);
-    constexpr auto kHandoffBarrier = 0u;
 
     // Send buffers
     constexpr auto pull_layout = layout::Data(kNumBytesPerPull);
@@ -621,8 +594,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     // - SM103UltraK96: 3-chunk SF slots (36 cols/slot for BM=192 -> 3 slots = 108 cols)
     // - SM107K128: 2 MMAs per BLOCK_K=256 stage (no cross-stage grouping, no `Default` tail),
     //   up to 4 SF ring slots (using up to 576-col exclusive TMEM at BM >= 240)
-    constexpr uint32_t kOverlap = kExpertTiles ? MegaMoEAccumulatorShadow::kCols * kNumEpilogueWarpgroups : 0;
-    constexpr uint32_t kAccumStride = UMMA_N - kOverlap;
+    constexpr uint32_t kAccumStride = kExpertTiles ? 176u : UMMA_N;
     const auto accum_offset = [](uint32_t bank, uint32_t rows) {
         return bank * (kExpertTiles and rows <= 128 ? UMMA_N : kAccumStride);
     };
@@ -660,7 +632,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         // Init m-barriers for dispatch
         #pragma unroll
         for (uint32_t i = lane_idx; i < kNumDispatchWarps; i += 32)
-            shared_storage.dispatch_barriers[i].init(kExpertTiles and i == kHandoffBarrier ? 2 * kNumEpilogueThreads : 1);
+            shared_storage.dispatch_barriers[i].init(1);
         cutlass::arch::fence_barrier_init();
     } else if (warp_idx == 2) {
         // Init GEMM barriers
@@ -1526,8 +1498,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 const auto first_map = first_rows == BLOCK_M or not pair ? full_map :
                     &partial_act_maps.maps[static_cast<uint32_t>(task_info.block_phase) - 1]
                                           [first_rows / 2 / layout::MegaMoEPartialActMaps::kRowStep - 1];
-                windows.visit(linear1, pair, [&](uint32_t begin, uint32_t end, bool replay, bool) {
-                    const bool leading = pair and windows.load_leading(linear1, begin, replay, task_info.valid_m == BLOCK_M);
+                windows.visit(linear1, pair, [&](uint32_t begin, uint32_t end, bool leading, bool) {
                     const uint32_t pool = last - uint32_t(leading) * (first_rows / kPageM);
                     const auto map = leading ? first_map : last_map;
                     const uint32_t height = leading ? first_rows / 2u : rows;
@@ -1961,12 +1932,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             };
             task_info_t task_info;
             bool previous_wide = false;
-            uint32_t handoff_phase = 0;
             const bool elected_issuer = kExpertTiles and cute::elect_one_sync();
             const auto issue_lane = [&]() { return kExpertTiles ? elected_issuer : cute::elect_one_sync(); };
             const auto run_mma = [&]<uint32_t RowBound = 0>(uint32_t k_block_idx, uint32_t num_k_blocks, bool publish_accum,
                                      uint32_t accum_stage_idx, uint32_t accum_phase, uint32_t rows,
-                                     cute::UMMA::InstrDescriptorBlockScaled instr_desc, bool final_second = false) {
+                                     cute::UMMA::InstrDescriptorBlockScaled instr_desc) {
                 const bool is_split_k = kSplitSharedK and task_info.is_shared();
                 const auto row_bound = RowBound ? RowBound : rows;
                 const uint32_t accum_addr = tmem_base + accum_offset(accum_stage_idx, row_bound);
@@ -2079,11 +2049,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         utccp_sf_chunk(s0, weight0, 2, sf0, 2);
                         if constexpr (kExpertTiles) {
                             if (k_block_idx == first_block) {
-                                if (RowBound == BLOCK_M and final_second) {
-                                    shared_storage.dispatch_barriers[kHandoffBarrier].wait(handoff_phase);
-                                    handoff_phase ^= 1u;
-                                    ptx::tcgen05_after_thread_sync();
-                                } else if (previous_wide and row_bound > 128) {
+                                if (previous_wide and row_bound > 128) {
                                     shared_storage.tmem_empty_barriers[accum_stage_idx ^ 1u].wait(accum_phase ^ accum_stage_idx ^ 1u);
                                     ptx::tcgen05_after_thread_sync();
                                 }
@@ -2292,22 +2258,18 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 if constexpr (kExpertTiles) {
                     const bool linear1 = task_info.block_phase == sched::BlockPhase::Linear1;
                     windows.prepare(task_info.max_rows(), [](uint32_t, uint32_t) {});
-                    const bool compact = task_info.shares_weight() and task_info.valid_m < BLOCK_M;
                     auto leading_desc = routed_instr_desc;
-                    mma::sm100::update_instr_desc_with_umma_n(leading_desc, compact ? task_info.leading_m() : BLOCK_M);
-                    windows.visit(linear1, task_info.shares_weight(), [&](uint32_t begin, uint32_t end, bool replay, bool final_window) {
-                        const bool leading = compact and replay;
-                        const bool publish = (not compact and not replay) or final_window;
+                    mma::sm100::update_instr_desc_with_umma_n(leading_desc, task_info.leading_m());
+                    windows.visit(linear1, task_info.shares_weight(), [&](uint32_t begin, uint32_t end, bool leading, bool final_window) {
                         const auto pass = current_iter_idx + uint32_t(leading);
-                        current_iter_idx += compact ? 2u * uint32_t(replay and final_window) : uint32_t(publish);
                         const auto width = leading ? task_info.leading_m() : last_n;
                         const auto desc = leading ? leading_desc : last_desc;
                         if (width > 128u)
-                            run_mma.template operator()<BLOCK_M>(begin, end, publish, pass & 1u, (pass >> 1u) & 1u, width, desc,
-                                final_window and replay and not compact);
+                            run_mma.template operator()<BLOCK_M>(begin, end, final_window, pass & 1u, (pass >> 1u) & 1u, width, desc);
                         else
-                            run_mma.template operator()<128>(begin, end, publish, pass & 1u, (pass >> 1u) & 1u, width, desc);
+                            run_mma.template operator()<128>(begin, end, final_window, pass & 1u, (pass >> 1u) & 1u, width, desc);
                     }, task_info.use_extra_act_slot());
+                    current_iter_idx += 1u + uint32_t(task_info.shares_weight());
                 } else {
                     ++ current_iter_idx;
                     run_mma(0, num_k_blocks, true, first_slot, first_phase, last_n, last_desc);
@@ -2373,25 +2335,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         while (pending_second or scheduler.get_next_task(saved_task)) {
             const bool new_claim = not pending_second;
             pending_second = kExpertTiles and new_claim and saved_task.shares_weight();
-            const bool leading = saved_task.valid_m < BLOCK_M ? not new_claim : pending_second;
-            task_info = leading ? saved_task.first_in_pair() : saved_task;
-            const bool swap_accum = pending_second and saved_task.valid_m == BLOCK_M;
-            MegaMoEAccumulatorShadow shadow;
-            const auto shared_cols = epilogue_tmem + kAccumStride + epilogue_wg_idx * MegaMoEAccumulatorShadow::kCols;
-            if constexpr (kExpertTiles) {
-                if (swap_accum) {
-                    const bool linear1 = task_info.block_phase == sched::BlockPhase::Linear1;
-                    #pragma unroll 1
-                    for (uint32_t swap = 0; swap < windows.intermediate_swaps(linear1); ++ swap) {
-                        const auto pass = current_iter_idx ++;
-                        shared_storage.tmem_full_barriers[pass & 1u].wait((pass >> 1u) & 1u);
-                        ptx::tcgen05_after_thread_sync();
-                        shadow.exchange(shared_cols, swap != 0);
-                        ptx::tcgen05_before_thread_sync();
-                        shared_storage.tmem_empty_barriers[pass & 1u].arrive(0u);
-                    }
-                }
-            }
+            task_info = new_claim ? saved_task : saved_task.first_in_pair();
             // Wait UMMA arrival
             const auto accum_stage_idx = current_iter_idx % kNumEpilogueStages;
             const auto accum_phase = (current_iter_idx ++ / kNumEpilogueStages) & 1;
@@ -2417,15 +2361,13 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             const uint32_t n_block_idx = task_info.n_cluster_idx * 2 + (is_leader_cta ? 0u : 1u);
             uint32_t n_idx = n_block_idx * BLOCK_N;
 
-            static_assert(not kExpertTiles or (kUseSimtPull and kNumEpiPrefetchStages == 0 and kOverlap == 80u));
+            static_assert(not kExpertTiles or (kUseSimtPull and kNumEpiPrefetchStages == 0));
             const auto release_tmem = [&]() {
                 ptx::tcgen05_before_thread_sync();
                 shared_storage.tmem_empty_barriers[accum_stage_idx].arrive(0u);
             };
             const auto row_for = [&](uint32_t index, uint32_t width) {
-                if constexpr (not kExpertTiles)
-                    return wg_start_m + index * width;
-                return sched::ExpertPlan::store_row(index, width, wg_start_m, epilogue_wg_idx, accum_stage_idx, swap_accum);
+                return wg_start_m + index * width;
             };
             const auto load_tmem_rows = []<uint32_t Atoms>(uint32_t base, uint32_t (&raw)[Atoms][ATOM_M]) {
                 static_assert(Atoms == 2 or Atoms == 4);
@@ -2462,15 +2404,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     uint32_t (&raw_values)[kNumBuffers][kNumAtomsPerStore][ATOM_M]) {
                 if (s < num_valid_store_blocks) {
                     load_epi_block(s, raw_values);
-                    if (swap_accum and s + 1u == sched::ExpertPlan::handoff_stores(kNumAtomsPerStore * ATOM_M, kOverlap)) {
-                        cutlass::arch::fence_view_async_tmem_load();
-                        ptx::tcgen05_before_thread_sync();
-                        ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
-                        ptx::tcgen05_after_thread_sync();
-                        shadow.restore(shared_cols);
-                        ptx::tcgen05_before_thread_sync();
-                        shared_storage.dispatch_barriers[kHandoffBarrier].arrive(0u);
-                    }
                     if (s + 1 == num_valid_store_blocks) {
                         cutlass::arch::fence_view_async_tmem_load();
                         release_tmem();

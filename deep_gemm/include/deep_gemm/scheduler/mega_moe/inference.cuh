@@ -111,7 +111,7 @@ struct ExpertPlan {
     }
 
     CUTLASS_HOST_DEVICE constexpr uint32_t claims() const {
-        return (rows() + 1u) / 2u;
+        return tokens / 512u + (rows() + 1u) / 2u;
     }
 
     CUTLASS_HOST_DEVICE constexpr uint32_t packed_extent() const {
@@ -124,17 +124,21 @@ struct ExpertPlan {
     }
 
     CUTLASS_HOST_DEVICE constexpr uint32_t row(uint32_t claim) const {
-        if (pair_short_tail() and claim >= tokens / 512u)
-            return claim * 2u;
-        return claim * 2u + uint32_t(claim * 2u + 1u < rows());
+        const auto singles = tokens / 512u * 2u;
+        if (claim < singles)
+            return claim;
+        const auto first = claim * 2u - singles;
+        return first + uint32_t(not pair_short_tail() and first + 1u < rows());
     }
 
     CUTLASS_HOST_DEVICE constexpr uint32_t leading_rows(uint32_t row) const {
-        if (pair_short_tail() and row >= tokens / 512u * 2u)
+        if (row < tokens / 256u)
+            return 0;
+        if (pair_short_tail())
             return row == tokens / 512u * 2u + 2u ? 64u : 0u;
         if ((row & 1u) == 0)
             return 0;
-        if (row <= tokens / 256u)
+        if (row == tokens / 256u)
             return 256u;
         return row == tokens / 256u + 1u and tokens % 256u >= 128u ? 128u : 64u;
     }
@@ -154,17 +158,6 @@ struct ExpertPlan {
         if (token_idx / 128u < tokens / 128u)
             return token_idx % 128u;
         return token_idx % 64u;
-    }
-
-    CUTLASS_HOST_DEVICE static constexpr uint32_t store_row(uint32_t index, uint32_t width, uint32_t group_start,
-                                                           uint32_t group, uint32_t bank, bool handoff) {
-        const auto start = handoff ? (bank ? group * width : 256u - (group + 1u) * width) : group_start;
-        const auto stride = static_cast<int>(width) * (handoff ? (bank ? 2 : -2) : 1);
-        return static_cast<uint32_t>(static_cast<int>(start) + stride * static_cast<int>(index));
-    }
-
-    CUTLASS_HOST_DEVICE static constexpr uint32_t handoff_stores(uint32_t width, uint32_t overlap) {
-        return math::constexpr_ceil_div(overlap, width * 2u);
     }
 
     CUTLASS_HOST_DEVICE static constexpr uint32_t epilogue_span(uint32_t valid_rows) {

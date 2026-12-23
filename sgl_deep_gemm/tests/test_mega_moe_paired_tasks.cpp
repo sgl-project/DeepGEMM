@@ -29,7 +29,7 @@ void check_plan(uint32_t tokens) {
     uint32_t claims = 0;
     for (uint32_t row = 0; row < rows; ++ claims) {
         const bool short_tail = row + 3 == rows and sizes[row + 1] == 64 and sizes[row + 2] < 64;
-        const bool paired = row + 1 < rows and not short_tail;
+        const bool paired = row >= tokens / 512 * 2 and row + 1 < rows and not short_tail;
         const auto last = row + uint32_t(paired);
         const auto leading = paired ? sizes[row] : 0u;
         assert(plan.row(claims) == last and plan.leading_rows(last) == leading);
@@ -189,27 +189,13 @@ struct Pipeline {
         assert(consumer.act_depth() == depth and consumer.weight_depth() == weight_depth);
         Slots resident{}, last_read{}, release{};
         uint32_t consumed = 0, retired = 0, progress[2]{}, extra_uses = 0;
-        const bool full = shape.paired and shape.tail == 256;
-        uint32_t owner = not linear1, active = 0, saved = 0, switches = 0;
+        assert(not shape.paired or shape.tail <= 128);
         consumer.visit(linear1, shape.paired, [&](uint32_t begin, uint32_t end, bool replay, bool final) {
             assert(begin == progress[replay] and end > begin and final == (end == blocks));
             assert(begin % 3 == 0 and (final or end % 3 == 0));
             assert(not shape.paired or end - begin <= weight_depth);
             progress[replay] = end;
             check_scales(begin, end);
-            const bool leading = consumer.load_leading(linear1, begin, replay, full);
-            if (full) {
-                assert(leading == (owner == 0) and active == begin);
-                assert(not final or owner == uint32_t(replay));
-                active = end;
-                if (not replay) {
-                    std::swap(active, saved);
-                    owner ^= 1u;
-                    ++ switches;
-                }
-            } else if (shape.paired) {
-                assert(leading == replay);
-            }
             const auto span = extra and not replay and end - begin == 6 ? 6u : depth;
             for (auto block = begin; block < end; ++ block) {
                 const auto weight = offset + (base - offset + block) % weight_depth;
@@ -240,16 +226,12 @@ struct Pipeline {
             assert(loader.slot == position and loader.phase == phases[position]);
             assert(loader.weight_slot() == consumer.weight_slot());
         }
-        if (full) {
-            assert(active == blocks and saved == blocks);
-            assert(switches == (linear1 ? 5u : 4u) and switches == consumer.intermediate_swaps(linear1) + 1);
-        }
     }
 };
 
 void check_depth_transitions(const Pipeline& previous, uint32_t steps) {
     constexpr Shape shapes[] = {
-        {256, 256, false}, {256, 256, true}, {128, 128, false}, {128, 128, true},
+        {256, 256, false}, {128, 128, false}, {128, 128, true},
         {64, 64, false}, {64, 64, true}, {256, 64, true}, {256, 128, true}, {128, 16, true}
     };
     for (const auto shape : shapes) {
@@ -262,19 +244,6 @@ void check_depth_transitions(const Pipeline& previous, uint32_t steps) {
     }
 }
 
-void check_tmem_handoff(uint32_t width, uint32_t bank) {
-    constexpr uint32_t overlap = 80, gap = 256 - overlap;
-    const auto handoff = ExpertPlan::handoff_stores(width, overlap);
-    assert(handoff == (width == 16 ? 3u : 2u));
-    for (uint32_t index = 0; index < 256 / width; ++ index) {
-        const auto step = index / 2, group = index % 2;
-        const auto row = ExpertPlan::store_row(step, width, group * 128, group, bank, true);
-        assert(row == (bank ? index * width : 256 - (index + 1) * width));
-        const auto column = bank * gap + row;
-        assert(step < handoff or column + width <= gap or column >= 256);
-    }
-}
-
 int main() {
     for (uint32_t tokens = 0; tokens <= 4096; ++ tokens)
         check_plan(tokens);
@@ -284,7 +253,4 @@ int main() {
     }
     check_queue(65535, true);
     check_depth_transitions({}, 4);
-    for (auto width : {16u, 32u})
-        for (auto bank : {0u, 1u})
-            check_tmem_handoff(width, bank);
 }
