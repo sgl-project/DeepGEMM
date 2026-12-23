@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cutlass/detail/helper_macros.hpp>
+#include <deep_gemm/common/types.cuh>
 
 namespace deep_gemm::sched {
 
@@ -15,12 +16,10 @@ struct ExpertScaleSlots {
     }
 };
 
-template <uint32_t Depth>
 struct FixedWindows {
-    static_assert(Depth == 9 or Depth == 7 or Depth == 5);
-    static constexpr uint32_t kActStages = Depth;
-    static constexpr uint32_t kWeightStages = Depth == 5 ? 6 : Depth;
-    static constexpr uint32_t kMaxStages = Depth == 5 ? 9 : Depth;
+    static constexpr uint32_t kActStages = kMegaMoEExpertStages;
+    static constexpr uint32_t kWeightStages = 6;
+    static constexpr uint32_t kMaxStages = 9;
     static constexpr uint32_t kTransitionStages = 2;
     uint32_t slot = 0, phase = 0, weight = 0;
     uint32_t shift = 0;
@@ -39,7 +38,6 @@ struct FixedWindows {
 
     template <typename Wait>
     CUTLASS_HOST_DEVICE void prepare(uint32_t rows, Wait wait, bool load_weights = false, uint32_t first_rows = 0) {
-        static_assert(Depth == 5);
         const uint32_t next_shift = rows > 128u ? 0u : rows > 64u ? 1u : 2u;
         if (next_shift == shift)
             return;
@@ -77,16 +75,14 @@ struct FixedWindows {
             issue(block);
             advance();
         };
-        if constexpr (Depth == 5) {
-            static_assert(kTransitionStages == 2);
-            if (deferred or wait_before_second) {
-                issue_stage(begin ++);
-                wait_slots(wait_before_second, wait);
-                wait_before_second = 0;
-                issue_stage(begin ++);
-                wait_slots(deferred, wait);
-                deferred = 0;
-            }
+        static_assert(kTransitionStages == 2);
+        if (deferred or wait_before_second) {
+            issue_stage(begin ++);
+            wait_slots(wait_before_second, wait);
+            wait_before_second = 0;
+            issue_stage(begin ++);
+            wait_slots(deferred, wait);
+            deferred = 0;
         }
         #pragma unroll 1
         for (uint32_t block = begin; block < end; ++ block)
@@ -95,27 +91,23 @@ struct FixedWindows {
 
     CUTLASS_HOST_DEVICE void advance() {
         phases ^= 1u << slot;
-        slot = slot + 1 == (Depth == 5 ? span : act_depth()) ? 0 : slot + 1;
+        slot = slot + 1 == span ? 0 : slot + 1;
         phase = (phases >> slot) & 1u;
-        if constexpr (Depth == 5)
-            weight = weight + 1u == weight_depth() ? 0u : weight + 1u;
+        weight = weight + 1u == weight_depth() ? 0u : weight + 1u;
     }
 
     CUTLASS_HOST_DEVICE static constexpr bool load_leading(bool linear1, uint32_t begin, bool replay, bool full) {
-        if constexpr (Depth != 5)
-            return not replay;
         const bool reverse = linear1 ? begin == 6 or begin == 18 : begin == 0 or begin == 12;
         return full ? replay == reverse : replay;
     }
 
     CUTLASS_HOST_DEVICE static constexpr uint32_t intermediate_swaps(bool linear1) {
-        static_assert(Depth == 5);
         return linear1 ? 4u : 3u;
     }
 
     template <typename Run>
     CUTLASS_HOST_DEVICE void visit(bool linear1, bool paired, Run run, bool extra_act_slot = false) {
-        const bool deep = Depth == 9 or (Depth == 5 and shift == 2);
+        const bool deep = shift == 2;
         const auto linear1_plan = deep ? pack(6, 6, 9, 7) : pack(6, 6, 6, 6, 4);
         const auto linear2_plan = deep ? pack(6, 6, 8) : pack(6, 6, 3, 5);
         const uint32_t total = linear1 ? 7168 / 256 : 5120 / 256;
@@ -123,7 +115,6 @@ struct FixedWindows {
         uint32_t begin = 0;
         do {
             const uint32_t end = paired ? begin + (windows & 15u) : total;
-            const uint32_t start_slot = slot, start_phase = phase;
             const uint32_t start_weight = weight;
             bool replay = false;
             do {
@@ -131,14 +122,8 @@ struct FixedWindows {
                 run(begin, end, replay, end == total);
                 if (not paired)
                     return;
-                if (not replay) {
-                    if constexpr (Depth == 5) {
-                        weight = start_weight;
-                    } else {
-                        slot = start_slot;
-                        phase = start_phase ^ 1u;
-                    }
-                }
+                if (not replay)
+                    weight = start_weight;
                 replay = not replay;
             } while (replay);
             begin = end;

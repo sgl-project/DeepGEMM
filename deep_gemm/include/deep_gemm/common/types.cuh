@@ -45,7 +45,6 @@ enum class MegaMoEWeightLayout {
     // FlashInfer CuTe DSL swap-AB order. L1 per 16 pairs: [u0 .. u15, g0 .. g15]. L2 rows plain,
     // SFs in CUTLASS 128x4 atoms.
     UpGateBlock16       = 3,
-    RowShuffledTile256  = 4,
 };
 
 // SM10x architecture variants
@@ -103,6 +102,7 @@ constexpr CUTLASS_HOST_DEVICE int get_sf_gran_k(const MmaKind& mma_kind) {
 }
 
 static constexpr int kMegaMoEExpertStages = 5;
+static constexpr int kMegaMoEExpertPageM = 64;
 
 // What each MegaMoE mainloop needs: the host picks from it and the kernel static_asserts it
 CUTLASS_HOST_DEVICE constexpr bool is_mega_moe_mainloop_valid(

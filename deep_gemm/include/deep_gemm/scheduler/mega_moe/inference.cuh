@@ -88,14 +88,6 @@ enum class BlockPhase : uint32_t {
     SharedLinear2 = 4
 };
 
-CUTLASS_HOST_DEVICE constexpr uint32_t vertical_claims(uint32_t rows) {
-    return (rows + 1u) / 2u;
-}
-
-CUTLASS_HOST_DEVICE constexpr uint32_t vertical_row(uint32_t claim, uint32_t rows) {
-    return claim * 2u + uint32_t(claim * 2u + 1u < rows);
-}
-
 struct ExpertScaleLayout {
     static constexpr uint32_t kRows = 128;
     uint32_t words_per_row;
@@ -119,7 +111,11 @@ struct ExpertPlan {
     }
 
     CUTLASS_HOST_DEVICE constexpr uint32_t claims() const {
-        return vertical_claims(rows());
+        return (rows() + 1u) / 2u;
+    }
+
+    CUTLASS_HOST_DEVICE constexpr uint32_t packed_extent() const {
+        return (math::constexpr_ceil_div(tokens, uint32_t(kMegaMoEExpertPageM)) << 16) | claims();
     }
 
     CUTLASS_HOST_DEVICE constexpr bool pair_short_tail() const {
@@ -130,7 +126,7 @@ struct ExpertPlan {
     CUTLASS_HOST_DEVICE constexpr uint32_t row(uint32_t claim) const {
         if (pair_short_tail() and claim >= tokens / 512u)
             return claim * 2u;
-        return vertical_row(claim, rows());
+        return claim * 2u + uint32_t(claim * 2u + 1u < rows());
     }
 
     CUTLASS_HOST_DEVICE constexpr uint32_t leading_rows(uint32_t row) const {
@@ -176,52 +172,31 @@ struct ExpertPlan {
     }
 };
 
-template <uint32_t BlockM, uint32_t PageM = BlockM>
-CUTLASS_HOST_DEVICE constexpr uint32_t expert_extent(uint32_t tokens) {
-    static_assert(BlockM == PageM or (BlockM == 256 and PageM == 64));
-    const auto pages = math::constexpr_ceil_div(tokens, PageM);
-    if constexpr (BlockM != PageM)
-        return (pages << 16) | ExpertPlan{tokens}.claims();
-    const auto rows = math::constexpr_ceil_div(tokens, BlockM);
-    return (pages << 16) | vertical_claims(rows);
-}
-
 struct PairedClaim {
-    uint32_t claim, column, claim_end;
-};
-
-struct PairedTile {
-    uint32_t row, column, pool, claim_end;
+    uint32_t claim, column;
 };
 
 static constexpr uint32_t kExpertStripe = 14;
 
-template <uint32_t LocalN, uint32_t Width, uint32_t Run = 1>
+template <uint32_t LocalN, uint32_t Run>
 CUTLASS_HOST_DEVICE constexpr PairedClaim stripe_claim(uint32_t linear, uint32_t column, uint32_t total) {
-    static_assert(Width > 0 and Run > 0 and LocalN % Run == 0);
+    static_assert(LocalN % Run == 0);
+    constexpr auto Width = kExpertStripe;
     const auto base = linear / Width * Width;
     const auto end = base + Width;
     if (end > total)
-        return {linear, column, linear + 1u};
+        return {linear, column};
     const auto ticket = (linear - base) * LocalN + column;
     const auto col = ticket / (Width * Run) * Run + ticket % Run;
-    return {base + ticket / Run % Width, col, end};
+    return {base + ticket / Run % Width, col};
 }
 
 template <uint32_t LocalN>
-CUTLASS_HOST_DEVICE constexpr PairedTile paired_tile(uint32_t start, uint32_t rows, uint32_t linear,
-                                                    uint32_t column, uint32_t domain) {
-    const auto base = start & 0xffffu;
-    const auto ticket = stripe_claim<LocalN, 2>(linear - base, column, vertical_claims(rows));
-    const auto row = vertical_row(ticket.claim, rows);
-    return {row, domain * LocalN + ticket.column, (start >> 16) + row, base + ticket.claim_end};
-}
-
-template <uint32_t LocalN>
-CUTLASS_HOST_DEVICE constexpr PairedClaim expert_claim(uint32_t linear, uint32_t column, uint32_t total) {
+CUTLASS_HOST_DEVICE constexpr PairedClaim expert_claim(uint32_t index, uint32_t total) {
+    const auto linear = index / LocalN, column = index % LocalN;
     if (linear < kExpertStripe)
-        return stripe_claim<LocalN, kExpertStripe>(linear, column, total);
-    return stripe_claim<LocalN, kExpertStripe, 2>(linear, column, total);
+        return stripe_claim<LocalN, 1>(linear, column, total);
+    return stripe_claim<LocalN, 2>(linear, column, total);
 }
 
 struct ExpertQueueTicket {
@@ -252,39 +227,7 @@ CUTLASS_HOST_DEVICE constexpr uint32_t dense_expert_priority(uint32_t tiles) {
     return tiles > 4u ? tiles : uint32_t(tiles != 0u);
 }
 
-CUTLASS_HOST_DEVICE constexpr PairedTile expert_tile(uint32_t start, ExpertPlan plan, PairedClaim ticket) {
-    const auto row = plan.row(ticket.claim - (start & 0xffffu));
-    return {row, ticket.column, (start >> 16) + plan.offset(row) / 64u, ticket.claim_end};
-}
-
-CUTLASS_HOST_DEVICE constexpr bool supports_paired_tile(int block_m, int stages, int store_l1, int store_l2, bool expert_tiles) {
-    if (expert_tiles)
-        return block_m == 256 and stages == kMegaMoEExpertStages and store_l1 == 32 and store_l2 == 16;
-    return store_l1 == block_m / 4 and store_l2 == store_l1 and
-           ((block_m == 64 and stages == 9) or (block_m == 128 and stages == 7));
-}
-
-CUTLASS_HOST_DEVICE constexpr int paired_epilogue_stages(int block_m) {
-    return block_m == 64 ? 4 : block_m == 256 ? 2 : 3;
-}
-
-CUTLASS_HOST_DEVICE constexpr int paired_barrier_bytes(int block_m) {
-    return (paired_epilogue_stages(block_m) - 2) * 2 * sizeof(uint64_t);
-}
-
-CUTLASS_HOST_DEVICE constexpr uint32_t paired_warmup_waves(uint32_t required, uint32_t total) {
-    return cute::max(required, math::constexpr_ceil_div(2u * total, 3u));
-}
-
-CUTLASS_HOST_DEVICE constexpr uint32_t paired_startup_experts(uint32_t clusters, uint32_t columns) {
-    return math::constexpr_ceil_div(4u * clusters, columns);
-}
-
-CUTLASS_HOST_DEVICE constexpr bool paired_startup_candidate(uint32_t tokens) {
-    return tokens > 0 and tokens <= 16;
-}
-
-template <bool kHasSharedExperts, bool kWide = false>
+template <bool kHasSharedExperts, bool kExpertTiles = false>
 struct alignas(16) TaskInfo {
     BlockPhase block_phase;
     uint32_t local_expert_idx;
@@ -311,7 +254,7 @@ struct alignas(16) TaskInfo {
              const uint32_t& num_m_blocks = 1,
              const uint32_t& leading_m = 0):
         block_phase(block_phase),
-        local_expert_idx(kWide ? local_expert_idx | (leading_m << 16) : local_expert_idx),
+        local_expert_idx(kExpertTiles ? local_expert_idx | (leading_m << 16) : local_expert_idx),
         m_block_idx(static_cast<uint16_t>(m_block_idx)),
         num_m_blocks(static_cast<uint16_t>(num_m_blocks)),
         n_cluster_idx(pair_n_block_idx),
@@ -333,15 +276,15 @@ struct alignas(16) TaskInfo {
     }
 
     CUTLASS_HOST_DEVICE bool shares_weight() const {
-        return kWide ? leading_m() != 0 : (m_block_idx & 1u) != 0;
+        return leading_m() != 0;
     }
 
     CUTLASS_HOST_DEVICE uint32_t expert_id() const {
-        return kWide ? local_expert_idx & 0xffffu : local_expert_idx;
+        return kExpertTiles ? local_expert_idx & 0xffffu : local_expert_idx;
     }
 
     CUTLASS_HOST_DEVICE uint32_t leading_m() const {
-        return kWide ? local_expert_idx >> 16 : 0u;
+        return kExpertTiles ? local_expert_idx >> 16 : 0u;
     }
 
     CUTLASS_HOST_DEVICE uint32_t max_rows() const {
@@ -349,14 +292,14 @@ struct alignas(16) TaskInfo {
     }
 
     CUTLASS_HOST_DEVICE bool use_extra_act_slot() const {
-        return kWide and leading_m() == 256u and valid_m <= 64u;
+        return leading_m() == 256u and valid_m <= 64u;
     }
 
-    CUTLASS_HOST_DEVICE TaskInfo first_in_pair(uint32_t block_m) const {
+    CUTLASS_HOST_DEVICE TaskInfo first_in_pair() const {
         auto first = *this;
         -- first.m_block_idx;
-        first.pool_block_idx -= kWide ? leading_m() / 64u : 1u;
-        first.valid_m = kWide ? leading_m() : block_m;
+        first.pool_block_idx -= leading_m() / kMegaMoEExpertPageM;
+        first.valid_m = leading_m();
         first.local_expert_idx = expert_id();
         return first;
     }
@@ -450,8 +393,7 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t kNumSharedExperts = 0,
           bool kEnableLPTSwizzle = false,
           bool kL1Lead = false,
-          bool kPairTasks = false,
-          uint32_t kPageM = BLOCK_M,
+          bool kExpertTiles = false,
           uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExpertsPerRank, 32u),
           uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N,
           uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N,
@@ -459,17 +401,17 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t kNumL2Clusters = kNumL2BlockNs / 2>
 struct MegaMoEScheduler {
     static constexpr bool kHasShared = kNumSharedExperts > 0;
-    static constexpr bool kWide = kPairTasks and BLOCK_M == 256 and kPageM == 64;
-    static constexpr uint32_t kSwizzleGroupM = kPairTasks ? 2u : (kEnableLPTSwizzle and not kHasShared) ? 4u : 1u;
-    static_assert(not kPairTasks or (kEnableLPTSwizzle and not kHasShared and not kL1Lead and
-                                    kNumExpertsPerLane <= 2 and kNumRingBlocks < 65536u));
+    static constexpr uint32_t kPageM = kExpertTiles ? kMegaMoEExpertPageM : BLOCK_M;
+    static constexpr uint32_t kSwizzleGroupM = (kEnableLPTSwizzle and not kHasShared) ? 4u : 1u;
+    static_assert(not kExpertTiles or (BLOCK_M == 256 and kEnableLPTSwizzle and not kHasShared and not kL1Lead and
+                                     kNumExpertsPerLane <= 2 and kNumRingBlocks < 65536u and kNumLocalityDomains == 1));
     // The L1 lead coverage assumes one M block per L2 chunk
     DG_STATIC_ASSERT(not (kL1Lead and kEnableLPTSwizzle), "The L1 lead needs the linear expert order");
     static constexpr uint32_t SHARED_L1_SHAPE_N = L1_SHAPE_N * kNumSharedExperts;
     static constexpr uint32_t SHARED_L1_SHAPE_K = L1_SHAPE_K;
     static constexpr uint32_t SHARED_L2_SHAPE_N = L2_SHAPE_N;
     static constexpr uint32_t SHARED_L2_SHAPE_K = L2_SHAPE_K * kNumSharedExperts;
-    using task_info_t = TaskInfo<kHasShared, kWide>;
+    using task_info_t = TaskInfo<kHasShared, kExpertTiles>;
 
     DG_STATIC_ASSERT(L1_SHAPE_N % (BLOCK_N * 2) == 0, "Invalid shape");
     DG_STATIC_ASSERT(L2_SHAPE_N % (BLOCK_N * 2) == 0, "Invalid shape");
@@ -609,7 +551,7 @@ struct MegaMoEScheduler {
             stored_num_tokens_per_expert[i] = raw_tokens[i];
             stored_expert_id[i] = expert_idx;
             if constexpr (kEnableLPTSwizzle and not kHasShared and kNumExpertsPerRank <= 64u and kNumExpertsPerRank > 1u) {
-                num_m_blocks[i] = kWide ? ExpertPlan{raw_tokens[i]}.rows() : math::ceil_div(raw_tokens[i], BLOCK_M);
+                num_m_blocks[i] = kExpertTiles ? ExpertPlan{raw_tokens[i]}.rows() : math::ceil_div(raw_tokens[i], BLOCK_M);
                 lane_max_nb = cute::max(lane_max_nb, num_m_blocks[i]);
             }
         }
@@ -622,7 +564,7 @@ struct MegaMoEScheduler {
         if constexpr (kEnableLPTSwizzle and not kHasShared and kNumExpertsPerRank <= 64u and kNumExpertsPerRank > 1u) {
             uint32_t max_m_blocks = __reduce_max_sync(0xffffffffu, lane_max_nb);
             if (max_m_blocks >= 3u) {
-                if constexpr (kWide and kNumExpertsPerRank > kExpertStripe) {
+                if constexpr (kExpertTiles and kNumExpertsPerRank > kExpertStripe) {
                     uint32_t experts_with_full_page = 0;
                     #pragma unroll
                     for (uint32_t part = 0; part < kNumExpertsPerLane; ++ part)
@@ -635,13 +577,13 @@ struct MegaMoEScheduler {
                         max_m_blocks = dense_expert_priority(max_m_blocks);
                     }
                 }
-                if constexpr (kPairTasks) {
-                    constexpr auto limit = paired_startup_experts(kNumSMs / 2, kNumL1Clusters);
+                if constexpr (kExpertTiles) {
+                    constexpr auto limit = math::constexpr_ceil_div(2u * kNumSMs, kNumL1Clusters);
                     constexpr auto priority = kNumRingBlocks + 1u;
                     uint32_t preceding = 0;
                     #pragma unroll
                     for (uint32_t part = 0; part < kNumExpertsPerLane; ++ part) {
-                        const bool candidate = paired_startup_candidate(raw_tokens[part]);
+                        const bool candidate = raw_tokens[part] > 0 and raw_tokens[part] <= 16;
                         const auto mask = __ballot_sync(0xffffffffu, candidate);
                         const auto position = preceding + __popc(mask & ((1u << lane_idx) - 1u));
                         if (candidate and position < limit)
@@ -674,7 +616,7 @@ struct MegaMoEScheduler {
                         for (uint32_t j = 0; j < kNumExpertsPerLane; ++ j) {
                             const uint32_t slot = j * 32u + lane_idx;
                             if (slot >= num_slotted and slot < num_slotted + num_in_mask) {
-                                if constexpr (kWide) {
+                                if constexpr (kExpertTiles) {
                                     src_lane[j] = slot - num_slotted;
                                     selected_masks[j] = mask;
                                 } else {
@@ -694,7 +636,7 @@ struct MegaMoEScheduler {
                 }
                 #pragma unroll
                 for (uint32_t j = 0; j < kNumExpertsPerLane; ++ j) {
-                    if constexpr (kWide)
+                    if constexpr (kExpertTiles)
                         src_lane[j] = get_kth_set_bit(selected_masks[j], src_lane[j]);
                     uint32_t num_tokens = 0;
                     #pragma unroll
@@ -711,7 +653,7 @@ struct MegaMoEScheduler {
             }
         }
 
-        if constexpr (not kPairTasks)
+        if constexpr (not kExpertTiles)
             num_total_m_blocks = get_num_total_pool_blocks();
     }
 
@@ -740,29 +682,27 @@ struct MegaMoEScheduler {
     }
 
     CUTLASS_DEVICE void init_l1_schedule() {
-        if constexpr (kPairTasks) {
+        if constexpr (kExpertTiles) {
             uint32_t prefix = 0;
             #pragma unroll
             for (uint32_t part = 0; part < kNumExpertsPerLane; ++ part) {
-                const auto extent = expert_extent<BLOCK_M, kPageM>(stored_num_tokens_per_expert[part]);
+                const auto extent = ExpertPlan{stored_num_tokens_per_expert[part]}.packed_extent();
                 paired_ends[part] = prefix + math::warp_inclusive_sum(extent, ptx::get_lane_idx());
                 prefix = ptx::exchange(paired_ends[part], 31);
                 if (part == 0)
                     paired_split = prefix & 0xffffu;
             }
             num_total_m_blocks = prefix & 0xffffu;
-        }
-        if constexpr (kWide)
             return;
+        }
         // Each domain claims L1 tasks from its own queue, one per CTA pair and wave. Size the waves by this domain's
         // CTA pairs: with the even-split count, the smaller domain's L2 claims can catch up with its unclaimed L1
         // tasks, and every scheduler then waits in `get_next_task` with none left to claim them.
         const uint32_t num_wave_clusters = get_num_domain_clusters() * kNumLocalityDomains;
         const uint32_t num_total_l1_tasks = num_total_m_blocks * kNumL1Clusters;
         const uint32_t num_total_l1_waves = math::ceil_div(num_total_l1_tasks, num_wave_clusters);
-        const uint32_t required_waves = get_num_l1_warmup_waves(
+        const uint32_t min_l1_warmup_waves = get_num_l1_warmup_waves(
             num_total_m_blocks, num_wave_clusters, kNumL1Clusters, kNumL2Clusters, static_cast<int>(kSwizzleGroupM));
-        const uint32_t min_l1_warmup_waves = kPairTasks ? paired_warmup_waves(required_waves, num_total_l1_waves) : required_waves;
 
         // Issue every L1 task before the first L2 task when little L1 work is left after the warmup waves:
         // at most one extra L1 wave, or `kMaxDecodeL1FirstExtraWaves` with decode tiles (`BLOCK_M <= 64`).
@@ -796,28 +736,6 @@ struct MegaMoEScheduler {
                                            const uint32_t& shape_k,
                                            uint32_t* out_chunk_end_block = nullptr) const {
         constexpr uint32_t kNumLocalClusters = kNumClusters / kNumLocalityDomains;
-        if constexpr (kPairTasks) {
-            PairedClaim ticket{linear_m_block, local_n_cluster_idx, linear_m_block + 1u};
-            if constexpr (kWide)
-                ticket = expert_claim<kNumLocalClusters>(linear_m_block, local_n_cluster_idx, num_total_m_blocks);
-            const auto part = uint32_t(kNumExpertsPerLane == 2 and ticket.claim >= paired_split);
-            const auto end = paired_ends[part];
-            const auto mask = __ballot_sync(0xffffffffu, ticket.claim < (end & 0xffffu));
-            const uint32_t owner = __ffs(mask) - 1;
-            const auto tokens = ptx::exchange(stored_num_tokens_per_expert[part], owner);
-            const auto expert = ptx::exchange(stored_expert_id[part], owner);
-            const auto start = ptx::exchange(end, owner) - expert_extent<BLOCK_M, kPageM>(tokens);
-            const ExpertPlan plan{tokens};
-            const auto rows = kWide ? plan.rows() : math::ceil_div(tokens, BLOCK_M);
-            const auto tile = kWide ? expert_tile(start, plan, ticket) :
-                paired_tile<kNumLocalClusters>(start, rows, ticket.claim, ticket.column, domain_idx);
-            if (not kWide and out_chunk_end_block != nullptr)
-                *out_chunk_end_block = tile.claim_end;
-            const auto valid_m = kWide ? plan.offset(tile.row + 1u) - plan.offset(tile.row) :
-                cute::min(tokens - tile.row * BLOCK_M, BLOCK_M);
-            return task_info_t(block_phase, expert, tile.row, tile.column, tile.pool, valid_m, shape_n, shape_k,
-                               rows, kWide ? plan.leading_rows(tile.row) : 0u);
-        }
         const uint32_t lane_idx = ptx::get_lane_idx();
         const uint32_t base_n_cluster = domain_idx * kNumLocalClusters + local_n_cluster_idx;
 
@@ -897,27 +815,39 @@ struct MegaMoEScheduler {
                                           uint32_t& m_block_idx, uint32_t& local_n_cluster_idx, uint32_t& domain_idx) const {
         if (get_next_task_idx<kNumClusters>(task_count_ptr, sm_locality_domain_idx, num_m_blocks, m_block_idx, local_n_cluster_idx, domain_idx))
             return true;
-        return kNumLocalityDomains > 1 and (kPairTasks or num_m_blocks * kNumClusters >= kNumMinStealWaves * (kNumSMs / 2)) and
+        return kNumLocalityDomains > 1 and num_m_blocks * kNumClusters >= kNumMinStealWaves * (kNumSMs / 2) and
                get_next_task_idx<kNumClusters>(task_count_ptr, sm_locality_domain_idx ^ 1, num_m_blocks, m_block_idx, local_n_cluster_idx, domain_idx);
     }
 
-    CUTLASS_DEVICE task_info_t get_next_task() {
-        if constexpr (kWide) {
-            static_assert(kNumLocalityDomains == 1u);
-            const auto index = get_next_local_task_idx(workspace.get_l1_task_count_ptr(), 0u);
-            if (index >= num_total_m_blocks * (kNumL1Clusters + kNumL2Clusters))
-                return task_info_t();
-            const auto task = expert_queue_ticket<kNumL1Clusters, kNumL2Clusters>(index, num_total_m_blocks, dense_schedule);
-            if (task.linear1)
-                return create_task<kNumL1Clusters>(BlockPhase::Linear1, task.index / kNumL1Clusters,
-                                                  task.index % kNumL1Clusters, 0u, L1_SHAPE_N, L1_SHAPE_K);
-            return create_task<kNumL2Clusters>(BlockPhase::Linear2, task.index / kNumL2Clusters,
-                                              task.index % kNumL2Clusters, 0u, L2_SHAPE_N, L2_SHAPE_K);
-        }
-        return get_next_regular_task();
+    template <bool Linear1>
+    CUTLASS_DEVICE task_info_t create_expert_task(uint32_t index) const {
+        const auto ticket = expert_claim<Linear1 ? kNumL1Clusters : kNumL2Clusters>(index, num_total_m_blocks);
+        const auto part = uint32_t(kNumExpertsPerLane == 2 and ticket.claim >= paired_split);
+        const auto end = paired_ends[part];
+        const uint32_t owner = __ffs(__ballot_sync(0xffffffffu, ticket.claim < (end & 0xffffu))) - 1;
+        const auto tokens = ptx::exchange(stored_num_tokens_per_expert[part], owner);
+        const auto expert = ptx::exchange(stored_expert_id[part], owner);
+        const ExpertPlan plan{tokens};
+        const auto start = ptx::exchange(end, owner) - plan.packed_extent();
+        const auto row = plan.row(ticket.claim - (start & 0xffffu));
+        const auto pool = (start >> 16) + plan.offset(row) / kPageM;
+        const auto valid = plan.offset(row + 1u) - plan.offset(row);
+        return task_info_t(Linear1 ? BlockPhase::Linear1 : BlockPhase::Linear2, expert, row, ticket.column, pool, valid,
+                           Linear1 ? L1_SHAPE_N : L2_SHAPE_N, Linear1 ? L1_SHAPE_K : L2_SHAPE_K,
+                           plan.rows(), plan.leading_rows(row));
     }
 
-    CUTLASS_DEVICE task_info_t get_next_regular_task() {
+    CUTLASS_DEVICE task_info_t get_next_expert_task() {
+        const auto index = get_next_local_task_idx(workspace.get_l1_task_count_ptr(), 0u);
+        if (index >= num_total_m_blocks * (kNumL1Clusters + kNumL2Clusters))
+            return task_info_t();
+        const auto task = expert_queue_ticket<kNumL1Clusters, kNumL2Clusters>(index, num_total_m_blocks, dense_schedule);
+        if (task.linear1)
+            return create_expert_task<true>(task.index);
+        return create_expert_task<false>(task.index);
+    }
+
+    CUTLASS_DEVICE task_info_t get_next_task() {
         uint32_t m_block_idx, local_n_cluster_idx, domain_idx;
         while (true) {
             bool want_l1 = num_sched_l1_waves != kNumSchedL1WavesDone and num_sched_l1_waves;
@@ -971,6 +901,7 @@ struct MegaMoEScheduler {
                 if (not get_next_task_idx<kNumL2Clusters>(workspace.get_l2_task_count_ptr(), num_total_m_blocks, m_block_idx, local_n_cluster_idx, domain_idx))
                     break;
 
+                // The next task should be L1 (L1 lead: the counters decide)
                 if (not use_l1_lead and num_sched_l1_waves != kNumSchedL1WavesDone)
                     num_sched_l1_waves = 1;
 
@@ -982,20 +913,8 @@ struct MegaMoEScheduler {
                 // Wait until all required L1 tasks are fetched from all scheduling queues
                 const auto num_required_l1_tasks = chunk_end_block * (kNumL1Clusters / kNumLocalityDomains);
                 #pragma unroll
-                for (uint32_t i = 0; i < kNumLocalityDomains; ++ i) {
-                    const auto counts = workspace.get_l1_task_count_ptr();
-                    if constexpr (kPairTasks) {
-                        while (__any_sync(0xffffffff, ptx::ld_volatile(counts + i) < num_required_l1_tasks)) {
-                            if (not get_next_task_idx<kNumL1Clusters>(counts, i, num_total_m_blocks, m_block_idx, local_n_cluster_idx, domain_idx))
-                                break;
-                            publish_task(create_task<kNumL1Clusters>(BlockPhase::Linear1, m_block_idx, local_n_cluster_idx,
-                                                                    domain_idx, L1_SHAPE_N, L1_SHAPE_K), ptx::get_lane_idx());
-                            task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
-                        }
-                    } else {
-                        while (ptx::ld_volatile(counts + i) < num_required_l1_tasks) {}
-                    }
-                }
+                for (uint32_t i = 0; i < kNumLocalityDomains; ++ i)
+                    while (ptx::ld_volatile(workspace.get_l1_task_count_ptr() + i) < num_required_l1_tasks) {}
                 return task_info;
             }
         }
@@ -1063,7 +982,10 @@ struct MegaMoEScheduler {
         task_info_t task_info;
         do {
             task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
-            task_info = get_next_task();
+            if constexpr (kExpertTiles)
+                task_info = get_next_expert_task();
+            else
+                task_info = get_next_task();
             if (task_info.is_valid()) publish_task(task_info, lane_idx);
         } while (task_info.is_valid());
 

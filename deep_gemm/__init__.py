@@ -330,7 +330,6 @@ from .mega import (
     SymmBuffer,
     MegaMoECombineEpilogue,
     transform_weights_for_mega_moe,
-    tile_trtllm_nvfp4,
     transform_scales_for_mega_moe,
     fp8_fp4_mega_moe,
     nvfp4_mega_moe,
