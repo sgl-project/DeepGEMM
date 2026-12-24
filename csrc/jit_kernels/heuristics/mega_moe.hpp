@@ -288,6 +288,8 @@ static MegaMoEWeightLayout parse_weight_layout(const std::string& weight_layout_
         return MegaMoEWeightLayout::RowShuffled;
     if (weight_layout_str == "gate_up_interleaved")
         return MegaMoEWeightLayout::GateUpInterleaved;
+    if (weight_layout_str == "gate_up_concat")
+        return MegaMoEWeightLayout::GateUpConcat;
     DG_HOST_ASSERT(weight_layout_str == "up_gate_block16");
     return MegaMoEWeightLayout::UpGateBlock16;
 }
@@ -298,6 +300,7 @@ static std::string to_weight_layout_name(const MegaMoEWeightLayout& weight_layou
         case MegaMoEWeightLayout::RowShuffled:          return "MegaMoEWeightLayout::RowShuffled";
         case MegaMoEWeightLayout::GateUpInterleaved:    return "MegaMoEWeightLayout::GateUpInterleaved";
         case MegaMoEWeightLayout::UpGateBlock16:        return "MegaMoEWeightLayout::UpGateBlock16";
+        case MegaMoEWeightLayout::GateUpConcat:         return "MegaMoEWeightLayout::GateUpConcat";
     }
     DG_HOST_UNREACHABLE("Unknown weight layout");
 }

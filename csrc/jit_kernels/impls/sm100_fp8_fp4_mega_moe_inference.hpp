@@ -155,6 +155,7 @@ static void sm100_fp8_fp4_mega_moe(
     const bool use_shuffled_weights = weight_layout == MegaMoEWeightLayout::RowShuffled;
     const bool use_up_gate_block16 = weight_layout == MegaMoEWeightLayout::UpGateBlock16;
     const bool use_interleaved_weights = weight_layout == MegaMoEWeightLayout::GateUpInterleaved or use_up_gate_block16;
+    const bool use_concat_weights = weight_layout == MegaMoEWeightLayout::GateUpConcat;
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
     const auto num_ring_tokens = static_cast<int>(l1_acts.size(0));
@@ -190,9 +191,13 @@ static void sm100_fp8_fp4_mega_moe(
     }
     if (use_shuffled_weights) {
         // TRT weights are addressed as one `[E * N, K]` matrix
-        DG_HOST_ASSERT(mma_kind == MmaKind::NVFP4);
+        DG_HOST_ASSERT(mma_kind == MmaKind::NVFP4 or
+                       (mma_kind == MmaKind::MXFP8FP4 and l1_weights.scalar_type() == torch::kFloat8_e4m3fn));
         DG_HOST_ASSERT(l1_weights.is_contiguous() and l2_weights.is_contiguous());
     }
+    if (use_concat_weights)
+        DG_HOST_ASSERT(mma_kind == MmaKind::MXFP8FP4 and is_gated and
+                       config.block_n % 16 == 0 and not uses_packed_fp4_weights(config.mainloop));
 
     // Make tensormap
     const bool is_packed_fp4 = mma_kind == MmaKind::NVFP4 or mma_kind == MmaKind::MXFP4;
@@ -222,7 +227,17 @@ static void sm100_fp8_fp4_mega_moe(
                                                         1, 0, 0, false,
                                                         sf_smem_outer_dim, static_cast<int>(l1_acts_sf.stride(-1)));
     // TRT L1 rows are addressed as one 2D `[E * N, K]` matrix; the rest use the localizable 4D layout
-    const auto tensor_map_l1_weights = use_interleaved_weights ?
+    const auto make_concat_l1_tma_desc = [&](const torch::Tensor& t, const int& half_rows, const int& num_groups) {
+        // `[gate; up]` rows load as (K, 8 rows, gate/up half, 16-row group, expert) into the 8-row interleaved SMEM tile
+        const auto row_stride = t.stride(-2);
+        return make_tma_5d_desc(t, hidden, 8, 2, half_rows / 8, num_groups,
+                                block_k_inner, 8, 2, config.load_block_n / 16, 1,
+                                row_stride, half_rows * row_stride, 8 * row_stride, 2 * half_rows * row_stride,
+                                config.swizzle_weights_mode);
+    };
+    const auto tensor_map_l1_weights = use_concat_weights ?
+        make_concat_l1_tma_desc(l1_weights, intermediate_hidden, num_experts_per_rank) :
+        use_interleaved_weights ?
         make_interleaved_l1_tma_desc(l1_weights, weight_inner(hidden),
                                      num_experts_per_rank * intermediate_hidden * 2,
                                      config.load_block_n, is_packed_fp4, use_up_gate_block16) :
@@ -300,8 +315,9 @@ static void sm100_fp8_fp4_mega_moe(
         config.sf_block_m, kGranK,
         1, 0, 0, false,
         sf_smem_outer_dim, static_cast<int>(shared_l1_acts_sf.stride(-1))) : tensor_map_l1_acts_sf;
-    const auto tensor_map_shared_l1_weights = num_shared_experts > 0 ?
-        make_tma_weights_2d_desc(weight_tensor(shared_l1_weights), shared_block_k_inner, config.load_block_n, shared_weights_swizzle_mode) : tensor_map_l1_weights;
+    const auto tensor_map_shared_l1_weights = num_shared_experts == 0 ? tensor_map_l1_weights :
+        use_concat_weights ? make_concat_l1_tma_desc(shared_l1_weights, shared_intermediate_hidden, 1) :
+        make_tma_weights_2d_desc(weight_tensor(shared_l1_weights), shared_block_k_inner, config.load_block_n, shared_weights_swizzle_mode);
     const auto tensor_map_shared_l1_weights_sf = num_shared_experts > 0 ? make_tma_sf_desc(
         cute::UMMA::Major::MN, shared_l1_weights_sf,
         shared_intermediate_hidden * 2, hidden,
