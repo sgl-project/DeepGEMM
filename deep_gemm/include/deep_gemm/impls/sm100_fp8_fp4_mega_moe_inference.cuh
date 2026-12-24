@@ -1415,17 +1415,22 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             (kDecode and kFastDispatchMode == 1 and kNumPullGroups >= kNumExpertsPerRank);
         constexpr uint32_t kGroupsPerExpert = kExpertPull ? kNumPullGroups / kNumExpertsPerRank : 1;
 
-        // FC1 starts in expert order. Pull the first tile of each of its
-        // first three experts while the rest of the counts are in flight.
+        // Pull the first tile of the leading experts as individual counts
+        // arrive. The larger tile can fit two rows from each source.
         // Reserve whole CTAs because their dispatch warps share a barrier.
         // Leave at least half of the pull groups for the remaining rows.
-        constexpr uint32_t kLeadExperts = 3;
-        constexpr uint32_t kLeadGroups = 56;
+        constexpr uint32_t kLeadExperts = BLOCK_M == 96 ? 2 : 3;
+        constexpr uint32_t kLeadGroups = BLOCK_M == 96 ? 80 : 56;
         constexpr uint32_t kLeadWorkers = kLeadExperts * kLeadGroups;
-        constexpr bool kLeadPull = kDecode and kWidePull and not kExpertPull and BLOCK_M == 64 and
+        constexpr bool kLeadPull = kDecode and kWidePull and not kExpertPull and (BLOCK_M == 64 or BLOCK_M == 96) and
             kHidden == 7168 and kNumRanks == 32 and kNumExpertsPerRank == 18 and
             kNumPullGroups >= 2 * kLeadWorkers and kNumDispatchWarps == 4;
         DG_STATIC_ASSERT(kLeadGroups % 8 == 0 and kLeadGroups >= 32, "Incomplete leading pull group");
+        constexpr bool kTwoRows = kLeadPull and BLOCK_M == 96;
+        constexpr uint32_t kDirectRows = kTwoRows ? 2 : 1;
+        constexpr uint32_t kDirectSlots = kNumRanks * kDirectRows;
+        DG_STATIC_ASSERT(not kLeadPull or kDirectSlots <= BLOCK_M and kDirectSlots <= kLeadGroups,
+                         "Direct slots must fit in one tile and pull round");
         constexpr uint32_t kReserved = kLeadPull ? kLeadWorkers : 0;
         bool lead = kLeadPull and pull_group < kReserved;
         uint64_t source_count = 0;
@@ -1575,22 +1580,34 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         // leading expert fits in the first ring wave. Otherwise a group
         // could wait on a slot it still needs to fill in the shared loop.
         const auto can_rejoin = [&]() {
-            // Bring the reserved groups back when a leading expert spills.
+            // On larger tiles there is enough remaining work to rejoin
+            // even when every leading expert fits in a single tile.
             const auto rows = scheduler.stored_num_tokens_per_expert[0];
-            return __any_sync(0xffffffff, lane_idx < kLeadExperts and rows > BLOCK_M) and
+            return (kTwoRows or __any_sync(0xffffffff, lane_idx < kLeadExperts and rows > BLOCK_M)) and
                    scheduler.get_pool_block_offset(kLeadExperts - 1) < kNumRingBlocks;
         };
         const uint32_t group = pull_group % kGroups;
+        const uint32_t source = kTwoRows ? group % kNumRanks : group;
+        const uint32_t direct_row = kTwoRows ? group / kNumRanks : 0u;
+        const auto direct_count = [](uint32_t rows) {
+            return kTwoRows ? cute::min(rows, 2u) : static_cast<uint32_t>(rows != 0);
+        };
+        const auto count_direct_rows = [&](uint32_t rows) {
+            if constexpr (kTwoRows)
+                return __reduce_add_sync(0xffffffff, direct_count(rows));
+            else
+                return static_cast<uint32_t>(__popc(__ballot_sync(0xffffffff, rows != 0)));
+        };
         const uint32_t first_token = (kExpertPull or lead) ? group : pull_group - kReserved;
         uint32_t stride = (kExpertPull or lead) ? kGroups : kNumPullGroups;
         uint32_t rank_end = 0, rank_count = 0, first_rows = 0;
         if (kExpertPull or lead) {
             current_expert_idx = pull_group / kGroups;
             if (kEarlyPull or lead) {
-                // Reserve one position per source and one round to discover
+                // Reserve fixed positions per source and one round to discover
                 // the overflow length. Exclude excess groups and sender CTAs.
                 if (current_expert_idx < kNumExpertsPerRank)
-                    expert_end_idx = kNumRanks + stride;
+                    expert_end_idx = kDirectSlots + stride;
             } else {
                 rank_count = static_cast<uint32_t>(source_count);
                 expert_end_idx = __reduce_add_sync(0xffffffff, rank_count);
@@ -1674,9 +1691,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 // In the first round each warp waits only for its source.
                 // Then scan the remaining counts once and stride over the
                 // overflow in rank order, even for a much larger peer batch.
-                const bool first = token_idx < kNumRanks;
-                if (token_idx < kNumRanks + stride) {
-                    if (lane_idx < kNumRanks and (not first or lane_idx == group)) {
+                const bool first = token_idx < kDirectSlots;
+                if (token_idx < kDirectSlots + stride) {
+                    if (lane_idx < kNumRanks and (not first or lane_idx == source)) {
                         const auto ptr = workspace.get_expert_recv_count_ptr(lane_idx, phys_expert_idx);
                         while (((source_count = ptx::ld_acq_sys(ptr)) >> 32) == 0);
                     }
@@ -1686,12 +1703,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     sentinel_ranks = __ballot_sync(0xffffffff, source_count >= kSentinelCountTag);
                     rank_count = static_cast<uint32_t>(source_count);
                     if (not first) {
-                        first_rows = __popc(__ballot_sync(0xffffffff, rank_count != 0));
-                        rank_count -= (rank_count != 0);
+                        first_rows = count_direct_rows(rank_count);
+                        rank_count -= direct_count(rank_count);
                         rank_end = math::warp_inclusive_sum(rank_count, lane_idx);
-                        expert_end_idx = kNumRanks + ptx::exchange(rank_end, 31);
+                        expert_end_idx = kDirectSlots + ptx::exchange(rank_end, 31);
                         if constexpr (kLeadPull)
-                            expert_end_idx = cute::min(expert_end_idx, kNumRanks + BLOCK_M - first_rows);
+                            expert_end_idx = cute::min(expert_end_idx, kDirectSlots + BLOCK_M - first_rows);
                         if (token_idx >= expert_end_idx) {
                             if constexpr (kLeadPull)
                                 continue;
@@ -1701,14 +1718,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     }
                 }
                 if (first) {
-                    if (ptx::exchange(rank_count, group) == 0)
+                    if (ptx::exchange(rank_count, source) <= direct_row)
                         continue;
-                    current_rank_in_expert_idx = group;
-                    token_idx_in_rank = 0;
+                    current_rank_in_expert_idx = source;
+                    token_idx_in_rank = direct_row;
                 } else {
-                    const uint32_t row = token_idx - kNumRanks;
+                    const uint32_t row = token_idx - kDirectSlots;
                     current_rank_in_expert_idx = __popc(__ballot_sync(0xffffffff, rank_end <= row));
-                    token_idx_in_rank = 1 + row - ptx::exchange(rank_end - rank_count, current_rank_in_expert_idx);
+                    token_idx_in_rank = kDirectRows + row - ptx::exchange(rank_end - rank_count, current_rank_in_expert_idx);
                 }
             } else if constexpr (kExpertPull) {
                 // Rank-major rows use a single prefix scan for every iteration.
@@ -1718,15 +1735,15 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 // With one lane per source, a prefix scan locates the row
                 // directly even if source counts are highly skewed.
                 const uint32_t count = stored_rank_count[0];
-                // The first tile places one row from each nonempty source
+                // The first tile places the direct rows from each source
                 // ahead of all remaining rows. Keep this ordering across tiles.
                 const bool spill = kLeadPull and current_expert_idx < kLeadExperts;
-                const auto prefix = spill ? __popc(__ballot_sync(0xffffffff, count != 0)) : 0u;
-                const auto rows = count - (spill and count != 0);
+                const auto prefix = spill ? count_direct_rows(count) : 0u;
+                const auto rows = count - (spill ? direct_count(count) : 0u);
                 const auto row = token_idx_in_expert - prefix;
                 const auto end = math::warp_inclusive_sum(rows, lane_idx);
                 current_rank_in_expert_idx = __popc(__ballot_sync(0xffffffff, end <= row));
-                token_idx_in_rank = row - ptx::exchange(end - rows, current_rank_in_expert_idx) + spill;
+                token_idx_in_rank = row - ptx::exchange(end - rows, current_rank_in_expert_idx) + kDirectRows * spill;
             } else {
                 // Round-robin rank selection via iterative min-peeling
                 uint32_t remaining[kNumRanksPerLane];
@@ -1883,20 +1900,20 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 }
 
                 if (direct) {
-                    // Pack the first row of every nonempty source before the
+                    // Pack the direct rows of each nonempty source before the
                     // overflow rows. Each warp must visit ring slots in pool
                     // order so it never waits on a row it still has to write.
-                    if (token_idx < kNumRanks) {
+                    if (token_idx < kDirectSlots) {
                         uint64_t previous = 0;
-                        if (lane_idx < group) {
+                        if (lane_idx < source) {
                             const auto ptr = workspace.get_expert_recv_count_ptr(lane_idx, phys_expert_idx);
                             while (((previous = ptx::ld_volatile(ptr)) >> 32) == 0);
                         }
-                        token_idx_in_expert = __popc(__ballot_sync(0xffffffff, static_cast<uint32_t>(previous) != 0));
+                        token_idx_in_expert = count_direct_rows(static_cast<uint32_t>(previous)) + direct_row;
                     } else {
-                        token_idx_in_expert = first_rows + (token_idx - kNumRanks);
+                        token_idx_in_expert = first_rows + (token_idx - kDirectSlots);
                     }
-                    if (token_idx < kNumRanks + stride) {
+                    if (token_idx < kDirectSlots + stride) {
                         if constexpr (kLeadPull) {
                             // Earlier counts give the pool offset and this
                             // expert's count determines the padding credit.
@@ -2262,11 +2279,13 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 // The first activation tile waits on remote rows. Use that
                 // time to warm the same columns of a later FC1 weight tile.
                 if constexpr (kPrefetchFC1 and kHidden == 7168 and kNumRanks == 32 and
-                              kNumExpertsPerRank == 18 and kSFChunkK == 128 and BLOCK_M == 64) {
+                              kNumExpertsPerRank == 18 and kSFChunkK == 128 and (BLOCK_M == 64 or BLOCK_M == 96)) {
                     if (first_task and cute::elect_one_sync()) {
                         constexpr uint32_t kTilesN = L1_SHAPE_N / BLOCK_N;
                         const auto tile = task_info.n_cluster_idx * 2 + (is_leader_cta ? 0u : 1u);
-                        prefetch_fc1((task_info.local_expert_idx + 7u) * kTilesN + tile, 0, 8);
+                        constexpr uint32_t kAhead = BLOCK_M == 96 ? 8 : 7;
+                        constexpr uint32_t kSlices = BLOCK_M == 96 ? 4 : 8;
+                        prefetch_fc1((task_info.local_expert_idx + kAhead) * kTilesN + tile, 0, kSlices);
                     }
                     first_task = false;
                 }

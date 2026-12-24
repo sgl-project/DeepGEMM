@@ -72,11 +72,19 @@ def check_decode_combine(hidden):
                 # Add a 65th row to expert 2, leave expert 1 empty and give
                 # the returning pull groups several more tiles to process.
                 ids.fill_(-1)
-                if rank == 0:
-                    ids[:64, 0] = 0
-                    ids[:64, 1] = 2
-                elif rank == 1 and step == 11:
-                    ids[:1, 1] = 2
+                if batch in (97, 128):
+                    # Count two direct rows per peer before the overflow.
+                    # Exercise the last row in the first tile and the first
+                    # row in the next tile with every source contributing.
+                    ids[:3, 0] = 0
+                    if rank == 0 and step == 11:
+                        ids[3, 0] = 0
+                else:
+                    if rank == 0:
+                        ids[:64, 0] = 0
+                        ids[:64, 1] = 2
+                    elif rank == 1 and step == 11:
+                        ids[:1, 1] = 2
                 if rank < 4:
                     ids[:64, 2:] = torch.arange(3, topk + 1, device='cuda')
             elif step == 9:
