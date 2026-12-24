@@ -19,7 +19,9 @@ SM100 Mega MoE sizes `BLOCK_M` from the expected tokens per expert, assuming eve
 
 Set `DG_MEGA_MOE_EXPERT_TILES=1` on all ranks and leave `DG_MEGA_MOE_TILES` unset. This opt-in path uses ordinary TRT-LLM NVFP4 weights, gated activation, hidden size 7168, intermediate size 5120 and plain BF16 combine. It requires SM103 K96, SIMT pull, a full token pool and at most 64 local experts. Unsupported configurations use the regular heuristic.
 
-Each expert takes the largest tile that fits its remaining tokens (256, 128 or 64 rows), masking the last partial page. Each full 512-row span runs as two independent 256-row tasks. In the remaining span, adjacent tiles of the same expert and N group can share one weight load per K window. For example, 448 tokens use a 256 + 128 pair and a separate 64-row task. Activations overwrite a single shared-memory ring only after each slot's last MMA read. Each output retains its own FP32 accumulation and K order.
+Each expert takes the largest tile that fits its remaining tokens (256, 128 or 64 rows), masking the last partial page. Each full 512-row span runs as two independent 256-row tasks. In the remaining span, adjacent tiles of the same expert and N group can share a weight load. Each output retains its own FP32 accumulator and K reduction order.
+
+For a small pair such as 128 + 64, each of six stages holds both activation slices. The two `tcgen05.mma` instructions for a K slice share the weight through the A collector (the kernel swaps the operands). For a pair containing a 256-row tile, the activations instead take turns in the same slots, reusing weights over a K window. For example, 448 tokens use a 256 + 128 pair and a separate 64-row task.
 
 Run the host schedule checks from the repository root, then check bitwise agreement on SM103:
 

@@ -36,7 +36,14 @@ void check_plan(uint32_t tokens) {
         const TaskInfo<false, true> task(BlockPhase::Linear1, 2, last, 7, pool + plan.offset(last) / 64,
                                          sizes[last], 10240, 7168, rows, plan.leading_rows(last));
         assert(task.expert_id() == 2 and task.shares_weight() == paired and task.leading_m() == leading);
-        assert(task.max_rows() == sizes[row]);
+        assert(task.use_collector() == (paired and leading <= 128));
+        assert(task.replay_weights() == (paired and leading == 256));
+        if (task.use_collector()) {
+            assert(task.valid_m <= 64 and task.pipeline_rows() == leading + 64);
+            assert(task.pipeline_rows() <= 192);
+        } else {
+            assert(task.pipeline_rows() == sizes[row]);
+        }
         assert(task.use_extra_act_slot() == (leading == 256 and sizes[last] <= 64));
         if (paired) {
             const auto first = task.first_in_pair();
@@ -72,7 +79,11 @@ void check_queue(uint32_t claims, bool dense) {
 
 struct Shape {
     uint32_t rows, tail;
-    bool paired;
+    bool replay;
+
+    uint32_t first_load() const {
+        return replay ? tail : rows;
+    }
 };
 
 struct Footprint {
@@ -84,7 +95,9 @@ struct Footprint {
     }
 
     static Footprint activation(uint32_t slot, uint32_t rows, uint32_t valid) {
-        return {slot * (rows / 16), valid / 16, slot * (rows == 256 ? 4u : 2u), valid > 128 ? 4u : 2u};
+        const auto stride = rows == 256 ? 16u : rows == 64 ? 4u : 12u;
+        return {slot * stride, valid / 16, slot * (rows == 64 ? 2u : 4u),
+                valid > 128 or (rows == 128 and valid == 128) ? 4u : 2u};
     }
 
     static Footprint weight(uint32_t slot) {
@@ -129,7 +142,7 @@ struct Pipeline {
                 waited = slot;
             };
             loader.prepare(shape.rows, wait, weight, weight ? 0u : shape.tail);
-            loader.visit(linear1, shape.paired, [&](uint32_t begin, uint32_t end, bool, bool) {
+            loader.visit(linear1, shape.replay, [&](uint32_t begin, uint32_t end, bool, bool) {
                 auto cursor = begin;
                 loader.load(begin, end, [&](uint32_t block) {
                     assert(block == cursor and block < end);
@@ -151,7 +164,7 @@ struct Pipeline {
                         return;
                     }
                     const auto write = weight ? Footprint::weight(loader.weight_slot()) :
-                                                Footprint::activation(slot, shape.rows, shape.tail);
+                                                Footprint::activation(slot, shape.rows, shape.first_load());
                     expected_live &= ~(1u << slot);
                     for (uint32_t old = 0; old < depth; ++ old) {
                         if (write.overlaps(Footprint::activation(old, rows, rows)))
@@ -165,15 +178,15 @@ struct Pipeline {
                 }, wait);
                 assert(cursor == end and live == 0);
             }, extra);
-            assert(issued == (linear1 ? 28u : 20u) * (1u + shape.paired));
+            assert(issued == (linear1 ? 28u : 20u) * (1u + shape.replay));
         }
         return loaded;
     }
 
     void run(Shape shape, bool linear1) {
         const auto blocks = linear1 ? 28u : 20u;
-        const auto next = shape.rows == 256 ? 5u : shape.rows == 128 ? 7u : 9u;
-        const bool extra = shape.rows == 256 and shape.tail <= 64;
+        const auto next = shape.rows == 256 ? 5u : shape.rows == 64 ? 9u : 6u;
+        const bool extra = shape.replay and shape.tail <= 64;
         const auto loaded = check_loaders(shape, linear1, next, extra);
         auto base = consumer.weight_slot();
         if (depth != next) {
@@ -186,14 +199,14 @@ struct Pipeline {
         const auto weight_depth = std::max(6u, depth);
         const auto offset = 9 - weight_depth;
         consumer.prepare(rows, [](uint32_t, uint32_t) {});
-        assert(consumer.act_depth() == depth and consumer.weight_depth() == weight_depth);
+        assert(consumer.depth == depth and consumer.weight_depth() == weight_depth);
         Slots resident{}, last_read{}, release{};
         uint32_t consumed = 0, retired = 0, progress[2]{}, extra_uses = 0;
-        assert(not shape.paired or shape.tail <= 128);
-        consumer.visit(linear1, shape.paired, [&](uint32_t begin, uint32_t end, bool replay, bool final) {
+        assert(not shape.replay or shape.tail <= 128);
+        consumer.visit(linear1, shape.replay, [&](uint32_t begin, uint32_t end, bool replay, bool final) {
             assert(begin == progress[replay] and end > begin and final == (end == blocks));
             assert(begin % 3 == 0 and (final or end % 3 == 0));
-            assert(not shape.paired or end - begin <= weight_depth);
+            assert(not shape.replay or end - begin <= weight_depth);
             progress[replay] = end;
             check_scales(begin, end);
             const auto span = extra and not replay and end - begin == 6 ? 6u : depth;
@@ -203,12 +216,14 @@ struct Pipeline {
                 assert(stage.slot == position and stage.phase == phases.at(position) and stage.weight == weight);
                 assert(consumer.slot == position and consumer.phase == stage.phase);
                 assert(consumer.weight_slot() == weight);
-                const auto act = Footprint::activation(position, rows, replay ? rows : shape.tail);
+                const auto act = Footprint::activation(position, rows, replay ? rows : shape.first_load());
+                assert(consumer.act_offset(position, 16u) == act.data);
+                assert(consumer.scale_offset(position, 4u) == act.scale);
                 assert(not act.overlaps(Footprint::weight(offset)));
                 retired = std::max(retired, release[position]);
                 assert(replay or last_read[weight] <= retired);
                 assert(resident[weight] == (replay ? block + 1 : 0));
-                resident[weight] = shape.paired and not replay ? block + 1 : 0;
+                resident[weight] = shape.replay and not replay ? block + 1 : 0;
                 ++ consumed;
                 release[position] = last_read[weight] = consumed;
                 last_weight[position] = weight;
@@ -218,7 +233,7 @@ struct Pipeline {
                 consumer.advance();
             }
         }, extra);
-        assert(progress[0] == blocks and progress[1] == (shape.paired ? blocks : 0));
+        assert(progress[0] == blocks and progress[1] == (shape.replay ? blocks : 0));
         assert(extra_uses == (extra ? (linear1 ? 4u : 2u) : 0u));
         assert(resident == Slots{} and consumer.slot == position);
         assert(consumer.weight_slot() == offset + (base - offset + blocks) % weight_depth);
@@ -231,8 +246,8 @@ struct Pipeline {
 
 void check_depth_transitions(const Pipeline& previous, uint32_t steps) {
     constexpr Shape shapes[] = {
-        {256, 256, false}, {128, 128, false}, {128, 128, true},
-        {64, 64, false}, {64, 64, true}, {256, 64, true}, {256, 128, true}, {128, 16, true}
+        {256, 256, false}, {192, 64, false}, {128, 128, false}, {128, 16, false},
+        {64, 64, false}, {256, 64, true}, {256, 128, true}, {256, 16, true}
     };
     for (const auto shape : shapes) {
         for (bool linear1 : {false, true}) {

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cutlass/detail/helper_macros.hpp>
+#include <deep_gemm/common/math.cuh>
 #include <deep_gemm/common/types.cuh>
 
 namespace deep_gemm::sched {
@@ -22,14 +23,19 @@ struct FixedWindows {
     static constexpr uint32_t kMaxStages = 9;
     static constexpr uint32_t kTransitionStages = 2;
     uint32_t slot = 0, phase = 0, weight = 0;
-    uint32_t shift = 0;
-
-    CUTLASS_HOST_DEVICE uint32_t act_depth() const {
-        return kActStages + 2u * shift;
-    }
+    uint32_t depth = kActStages;
 
     CUTLASS_HOST_DEVICE uint32_t weight_depth() const {
-        return shift == 0 ? kWeightStages : act_depth();
+        return depth == kMaxStages ? kMaxStages : kWeightStages;
+    }
+
+    CUTLASS_HOST_DEVICE uint32_t act_offset(uint32_t stage, uint32_t stride) const {
+        const auto pages = depth == kActStages ? 4u : depth == kMaxStages ? 1u : 3u;
+        return stage * (stride / 4u) * pages;
+    }
+
+    CUTLASS_HOST_DEVICE uint32_t scale_offset(uint32_t stage, uint32_t stride) const {
+        return (stage * stride) >> uint32_t(depth == kMaxStages);
     }
 
     CUTLASS_HOST_DEVICE uint32_t weight_slot() const {
@@ -38,31 +44,32 @@ struct FixedWindows {
 
     template <typename Wait>
     CUTLASS_HOST_DEVICE void prepare(uint32_t rows, Wait wait, bool load_weights = false, uint32_t first_rows = 0) {
-        const uint32_t next_shift = rows > 128u ? 0u : rows > 64u ? 1u : 2u;
-        if (next_shift == shift)
+        const auto next_depth = rows > 192u ? kActStages : rows > 64u ? kWeightStages : kMaxStages;
+        if (next_depth == depth)
             return;
-        const auto depth = act_depth();
         const auto active = (1u << depth) - 1u;
         constexpr auto first_common_weight = kMaxStages - kWeightStages;
         const auto next_weight = weight_slot() < first_common_weight or weight_slot() + kTransitionStages > kMaxStages ?
                                  first_common_weight : weight_slot();
-        const auto act_span = kTransitionStages << (shift > next_shift ? shift - next_shift : 0u);
         constexpr auto tail_length = kWeightStages - kTransitionStages - 1u;
         const auto tail = ((1u << tail_length) - 1u) << (slot + depth - tail_length);
         const auto safe = (tail | (tail >> depth)) & active;
         const auto prefix = (1u << kTransitionStages) - 1u;
-        auto early = load_weights ? active ^ safe : (1u << act_span) - 1u;
-        auto initial = load_weights ? early : (1u << (act_span / kTransitionStages)) - 1u;
-        if (not load_weights and first_rows and first_rows <= 128u and next_shift < shift) {
-            const auto data_stride = act_span / kTransitionStages;
-            const auto scale_stride = next_shift == 0u ? 2u : 1u;
-            initial = first_rows > (256u >> shift) ? 3u : 1u;
-            early = initial | (initial << data_stride) | (1u << scale_stride);
+        auto initial = load_weights ? active ^ safe : 1u;
+        auto early = load_weights ? initial : prefix;
+        if (not load_weights and depth == kMaxStages) {
+            const auto pages = next_depth == kActStages ? 4u : 3u;
+            const auto height = next_depth == kActStages and first_rows ? first_rows : rows;
+            initial = (1u << math::constexpr_ceil_div(height, 64u)) - 1u;
+            early = initial | (initial << pages) | (1u << 2u);
+        } else if (not load_weights and depth == kWeightStages and next_depth == kActStages and (not first_rows or first_rows > 128u)) {
+            initial = 3u;
+            early = 7u;
         }
         deferred = active & ~(early | prefix);
         wait_before_second = active & early & ~(initial | prefix);
         wait_slots(active & initial & ~1u, wait);
-        shift = next_shift;
+        depth = next_depth;
         slot = 0;
         weight = weight_depth() + next_weight - kMaxStages;
         phase = (phases >> slot) & 1u;
@@ -98,18 +105,15 @@ struct FixedWindows {
 
     template <typename Run>
     CUTLASS_HOST_DEVICE void visit(bool linear1, bool paired, Run run, bool extra_act_slot = false) {
-        const bool deep = shift == 2;
-        const auto linear1_plan = deep ? pack(6, 6, 9, 7) : pack(6, 6, 6, 6, 4);
-        const auto linear2_plan = deep ? pack(6, 6, 8) : pack(6, 6, 3, 5);
         const uint32_t total = linear1 ? 7168 / 256 : 5120 / 256;
-        uint32_t windows = linear1 ? linear1_plan : linear2_plan;
+        uint32_t windows = linear1 ? pack(6, 6, 6, 6, 4) : pack(6, 6, 3, 5);
         uint32_t begin = 0;
         do {
             const uint32_t end = paired ? begin + (windows & 15u) : total;
             const uint32_t start_weight = weight;
             bool replay = false;
             do {
-                span = extra_act_slot and not replay and end - begin == kWeightStages ? kWeightStages : act_depth();
+                span = extra_act_slot and not replay and end - begin == kWeightStages ? kWeightStages : depth;
                 run(begin, end, replay, end == total);
                 if (not paired)
                     return;

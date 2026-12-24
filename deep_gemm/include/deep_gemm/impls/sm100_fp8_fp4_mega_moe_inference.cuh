@@ -413,6 +413,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t kSFALoadRows = kExpertTiles ? sched::ExpertScaleLayout::kRows : SF_BLOCK_M;
     static_assert(not kExpertTiles or kSFALoadRows == kNumUTCCPAlignedElems);
     constexpr uint32_t kSFALoadWords = kSFALoadRows * kNumSFWordsPerStage;
+    constexpr uint32_t kPeerRowOffset = kMegaMoEExpertPageM / 2u;
     const auto sfa_word_offset = [](uint32_t chunk, uint32_t group) {
         return chunk * kSFALoadRows + group * (kExpertTiles ? kSFALoadWords : kNumUTCCPAlignedElems);
     };
@@ -572,6 +573,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     };
     static_assert(not kExpertTiles or (kNumStages == 5 and kWeightStages == 6 and
         sizeof(SharedStorage::act_storage) >= kNumStages * kActStageBytes + 32u * BLOCK_K_BYTES and
+        sizeof(SharedStorage::act_storage) >= kWeightStages * (kPeerRowOffset + 64u) * BLOCK_K_BYTES and
         sizeof(SharedStorage::smem_sfa) >= kWeightStages * kScaleStageWords * sizeof(uint32_t)));
     constexpr uint32_t kNumReusableSmemBytes = offsetof(SharedStorage, dispatch_barriers);
     SharedStorage &shared_storage = *reinterpret_cast<SharedStorage*>(smem_buffer);
@@ -706,12 +708,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     };
     const auto act_offset = [&](uint32_t stage, uint32_t stride) {
         if constexpr (kExpertTiles)
-            return (stage * stride) >> windows.shift;
+            return windows.act_offset(stage, stride);
         return stage * stride;
     };
     const auto scale_offset = [&](uint32_t stage, uint32_t stride) {
         if constexpr (kExpertTiles)
-            return (stage * stride) >> uint32_t(windows.shift != 0);
+            return windows.scale_offset(stage, stride);
         return stage * stride;
     };
     const auto weight_stage = [&]() {
@@ -1484,9 +1486,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         task_info_t task_info;
         while (scheduler.get_next_task(task_info)) {
             if constexpr (kExpertTiles) {
-                windows.prepare(task_info.max_rows(), wait_empty, false, task_info.valid_m);
+                windows.prepare(task_info.pipeline_rows(), wait_empty, false, task_info.valid_m);
                 const bool linear1 = task_info.block_phase == sched::BlockPhase::Linear1;
-                const bool pair = task_info.shares_weight();
+                const bool collect = task_info.use_collector();
                 const uint32_t last = task_info.pool_block_idx;
                 const uint32_t rows = task_info.get_umma_aligned_valid_m() / 2;
                 const auto full_map = linear1 ? &tensor_map_l1_acts : &tensor_map_l2_acts;
@@ -1495,26 +1497,33 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                           [rows / layout::MegaMoEPartialActMaps::kRowStep - 1];
                 const auto scale_map = linear1 ? &tensor_map_l1_acts_sf : &tensor_map_l2_acts_sf;
                 const uint32_t first_rows = task_info.leading_m();
-                const auto first_map = first_rows == BLOCK_M or not pair ? full_map :
+                const auto first_map = first_rows == BLOCK_M or not task_info.shares_weight() ? full_map :
                     &partial_act_maps.maps[static_cast<uint32_t>(task_info.block_phase) - 1]
                                           [first_rows / 2 / layout::MegaMoEPartialActMaps::kRowStep - 1];
-                windows.visit(linear1, pair, [&](uint32_t begin, uint32_t end, bool leading, bool) {
-                    const uint32_t pool = last - uint32_t(leading) * (first_rows / kPageM);
+                const auto first_pool = last - first_rows / kPageM;
+                const auto first_offset = first_pool * kPageM + (is_leader_cta ? 0u : first_rows / 2u);
+                const auto wait_input = [&](uint32_t pool, uint32_t expected) {
+                    if (linear1) {
+                        const auto count = workspace.get_l1_full_count_ptr(pool);
+                        while (ptx::ld_acq(count) != expected) {}
+                        asm volatile("fence.proxy.async.global;" ::: "memory");
+                    } else {
+                        L2KBlockDependency dependency(workspace.get_l2_full_mask_ptr(pool), 0);
+                        dependency.wait(0);
+                    }
+                };
+                windows.visit(linear1, task_info.replay_weights(), [&](uint32_t begin, uint32_t end, bool leading, bool) {
+                    const uint32_t pool = leading ? first_pool : last;
                     const auto map = leading ? first_map : last_map;
                     const uint32_t height = leading ? first_rows / 2u : rows;
                     const bool second_scale = height * 2u > kSFALoadRows;
-                    const auto scale_bytes = (1u + uint32_t(second_scale)) * kSFALoadWords * sizeof(uint32_t);
+                    const auto scale_bytes = (1u + uint32_t(second_scale or collect)) * kSFALoadWords * sizeof(uint32_t);
+                    const auto data_bytes = (height + (collect ? first_rows / 2u : 0u)) * BLOCK_K_BYTES;
                     const uint32_t offset = pool * kPageM + (is_leader_cta ? 0u : height);
                     if (begin == 0) {
-                        if (linear1) {
-                            const auto count = workspace.get_l1_full_count_ptr(pool);
-                            const auto expected = leading ? first_rows : math::align(task_info.valid_m, kPageM);
-                            while (ptx::ld_acq(count) != expected) {}
-                            asm volatile("fence.proxy.async.global;" ::: "memory");
-                        } else {
-                            L2KBlockDependency dependency(workspace.get_l2_full_mask_ptr(pool), 0);
-                            dependency.wait(0);
-                        }
+                        if (collect)
+                            wait_input(first_pool, first_rows);
+                        wait_input(pool, leading ? first_rows : math::align(task_info.valid_m, kPageM));
                     }
                     windows.load(begin, end, [&](uint32_t block) {
                         const auto slot = windows.slot;
@@ -1529,11 +1538,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             const sched::ExpertScaleLayout expert_scales{task_info.shape_k / kSFChunkK};
                             const auto word = block * kNumSFWordsPerStage;
                             tma::copy<kSFALoadRows, 1, 0>(scale_map, ready, scales, 0, expert_scales.column(pool, word), 2);
-                            if (second_scale)
+                            if (collect)
+                                tma::copy<BLOCK_K_BYTES, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t, false, kActsCacheHint>(
+                                    first_map, ready, tile + kPeerRowOffset * BLOCK_K_BYTES, block * BLOCK_K_BYTES, first_offset, 2);
+                            if (second_scale or collect)
                                 tma::copy<kSFALoadRows, 1, 0>(scale_map, ready, scales + kSFALoadWords,
-                                    0, expert_scales.column(pool + 1u, word), 2);
+                                    0, expert_scales.column(collect ? first_pool : pool + 1u, word), 2);
                             if (is_leader_cta)
-                                ready->arrive_and_expect_tx(2 * (height * BLOCK_K_BYTES + scale_bytes));
+                                ready->arrive_and_expect_tx(2 * (data_bytes + scale_bytes));
                             else
                                 ready->arrive(0u);
                         }
@@ -1648,7 +1660,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         task_info_t task_info;
         while (scheduler.get_next_task(task_info)) {
             if constexpr (kExpertTiles) {
-                windows.prepare(task_info.max_rows(), wait_empty, true);
+                windows.prepare(task_info.pipeline_rows(), wait_empty, true);
                 const bool linear1 = task_info.block_phase == sched::BlockPhase::Linear1;
                 const auto map = linear1 ? &tensor_map_l1_weights : &tensor_map_l2_weights;
                 const auto scales = linear1 ? &tensor_map_l1_weights_sf : &tensor_map_l2_weights_sf;
@@ -1657,7 +1669,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 const auto hint = static_cast<uint64_t>(task_info.num_m_blocks <= 2 ? cute::TMA::CacheHintSm100::EVICT_FIRST :
                     task_info.num_m_blocks <= 6 ? cute::TMA::CacheHintSm100::EVICT_NORMAL :
                                                                   cute::TMA::CacheHintSm100::EVICT_LAST);
-                windows.visit(linear1, task_info.shares_weight(), [&](uint32_t begin, uint32_t end, bool replay, bool) {
+                windows.visit(linear1, task_info.replay_weights(), [&](uint32_t begin, uint32_t end, bool replay, bool) {
                     windows.load(begin, end, [&](uint32_t block) {
                         const auto slot = windows.slot;
                         if (elected_loader) {
@@ -1934,12 +1946,32 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             bool previous_wide = false;
             const bool elected_issuer = kExpertTiles and cute::elect_one_sync();
             const auto issue_lane = [&]() { return kExpertTiles ? elected_issuer : cute::elect_one_sync(); };
-            const auto run_mma = [&]<uint32_t RowBound = 0>(uint32_t k_block_idx, uint32_t num_k_blocks, bool publish_accum,
+            const auto run_mma = [&]<uint32_t RowBound = 0, bool Collect = false>(uint32_t k_block_idx, uint32_t num_k_blocks, bool publish_accum,
                                      uint32_t accum_stage_idx, uint32_t accum_phase, uint32_t rows,
                                      cute::UMMA::InstrDescriptorBlockScaled instr_desc) {
                 const bool is_split_k = kSplitSharedK and task_info.is_shared();
                 const auto row_bound = RowBound ? RowBound : rows;
                 const uint32_t accum_addr = tmem_base + accum_offset(accum_stage_idx, row_bound);
+                static_assert(not Collect or (kExpertTiles and RowBound == 128u));
+                const auto peer_bank = accum_stage_idx ^ 1u;
+                const auto peer_phase = accum_phase ^ accum_stage_idx;
+                const auto issue_collector_pair = [&]<bool K96>(auto weight, auto act, bool acc, uint64_t idesc,
+                                                               uint32_t weight_sf, uint32_t act_sf, uint32_t sf_id) {
+                    using MMA = ptx::SM100_MMA_MXF4NVF4_2x1SM_SS;
+                    constexpr auto delta = kPeerRowOffset * BLOCK_K_BYTES / 16u;
+                    auto peer = act;
+                    peer.lo += K96 ? delta | (delta << 16u) : delta;
+                    auto peer_instr = instr_desc;
+                    if constexpr (K96) peer_instr.k_size_ = 1u;
+                    mma::sm100::update_instr_desc_with_umma_n(peer_instr, task_info.leading_m());
+                    const auto peer_idesc = mma::sm100::make_runtime_instr_desc_with_sf_id(peer_instr, sf_id, sf_id);
+                    const auto peer_sf = act_sf + (K96 ? 3u : 1u) * kNumSFATmemCols / 2u;
+                    const auto peer_accum = tmem_base + accum_offset(peer_bank, RowBound);
+                    if (issue_lane()) {
+                        MMA::fma<MMA::ACollector::Fill>(weight, act, accum_addr, acc, idesc, weight_sf, act_sf);
+                        MMA::fma<MMA::ACollector::LastUse>(weight, peer, peer_accum, acc, peer_idesc, weight_sf, peer_sf);
+                    }
+                };
                 // Wait tensor memory empty barrier arrival
                 const auto first_block = k_block_idx;
                 if (not kExpertTiles and k_block_idx == 0) {
@@ -1956,8 +1988,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     umma_arrive(reinterpret_cast<uint64_t*>(&shared_storage.empty_barriers[stg]));
 
                     // NOTES: the tensor memory accumulator pipeline has nothing to do with multicasting
-                    if (do_tmem_full_arrive and publish_accum)
+                    if (do_tmem_full_arrive and publish_accum) {
                         umma_arrive(reinterpret_cast<uint64_t*>(&shared_storage.tmem_full_barriers[accum_stage_idx]));
+                        if constexpr (Collect)
+                            umma_arrive(reinterpret_cast<uint64_t*>(&shared_storage.tmem_full_barriers[peer_bank]));
+                    }
                     __syncwarp();
                 };
 
@@ -1970,6 +2005,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     using Copy = cute::SM100_UTCCP_4x32dp128bit_2cta;
                     const auto sfa_dst = slot.act + chunk_in_slot * sfa_chunk_stride;
                     const auto sfb_dst = slot.weight + chunk_in_slot * 4u;
+                    if constexpr (Collect) {
+                        sf_desc.lo = sfa_lo(act_stage, sfa_word_offset(chunk, 1));
+                        if (issue_lane()) Copy::copy(sf_desc, sfa_dst + (slot.weight - slot.act) / 2u);
+                    }
                     #pragma unroll
                     for (uint32_t group = 0; group < SF_BLOCK_M / kNumUTCCPAlignedElems; ++ group) {
                         if (group == 0u or group * kNumUTCCPAlignedElems < (kExpertTiles ? row_bound : task_info.valid_m)) {
@@ -2013,7 +2052,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         const uint32_t sf_id = half * 2u;
                         const uint64_t runtime_idesc =
                             mma::sm100::make_runtime_instr_desc_with_sf_id(instr_desc_k96, sf_id, sf_id);
-                        if (issue_lane()) ptx::SM100_MMA_MXF4NVF4_2x1SM_SS::fma(
+                        if constexpr (Collect) {
+                            issue_collector_pair.template operator()<true>(b_desc_k96, a_desc_k96, acc, runtime_idesc,
+                                slot.weight + half * 4u, slot.act + half * sfa_chunk_stride, sf_id);
+                        } else if (issue_lane()) ptx::SM100_MMA_MXF4NVF4_2x1SM_SS::fma(
                             b_desc_k96, a_desc_k96, accum_addr,
                             acc, runtime_idesc, slot.weight + half * 4u, slot.act + half * sfa_chunk_stride);
                     };
@@ -2050,11 +2092,13 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         if constexpr (kExpertTiles) {
                             if (k_block_idx == first_block) {
                                 if (previous_wide and row_bound > 128) {
-                                    shared_storage.tmem_empty_barriers[accum_stage_idx ^ 1u].wait(accum_phase ^ accum_stage_idx ^ 1u);
+                                    shared_storage.tmem_empty_barriers[peer_bank].wait(peer_phase ^ 1u);
                                     ptx::tcgen05_after_thread_sync();
                                 }
                                 if (k_block_idx == 0) {
                                     shared_storage.tmem_empty_barriers[accum_stage_idx].wait(accum_phase ^ 1u);
+                                    if constexpr (Collect)
+                                        shared_storage.tmem_empty_barriers[peer_bank].wait(peer_phase ^ 1u);
                                     ptx::tcgen05_after_thread_sync();
                                 }
                                 previous_wide = publish_accum and row_bound > 128;
@@ -2217,7 +2261,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                     b_desc.lo = mma::sm100::advance_umma_desc_lo<
                                         cute::UMMA::Major::K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t>(b_desc_base_lo, atom_byte_offset * LOAD_BLOCK_N, in_atom_byte_idx);
                                     if constexpr (kIsNVFP4) {
-                                        if (issue_lane()) ptx::SM100_MMA_MXF4NVF4_2x1SM_SS::fma(
+                                        if constexpr (Collect) {
+                                            issue_collector_pair.template operator()<false>(b_desc, a_desc, true,
+                                                runtime_instr_desc, sfb_tmem_col, sfa_tmem_col, sf_id);
+                                        } else if (issue_lane()) ptx::SM100_MMA_MXF4NVF4_2x1SM_SS::fma(
                                             b_desc, a_desc, accum_addr,
                                             kExpertTiles or k_block_idx > 0 or mma_idx > 0, runtime_instr_desc,
                                             sfb_tmem_col, sfa_tmem_col);
@@ -2257,10 +2304,17 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 const auto first_phase = (current_iter_idx / kNumEpilogueStages) & 1u;
                 if constexpr (kExpertTiles) {
                     const bool linear1 = task_info.block_phase == sched::BlockPhase::Linear1;
-                    windows.prepare(task_info.max_rows(), [](uint32_t, uint32_t) {});
+                    windows.prepare(task_info.pipeline_rows(), [](uint32_t, uint32_t) {});
+                    if (task_info.use_collector()) {
+                        windows.visit(linear1, false, [&](uint32_t begin, uint32_t end, bool, bool) {
+                            run_mma.template operator()<128, true>(begin, end, true, first_slot, first_phase, last_n, last_desc);
+                        });
+                        current_iter_idx += 2u;
+                        continue;
+                    }
                     auto leading_desc = routed_instr_desc;
                     mma::sm100::update_instr_desc_with_umma_n(leading_desc, task_info.leading_m());
-                    windows.visit(linear1, task_info.shares_weight(), [&](uint32_t begin, uint32_t end, bool leading, bool final_window) {
+                    windows.visit(linear1, task_info.replay_weights(), [&](uint32_t begin, uint32_t end, bool leading, bool final_window) {
                         const auto pass = current_iter_idx + uint32_t(leading);
                         const auto width = leading ? task_info.leading_m() : last_n;
                         const auto desc = leading ? leading_desc : last_desc;

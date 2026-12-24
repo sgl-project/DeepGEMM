@@ -103,7 +103,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     if args.check_pairs:
         limit = min(num_experts, num_global_experts - num_topk)
         start = 0
-        for count in (512, 320, 448, 193, 321, 65, 1025, 511, 513, 255, 383, 257, 128, 64, 127, 16):
+        for count in (512, 320, 448, 193, 321, 65, 129, 192, 1025, 511, 513, 255, 383, 257, 128, 64, 127, 16):
             if len(hot_counts) == limit:
                 break
             if count > num_tokens or start + count > num_tokens * num_topk:

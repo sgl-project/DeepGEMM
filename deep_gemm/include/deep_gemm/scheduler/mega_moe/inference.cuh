@@ -280,12 +280,20 @@ struct alignas(16) TaskInfo {
         return kExpertTiles ? local_expert_idx >> 16 : 0u;
     }
 
-    CUTLASS_HOST_DEVICE uint32_t max_rows() const {
-        return cute::max(leading_m(), valid_m);
+    CUTLASS_HOST_DEVICE bool use_collector() const {
+        return shares_weight() and leading_m() <= 128u;
+    }
+
+    CUTLASS_HOST_DEVICE bool replay_weights() const {
+        return leading_m() == 256u;
+    }
+
+    CUTLASS_HOST_DEVICE uint32_t pipeline_rows() const {
+        return use_collector() ? leading_m() + kMegaMoEExpertPageM : cute::max(leading_m(), valid_m);
     }
 
     CUTLASS_HOST_DEVICE bool use_extra_act_slot() const {
-        return leading_m() == 256u and valid_m <= 64u;
+        return replay_weights() and valid_m <= 64u;
     }
 
     CUTLASS_HOST_DEVICE TaskInfo first_in_pair() const {
