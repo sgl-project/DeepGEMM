@@ -678,6 +678,13 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         kNumAccumTmemCols, kNumSFATmemCols, kNumSFBTmemCols,
         kNumStages, kSwizzleAMode, kSwizzleBMode>();
     constexpr uint32_t kNumTmemCols = kMainloopPlan.alloc_tmem_cols;
+    // Small decode tiles leave room for both scale words in the existing TMEM
+    // allocation. Issue both copies before the first MMA to avoid reusing its slot.
+    constexpr bool kStageBothScales = kDecode and kPackedFP4Weights and not kUseShuffledWeights and
+        not kUseInterleavedWeights and BLOCK_K == 256 and kNumRanks == 32 and
+        kNumExpertsPerRank == 18 and kHidden == 7168 and BLOCK_M <= 32 and
+        kNumSFWordsPerStage == 2 and kNumSFStagesPerLoad == 1 and
+        kNumAccumTmemCols + 2 * kNumSFColsPerSlot <= kNumTmemCols;
     using Allocator = cute::conditional_t<kMainloopPlan.use_exclusive_tmem, ptx::Allocator2SmExclusive, ptx::Allocator2Sm>;
     constexpr uint32_t kTmemStartColOfSFA = kNumAccumTmemCols;
     constexpr uint32_t kTmemStartColOfSFB = kNumAccumTmemCols + kNumSFATmemCols;
@@ -2515,7 +2522,16 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             shared_storage.full_barriers[stage_idx].arrive(0u);
                         }
                     } else {
-                        if constexpr (kPackedFP4Weights) {
+                        if constexpr (kStageBothScales) {
+                            // Issue SFB before the packed weights. Both loads use the same reuse hint.
+                            auto* full = reinterpret_cast<uint64_t*>(&shared_storage.full_barriers[stage_idx]);
+                            cute::SM100_TMA_2SM_LOAD_2D::copy(
+                                tensor_map_sfb_ptr, full, weight_cache_hint, shared_storage.smem_sfb[stage_idx],
+                                sfb_n_idx, sfb_k_idx);
+                            cute::SM100_TMA_2SM_LOAD_4D::copy(
+                                tensor_map_b_ptr, full, weight_cache_hint, shared_storage.smem_b[stage_idx],
+                                k_idx, half_n_idx, half_idx, expert_idx);
+                        } else if constexpr (kPackedFP4Weights) {
                             if (reuse_weights_in_l2) {
                                 tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kPackedWeightSwizzle, cutlass::float_e2m1_t, 4, kWeightEvictLast>(
                                     tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<cutlass::float_e2m1_t*>(shared_storage.smem_b[stage_idx]), 2, k_idx, half_n_idx, half_idx, expert_idx);
@@ -2530,7 +2546,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 4, kWeightEvictFirst>(
                                 tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2, k_idx, half_n_idx, half_idx, expert_idx);
                         }
-                        if (load_sfb) {
+                        if (load_sfb and not kStageBothScales) {
                             if (reuse_weights_in_l2) {
                                 tma::copy<BLOCK_N, 1, 0, uint32_t, false, kWeightEvictLast>(
                                     tensor_map_sfb_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfb[stage_idx], sfb_n_idx, sfb_k_idx, 2);
@@ -2845,7 +2861,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 // statically discarded for SM107K128)
                 if constexpr (kMainloopPlan.run_base_loop) {
                     const bool has_k64_tail = k_block_idx < num_k_blocks;
-                    #pragma unroll 2
+                    #pragma unroll (kStageBothScales ? 1 : 2)
                     for (; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
                         // Wait TMA load completion
                         shared_storage.full_barriers[stage_idx].wait(phase);
@@ -2853,12 +2869,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
                         const uint32_t a_desc_base_lo = a_desc_lo + stage_idx * sizeof(SharedStorage::smem_a[0]) / 16;
                         const uint32_t b_desc_base_lo = b_desc_lo + stage_idx * sizeof(SharedStorage::smem_b[0]) / 16;
-                        #pragma unroll
-                        for (uint32_t sf_chunk_idx = 0; sf_chunk_idx < kNumSFWordsPerStage; ++ sf_chunk_idx) {
-                            const uint32_t sf_slot = (kMainloopPlan.num_base_sf_slots > 1u) ? take_slot(sf_slot_counter, kMainloopPlan.num_base_sf_slots) : 0u;
-                            const uint32_t sfa_tmem_col = tmem_base + kTmemStartColOfSFA + sf_slot * kNumSFColsPerSlot;
+                        const auto copy_scales = [&](uint32_t sf_chunk_idx, uint32_t sfa_tmem_col) {
                             const uint32_t sfb_tmem_col = sfa_tmem_col + kNumSFATmemCols;
-
                             // UTCCP copy SFA and SFB to TMEM
                             using cute_utccp_t = cute::SM100_UTCCP_4x32dp128bit_2cta;
                             // Blockwise-128 reuses the word UTCCP'd by the group's first K block, activations and weights alike
@@ -2879,6 +2891,21 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                     if (cute::elect_one_sync()) cute_utccp_t::copy(sf_desc, sfb_tmem_col + i * 4);
                                 }
                             }
+                        };
+                        if constexpr (kStageBothScales) {
+                            #pragma unroll
+                            for (uint32_t i = 0; i < kNumSFWordsPerStage; ++ i)
+                                copy_scales(i, tmem_base + kTmemStartColOfSFA + i * kNumSFColsPerSlot);
+                        }
+
+                        #pragma unroll
+                        for (uint32_t sf_chunk_idx = 0; sf_chunk_idx < kNumSFWordsPerStage; ++ sf_chunk_idx) {
+                            const uint32_t sf_slot = kStageBothScales ? sf_chunk_idx :
+                                (kMainloopPlan.num_base_sf_slots > 1u) ? take_slot(sf_slot_counter, kMainloopPlan.num_base_sf_slots) : 0u;
+                            const uint32_t sfa_tmem_col = tmem_base + kTmemStartColOfSFA + sf_slot * kNumSFColsPerSlot;
+                            const uint32_t sfb_tmem_col = sfa_tmem_col + kNumSFATmemCols;
+                            if constexpr (not kStageBothScales)
+                                copy_scales(sf_chunk_idx, sfa_tmem_col);
 
                             // Issue UMMA
                             if constexpr (kPackedFP4Weights) {
