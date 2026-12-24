@@ -825,22 +825,27 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     // the last K slices of the first experts in physical queue order.
     constexpr bool kPrefetchFC1 = kDecode and kInlineRoutes and BLOCK_K == 256 and kPackedFP4Weights and
         not kUseShuffledWeights and not kUseInterleavedWeights and kHidden >= 7168;
-    constexpr uint32_t kPrefetchSlices = 12;
-    const auto prefetch_fc1 = [&](uint32_t id, uint32_t first) {
+    // For 32-row tiles, cover both FC1 column tiles in each CTA pair.
+    // The weight loader warms the tail. Its partner fills the middle
+    // slices while the activation loader and scheduler wait for rows.
+    constexpr bool kPrefetchPair = kPrefetchFC1 and kHidden == 7168 and kNumRanks == 32 and
+        kNumExpertsPerRank == 18 and BLOCK_M == 32;
+    constexpr uint32_t kPrefetchSlices = kPrefetchPair ? 10 : 12;
+    const auto prefetch_fc1 = [&](uint32_t id, uint32_t first, uint32_t slices) {
         constexpr uint32_t kTilesN = L1_SHAPE_N / BLOCK_N;
         constexpr uint32_t kHalf = kTilesN / 2;
         const uint32_t expert = id / kTilesN;
         const uint32_t tile = id % kTilesN;
         if (expert < kNumExpertsPerRank) {
             #pragma unroll
-            for (uint32_t i = 0; i < kPrefetchSlices; ++ i)
+            for (uint32_t i = 0; i < slices; ++ i)
                 cute::SM90_TMA_LOAD_4D::PREFETCH::copy(
                     &tensor_map_l1_weights, (first + i) * BLOCK_K, tile % kHalf * BLOCK_N, tile / kHalf, expert);
         }
     };
     if constexpr (kPrefetchFC1) {
         if (warp_idx == kNumDispatchWarps + 1 and cute::elect_one_sync())
-            prefetch_fc1(blockIdx.x, L1_SHAPE_K / BLOCK_K - kPrefetchSlices);
+            prefetch_fc1(blockIdx.x, L1_SHAPE_K / BLOCK_K - kPrefetchSlices, kPrefetchSlices);
     }
 
     // Initialization
@@ -1409,6 +1414,20 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         constexpr bool kExpertPull = kEarlyPull or
             (kDecode and kFastDispatchMode == 1 and kNumPullGroups >= kNumExpertsPerRank);
         constexpr uint32_t kGroupsPerExpert = kExpertPull ? kNumPullGroups / kNumExpertsPerRank : 1;
+
+        // FC1 starts in expert order. Pull the first tile of each of its
+        // first three experts while the rest of the counts are in flight.
+        // Reserve whole CTAs because their dispatch warps share a barrier.
+        // Leave at least half of the pull groups for the remaining rows.
+        constexpr uint32_t kLeadExperts = 3;
+        constexpr uint32_t kLeadGroups = 56;
+        constexpr uint32_t kLeadWorkers = kLeadExperts * kLeadGroups;
+        constexpr bool kLeadPull = kDecode and kWidePull and not kExpertPull and BLOCK_M == 64 and
+            kHidden == 7168 and kNumRanks == 32 and kNumExpertsPerRank == 18 and
+            kNumPullGroups >= 2 * kLeadWorkers and kNumDispatchWarps == 4;
+        DG_STATIC_ASSERT(kLeadGroups % 8 == 0 and kLeadGroups >= 32, "Incomplete leading pull group");
+        constexpr uint32_t kReserved = kLeadPull ? kLeadWorkers : 0;
+        bool lead = kLeadPull and pull_group < kReserved;
         uint64_t source_count = 0;
         if constexpr (kExpertPull and not kEarlyPull) {
             const auto expert = pull_group / kGroupsPerExpert;
@@ -1421,7 +1440,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         // Poll once per pull CTA. The senders use a disjoint set of CTAs, so this
         // shared array cannot alias a live dispatch histogram.
         if constexpr (kDecode) {
-            if (not kEarlyPull and sm_idx < kNumPullSMs) {
+            if (not kEarlyPull and not lead and sm_idx < kNumPullSMs) {
                 constexpr uint32_t kGroups = math::constexpr_ceil_div(kNumExpertsPerRank, 32u);
                 if (warp_idx == 0) {
                     scheduler.fetch_expert_recv_count();
@@ -1551,17 +1570,27 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         uint32_t expert_start_idx = 0, expert_end_idx = 0;
         uint32_t expert_pool_block_offset = 0;
 
-        const uint32_t group = pull_group % kGroupsPerExpert;
-        const uint32_t first_token = kExpertPull ? group : pull_group;
-        constexpr uint32_t kStride = kExpertPull ? kGroupsPerExpert : kNumPullGroups;
+        constexpr uint32_t kGroups = kLeadPull ? kLeadGroups : kGroupsPerExpert;
+        // Rejoin the shared row loop only if the first tile of every
+        // leading expert fits in the first ring wave. Otherwise a group
+        // could wait on a slot it still needs to fill in the shared loop.
+        const auto can_rejoin = [&]() {
+            // Bring the reserved groups back when a leading expert spills.
+            const auto rows = scheduler.stored_num_tokens_per_expert[0];
+            return __any_sync(0xffffffff, lane_idx < kLeadExperts and rows > BLOCK_M) and
+                   scheduler.get_pool_block_offset(kLeadExperts - 1) < kNumRingBlocks;
+        };
+        const uint32_t group = pull_group % kGroups;
+        const uint32_t first_token = (kExpertPull or lead) ? group : pull_group - kReserved;
+        uint32_t stride = (kExpertPull or lead) ? kGroups : kNumPullGroups;
         uint32_t rank_end = 0, rank_count = 0, first_rows = 0;
-        if constexpr (kExpertPull) {
-            current_expert_idx = pull_group / kGroupsPerExpert;
-            if constexpr (kEarlyPull) {
+        if (kExpertPull or lead) {
+            current_expert_idx = pull_group / kGroups;
+            if (kEarlyPull or lead) {
                 // Reserve one position per source and one round to discover
                 // the overflow length. Exclude excess groups and sender CTAs.
                 if (current_expert_idx < kNumExpertsPerRank)
-                    expert_end_idx = kNumRanks + kStride;
+                    expert_end_idx = kNumRanks + stride;
             } else {
                 rank_count = static_cast<uint32_t>(source_count);
                 expert_end_idx = __reduce_add_sync(0xffffffff, rank_count);
@@ -1571,13 +1600,31 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 sentinel_ranks = __ballot_sync(0xffffffff, source_count >= kSentinelCountTag);
                 rank_end = math::warp_inclusive_sum(rank_count, lane_idx);
             }
+        } else if (kLeadPull and sm_idx < kNumPullSMs and not can_rejoin()) {
+            stride -= kReserved;
         }
 
         for (uint32_t token_idx = first_token; kExpertPull ? token_idx < expert_end_idx : sm_idx < kNumPullSMs;
-             token_idx += kStride) {
+             token_idx += stride) {
+            if constexpr (kLeadPull) {
+                if (lead and token_idx >= expert_end_idx) {
+                    scheduler.fetch_expert_recv_count();
+                    if (not can_rejoin())
+                        break;
+                    lead = false;
+                    current_expert_idx = -1;
+                    expert_end_idx = 0;
+                    expert_pool_block_offset = 0;
+                    // Non-reserved groups take the first positions in each stride.
+                    token_idx = kNumPullGroups - kReserved + pull_group;
+                    stride = kNumPullGroups;
+                }
+            }
+            const bool direct = kEarlyPull or (kLeadPull and lead);
+            const bool per_expert = kExpertPull or direct;
             // Advance expert until within the range
             int old_expert_idx = current_expert_idx;
-            while (not kExpertPull and token_idx >= expert_end_idx) {
+            while (not per_expert and token_idx >= expert_end_idx) {
                 if (++ current_expert_idx >= kNumExpertsPerRank)
                     break;
 
@@ -1586,7 +1633,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
                 // Move start and end to the next expert
                 expert_start_idx = expert_end_idx;
-                expert_end_idx += scheduler.get_num_tokens(current_expert_idx);
+                // Only the first tile is reserved. A busy expert shares
+                // all subsequent tiles with the rest of the pull grid.
+                const auto rows = scheduler.get_num_tokens(current_expert_idx);
+                if (kLeadPull and current_expert_idx < kLeadExperts)
+                    token_idx += cute::min(rows, BLOCK_M);
+                expert_end_idx = expert_start_idx + rows;
             }
 
             // Finish all tokens
@@ -1600,7 +1652,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
             const uint32_t phys_expert_idx = scheduler.get_expert_id(current_expert_idx);
             // Load per-rank counts when expert changes
-            if (not kExpertPull and old_expert_idx != current_expert_idx) {
+            if (not per_expert and old_expert_idx != current_expert_idx) {
                 old_expert_idx = current_expert_idx;
                 #pragma unroll
                 for (uint32_t i = 0; i < kNumRanksPerLane; ++ i) {
@@ -1618,12 +1670,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
             uint32_t token_idx_in_expert = token_idx - expert_start_idx;
             uint32_t current_rank_in_expert_idx, token_idx_in_rank;
-            if constexpr (kEarlyPull) {
+            if (direct) {
                 // In the first round each warp waits only for its source.
                 // Then scan the remaining counts once and stride over the
                 // overflow in rank order, even for a much larger peer batch.
                 const bool first = token_idx < kNumRanks;
-                if (token_idx < kNumRanks + kStride) {
+                if (token_idx < kNumRanks + stride) {
                     if (lane_idx < kNumRanks and (not first or lane_idx == group)) {
                         const auto ptr = workspace.get_expert_recv_count_ptr(lane_idx, phys_expert_idx);
                         while (((source_count = ptx::ld_acq_sys(ptr)) >> 32) == 0);
@@ -1638,8 +1690,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         rank_count -= (rank_count != 0);
                         rank_end = math::warp_inclusive_sum(rank_count, lane_idx);
                         expert_end_idx = kNumRanks + ptx::exchange(rank_end, 31);
-                        if (token_idx >= expert_end_idx)
-                            break;
+                        if constexpr (kLeadPull)
+                            expert_end_idx = cute::min(expert_end_idx, kNumRanks + BLOCK_M - first_rows);
+                        if (token_idx >= expert_end_idx) {
+                            if constexpr (kLeadPull)
+                                continue;
+                            else
+                                break;
+                        }
                     }
                 }
                 if (first) {
@@ -1660,9 +1718,15 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 // With one lane per source, a prefix scan locates the row
                 // directly even if source counts are highly skewed.
                 const uint32_t count = stored_rank_count[0];
-                const uint32_t end = math::warp_inclusive_sum(count, lane_idx);
-                current_rank_in_expert_idx = __popc(__ballot_sync(0xffffffff, end <= token_idx_in_expert));
-                token_idx_in_rank = token_idx_in_expert - ptx::exchange(end - count, current_rank_in_expert_idx);
+                // The first tile places one row from each nonempty source
+                // ahead of all remaining rows. Keep this ordering across tiles.
+                const bool spill = kLeadPull and current_expert_idx < kLeadExperts;
+                const auto prefix = spill ? __popc(__ballot_sync(0xffffffff, count != 0)) : 0u;
+                const auto rows = count - (spill and count != 0);
+                const auto row = token_idx_in_expert - prefix;
+                const auto end = math::warp_inclusive_sum(rows, lane_idx);
+                current_rank_in_expert_idx = __popc(__ballot_sync(0xffffffff, end <= row));
+                token_idx_in_rank = row - ptx::exchange(end - rows, current_rank_in_expert_idx) + spill;
             } else {
                 // Round-robin rank selection via iterative min-peeling
                 uint32_t remaining[kNumRanksPerLane];
@@ -1742,11 +1806,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 pool_token_idx = expert_pool_block_offset * BLOCK_M + token_idx_in_expert;
                 pool_block_idx = pool_token_idx / BLOCK_M;
                 // A block's last token also accounts for its padding rows
-                const bool last = kEarlyPull ? token_idx_in_expert + 1 == scheduler.get_num_tokens(current_expert_idx) :
-                                               token_idx + 1 == expert_end_idx;
+                const bool last = direct ? token_idx_in_expert + 1 == scheduler.get_num_tokens(current_expert_idx) :
+                                           token_idx + 1 == expert_end_idx;
                 num_l1_full_arrivals = last ? BLOCK_M - token_idx_in_block : 1u;
             };
-            if constexpr (not kEarlyPull)
+            if (not direct)
                 locate_row();
 
             if constexpr (kBatchedPull) {
@@ -1777,7 +1841,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     }
                 }
             };
-            if constexpr (not kEarlyPull)
+            if (not direct)
                 wait_for_slot();
 
             const auto src_base_ptr = sym_buffer.map(
@@ -1818,7 +1882,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             buffer.input_x_scales_buffer.get_base_ptr<float>() + src_token_idx, current_rank_in_expert_idx);
                 }
 
-                if constexpr (kEarlyPull) {
+                if (direct) {
                     // Pack the first row of every nonempty source before the
                     // overflow rows. Each warp must visit ring slots in pool
                     // order so it never waits on a row it still has to write.
@@ -1832,8 +1896,22 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     } else {
                         token_idx_in_expert = first_rows + (token_idx - kNumRanks);
                     }
-                    if (token_idx < kNumRanks + kStride) {
-                        scheduler.fetch_expert_recv_count();
+                    if (token_idx < kNumRanks + stride) {
+                        if constexpr (kLeadPull) {
+                            // Earlier counts give the pool offset and this
+                            // expert's count determines the padding credit.
+                            if (lane_idx <= current_expert_idx) {
+                                const auto ptr = workspace.get_expert_recv_count_sum_ptr(lane_idx);
+                                uint64_t value;
+                                do {
+                                    value = ptx::ld_volatile(ptr);
+                                } while ((value >> 32) != kNumRanks);
+                                scheduler.stored_num_tokens_per_expert[0] = static_cast<uint32_t>(value);
+                            }
+                            __syncwarp();
+                        } else {
+                            scheduler.fetch_expert_recv_count();
+                        }
                         expert_pool_block_offset = scheduler.get_pool_block_offset(current_expert_idx);
                     }
                     locate_row();
@@ -2153,6 +2231,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
         // GEMM TMA load warp for tokens with SFA
+        [[maybe_unused]] bool first_task = true;
         for_each_tma_task([&](const task_info_t& task_info, sched::BlockPhase block_phase, uint32_t shape_k, uint32_t /*shape_n*/) {
             auto tensor_map_a_ptr = block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_acts :
                                     block_phase == sched::BlockPhase::Linear2 ? &tensor_map_l2_acts :
@@ -2180,6 +2259,17 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
             // Wait the entire token arrival
             if (block_phase == sched::BlockPhase::Linear1) {
+                // The first activation tile waits on remote rows. Use that
+                // time to warm the same columns of a later FC1 weight tile.
+                if constexpr (kPrefetchFC1 and kHidden == 7168 and kNumRanks == 32 and
+                              kNumExpertsPerRank == 18 and kSFChunkK == 128 and BLOCK_M == 64) {
+                    if (first_task and cute::elect_one_sync()) {
+                        constexpr uint32_t kTilesN = L1_SHAPE_N / BLOCK_N;
+                        const auto tile = task_info.n_cluster_idx * 2 + (is_leader_cta ? 0u : 1u);
+                        prefetch_fc1((task_info.local_expert_idx + 7u) * kTilesN + tile, 0, 8);
+                    }
+                    first_task = false;
+                }
                 const auto ptr = workspace.get_l1_full_count_ptr(block_idx);
                 const auto expected_arrivals = kWarpsPerPull * BLOCK_M * (pool_block_idx / kNumRingBlocks + 1);
                 while (ptx::ld_acq(ptr) != expected_arrivals);
@@ -2860,10 +2950,15 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         if (is_leader_cta) {
             scheduler.mainloop(num_tokens, sm_locality_domains);
         } else if constexpr (kPrefetchFC1 and kHidden == 7168) {
-            // While the leader waits for routing counts, its partner warms
-            // the first K slices of one weight tile per CTA pair.
-            if (cute::elect_one_sync())
-                prefetch_fc1(blockIdx.x & ~1u, 0);
+            // The partner can issue prefetches while the leader schedules.
+            if (cute::elect_one_sync()) {
+                if constexpr (kPrefetchPair) {
+                    prefetch_fc1(blockIdx.x - 1, 2, 8);
+                    prefetch_fc1(blockIdx.x, 10, 8);
+                } else {
+                    prefetch_fc1(blockIdx.x & ~1u, 0, kPrefetchSlices);
+                }
+            }
         }
     } else if (warp_idx >= kNumDispatchWarps + kNumMMANonEpilogueWarps) {
         // Adjust registers

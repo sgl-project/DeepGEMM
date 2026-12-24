@@ -59,7 +59,7 @@ def check_decode_combine(hidden):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             launch(out, counts)
-        for step in range(10):
+        for step in range(12 if wide else 10):
             x = torch.randn_like(ref)
             if step == 0:
                 x.zero_()
@@ -67,7 +67,19 @@ def check_decode_combine(hidden):
             buf.x[:capacity].copy_(q)
             buf.x_sf[:capacity].copy_(sf)
             ids = torch.rand(batch, experts, device='cuda').topk(topk, dim=-1).indices
-            if step == 9:
+            if step >= 10:
+                # At batch 64, experts 0 and 2 each fill one tile on rank 0.
+                # Add a 65th row to expert 2, leave expert 1 empty and give
+                # the returning pull groups several more tiles to process.
+                ids.fill_(-1)
+                if rank == 0:
+                    ids[:64, 0] = 0
+                    ids[:64, 1] = 2
+                elif rank == 1 and step == 11:
+                    ids[:1, 1] = 2
+                if rank < 4:
+                    ids[:64, 2:] = torch.arange(3, topk + 1, device='cuda')
+            elif step == 9:
                 # Exercise a completely empty task queue after a busy replay.
                 ids.fill_(-1)
             elif step == 8:
