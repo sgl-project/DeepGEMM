@@ -331,28 +331,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     const uint32_t warp_idx = cutlass::canonical_warp_idx_sync();
     const uint32_t lane_idx = ptx::get_lane_idx();
 
-    // Prefetch TMA descriptors at the very beginning
-    if (warp_idx == 0) {
-        cute::prefetch_tma_descriptor(&tensor_map_l1_acts);
-        cute::prefetch_tma_descriptor(&tensor_map_l1_acts_sf);
-        cute::prefetch_tma_descriptor(&tensor_map_l1_weights);
-        cute::prefetch_tma_descriptor(&tensor_map_l1_weights_sf);
-        cute::prefetch_tma_descriptor(&tensor_map_l1_output);
-        cute::prefetch_tma_descriptor(&tensor_map_l2_acts);
-        cute::prefetch_tma_descriptor(&tensor_map_l2_acts_sf);
-        cute::prefetch_tma_descriptor(&tensor_map_l2_weights);
-        cute::prefetch_tma_descriptor(&tensor_map_l2_weights_sf);
-        cute::prefetch_tma_descriptor(&tensor_map_shared_l1_acts);
-        cute::prefetch_tma_descriptor(&tensor_map_shared_l1_acts_sf);
-        cute::prefetch_tma_descriptor(&tensor_map_shared_l1_weights);
-        cute::prefetch_tma_descriptor(&tensor_map_shared_l1_weights_sf);
-        cute::prefetch_tma_descriptor(&tensor_map_shared_l1_output);
-        cute::prefetch_tma_descriptor(&tensor_map_shared_l2_acts);
-        cute::prefetch_tma_descriptor(&tensor_map_shared_l2_acts_sf);
-        cute::prefetch_tma_descriptor(&tensor_map_shared_l2_weights);
-        cute::prefetch_tma_descriptor(&tensor_map_shared_l2_weights_sf);
-    }
-
     DG_STATIC_ASSERT(kMmaKind == MmaKind::NVFP4 or kMmaKind == MmaKind::MXFP4 or kMmaKind == MmaKind::MXFP8FP4,
                      "Invalid MMA kind");
     constexpr bool kIsNVFP4 = kMmaKind == MmaKind::NVFP4;
@@ -402,6 +380,29 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t kSendSMs = kSplitSender ? 2 : kFastDispatchMode == 1 or kCompactHistogram ? 1 :
                                   kGroupPeers ? kNumRanks / 4 : kNumRanks;
     constexpr bool kDecode = kUseSentinel and kDropTrailingBarrier and kNumSMs > kSendSMs + 1;
+    // On wide SM107 launches, let the TMA warps fetch descriptors on
+    // demand so the first dispatch warp can start on routes immediately.
+    if (warp_idx == 0 and not (kInlineRoutes and kHidden == 7168)) {
+        cute::prefetch_tma_descriptor(&tensor_map_l1_acts);
+        cute::prefetch_tma_descriptor(&tensor_map_l1_acts_sf);
+        cute::prefetch_tma_descriptor(&tensor_map_l1_weights);
+        cute::prefetch_tma_descriptor(&tensor_map_l1_weights_sf);
+        cute::prefetch_tma_descriptor(&tensor_map_l1_output);
+        cute::prefetch_tma_descriptor(&tensor_map_l2_acts);
+        cute::prefetch_tma_descriptor(&tensor_map_l2_acts_sf);
+        cute::prefetch_tma_descriptor(&tensor_map_l2_weights);
+        cute::prefetch_tma_descriptor(&tensor_map_l2_weights_sf);
+        cute::prefetch_tma_descriptor(&tensor_map_shared_l1_acts);
+        cute::prefetch_tma_descriptor(&tensor_map_shared_l1_acts_sf);
+        cute::prefetch_tma_descriptor(&tensor_map_shared_l1_weights);
+        cute::prefetch_tma_descriptor(&tensor_map_shared_l1_weights_sf);
+        cute::prefetch_tma_descriptor(&tensor_map_shared_l1_output);
+        cute::prefetch_tma_descriptor(&tensor_map_shared_l2_acts);
+        cute::prefetch_tma_descriptor(&tensor_map_shared_l2_acts_sf);
+        cute::prefetch_tma_descriptor(&tensor_map_shared_l2_weights);
+        cute::prefetch_tma_descriptor(&tensor_map_shared_l2_weights_sf);
+    }
+
     // Start the single sender at block zero for small batches and compact
     // 64-row decode tiles. Cluster ranks still use the physical block index.
     constexpr bool kCompactDecodeTile = kDecode and kSendSMs == 1 and BLOCK_M == 64 and kNumExpertsPerRank <= 16;
@@ -1392,8 +1393,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         }
 
         constexpr uint32_t kNumPullGroups = kNumPullSMs * kNumDispatchWarps / kWarpsPerPull;
-        const uint32_t pull_part = warp_idx % kWarpsPerPull;
-        const uint32_t pull_group = (sm_idx * kNumDispatchWarps + warp_idx) / kWarpsPerPull;
+        // For eight consecutive rows, load the first halves in two CTAs
+        // and the second halves in the next two. Each warp still publishes
+        // its own arrival. Keep pairs adjacent for incomplete groups.
+        constexpr uint32_t kPullSpan = kWidePull and kHidden == 7168 and BLOCK_M >= 64 and
+            kNumDispatchWarps == 4 and kNumPullGroups % 8 == 0 ? 8 : 1;
+        const uint32_t worker = sm_idx * kNumDispatchWarps + warp_idx;
+        const uint32_t pull_part = (worker / kPullSpan) % kWarpsPerPull;
+        const uint32_t pull_group = worker / (kWarpsPerPull * kPullSpan) * kPullSpan + worker % kPullSpan;
 
         // For small batches assign groups to experts up front. This lets each
         // warp acquire its source counts while the aggregate counts are in flight.
