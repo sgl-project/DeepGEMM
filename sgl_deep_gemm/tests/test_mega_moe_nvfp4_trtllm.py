@@ -5,7 +5,10 @@
 #       python3 sgl_deep_gemm/tests/test_mega_moe_nvfp4_trtllm.py --bench 60
 
 import argparse
+import os
 import sys
+import tempfile
+from pathlib import Path
 import torch
 import torch.distributed as dist
 from typing import Tuple
@@ -72,7 +75,19 @@ def layout_of(arm: str) -> str:
     return arm.split('#')[0].split('-')[0]
 
 
+def jit_specializations(cache_dir):
+    configs = set()
+    for path in Path(cache_dir).glob('cache/sm100_fp8_fp4_mega_moe.*/kernel.cu'):
+        template = path.read_text().split('reinterpret_cast<void*>(&', 1)[1].split('<', 1)[1].split('>);', 1)[0]
+        configs.add(tuple(value.strip() for value in template.split(',')))
+    return configs
+
+
 def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
+    if args.check_pairs:
+        assert torch.cuda.get_device_capability() == (10, 3)
+        cache = tempfile.TemporaryDirectory()
+        os.environ.update(DG_JIT_CACHE_DIR=cache.name, DG_MEGA_MOE_EXPERT_TILES='0')
     rank_idx, num_ranks, group = init_dist(local_rank, num_local_ranks)
     assert num_ranks == 1, 'one rank stands in for one EP rank of a larger MoE'
     torch.manual_seed(0)
@@ -84,7 +99,23 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
     x_packed, x_sf = per_token_cast_to_nvfp4(x, gran_k=GRAN_K, use_packed_ue4m3=True)
     scores = torch.randn((num_tokens, num_global_experts), dtype=torch.float, device='cuda')
+    hot_counts = []
+    if args.check_pairs:
+        limit = min(num_experts, num_global_experts - num_topk)
+        start = 0
+        for count in (512, 320, 448, 193, 321, 65, 129, 192, 1025, 511, 513, 255, 383, 257, 128, 64, 127, 16):
+            if len(hot_counts) == limit:
+                break
+            if count > num_tokens or start + count > num_tokens * num_topk:
+                continue
+            expert = len(hot_counts)
+            scores[:, expert] = -torch.inf
+            scores[torch.arange(start, start + count, device='cuda') % num_tokens, expert] = 20
+            start += count
+            hot_counts.append(count)
     topk_weights, topk_idx = torch.topk(scores, num_topk, dim=-1, largest=True, sorted=False)
+    if hot_counts:
+        assert torch.bincount(topk_idx.flatten())[:len(hot_counts)].tolist() == hot_counts
     # Simulate one rank's expert slice.
     topk_idx = torch.where(topk_idx < num_experts, topk_idx, torch.full_like(topk_idx, -1)).long()
     topk_weights = topk_weights.masked_fill(topk_idx < 0, 0)
@@ -95,12 +126,20 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     l1_packed, l1_raw_sf = cast_weights(l1)
     l2_packed, l2_raw_sf = cast_weights(l2)
 
+    activation = 'swigluoai' if args.oai_scales else 'swiglu'
     buffer = deep_gemm.get_symm_buffer_for_mega_moe(
         group, num_experts, args.num_max_tokens_per_rank, num_topk,
-        hidden, inter, mma_type='nvfp4xnvfp4')
+        hidden, inter, mma_type='nvfp4xnvfp4', activation=activation)
+    options = dict(recipe=(1, 1, GRAN_K), activation=activation, fast_math=bool(args.fast_math))
+    if args.oai_scales:
+        buffer.x_scales[:num_tokens].uniform_(0.75, 1.25)
+        options.update(activation_clamp=7.0, use_x_scales=True,
+                       l1_alphas=torch.empty(num_experts, 2, device='cuda').uniform_(0.004, 0.019),
+                       l2_alphas=torch.empty(num_experts, device='cuda').uniform_(0.01, 0.03),
+                       l2_act_scales=torch.empty(num_experts, device='cuda').uniform_(0.75, 1.25))
 
     (mm_l1, mm_l1_sf), (mm_l2, mm_l2_sf) = deep_gemm.transform_weights_for_mega_moe(
-        (l1_packed, l1_raw_sf), (l2_packed, l2_raw_sf), 'swiglu', 'nvfp4xnvfp4')
+        (l1_packed, l1_raw_sf), (l2_packed, l2_raw_sf), activation, 'nvfp4xnvfp4')
     trt_l1, trt_l2 = l1_to_trtllm(mm_l1), l2_to_trtllm(mm_l2)
     trt_l1_sf = sf_to_trtllm(swap_l1_sf_halves(mm_l1_sf), True)
     trt_l2_sf = sf_to_trtllm(mm_l2_sf, False)
@@ -121,8 +160,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         y = torch.empty((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
         deep_gemm.fp8_fp4_mega_moe(
             y=y, l1_weights=weights[0], l2_weights=weights[1], sym_buffer=buffer,
-            recipe=(1, 1, GRAN_K), activation='swiglu',
-            fast_math=bool(args.fast_math), weight_layout=layout)
+            weight_layout=layout, **options)
         torch.cuda.synchronize()
         return y
 
@@ -154,6 +192,39 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         'trtllm layout differs from megamoe layout: '
         f'max |delta| {(y_trt.float() - y_mm.float()).abs().max().item():.3e}')
     dist_print(' > trtllm weights + scales == megamoe layout, bitwise', once_in_node=True)
+    if args.check_pairs:
+        def check_bitwise(reference, repeats):
+            os.environ['DG_MEGA_MOE_EXPERT_TILES'] = '1'
+            for _ in range(repeats):
+                result = run(arms['trtllm'], 'trtllm')
+                assert torch.equal(result.view(torch.int16), reference.view(torch.int16)), 'BF16 bit mismatch'
+            os.environ['DG_MEGA_MOE_EXPERT_TILES'] = '0'
+
+        single = jit_specializations(cache.name)
+        assert single and all(params[-1] == 'false' for params in single)
+        check_bitwise(y_trt, 5)
+        added = jit_specializations(cache.name) - single
+        if os.getenv('DG_MEGA_MOE_TILES'):
+            assert not added, 'explicit tiles must retain the single-task kernel'
+            dist_print(' > explicit tiles retain single tasks, bitwise', once_in_node=True)
+        else:
+            assert len(added) == 1, f'expected one expert-tile specialization, got {len(added)}'
+            params, = added
+            assert params[-1] == 'true' and tuple(map(int, params[6:12])) == (256, 128, 256, 32, 16, 256), params
+            ring_tokens, sf_ring_tokens, stages = map(int, params[14:17])
+            assert ring_tokens % 64 == 0 and ring_tokens // 64 * 256 <= sf_ring_tokens, params
+            assert stages == 5 and int(params[20]) == 256, params
+            dist_print(' > expert tiles match single tasks bitwise', once_in_node=True)
+        if args.oai_scales:
+            saved_weights = topk_weights
+            factors = topk_weights.new_tensor([0.0, 2.0 ** -18, 2.0 ** -10, 1.0, 2.0 ** 14])
+            rows = torch.arange(num_tokens, device=topk_weights.device) % factors.numel()
+            topk_weights = saved_weights * factors[rows, None]
+            reference = run(arms['trtllm'], 'trtllm')
+            assert torch.isfinite(reference).all() and torch.count_nonzero(reference[rows == 0]) == 0
+            check_bitwise(reference, 1)
+            topk_weights = saved_weights
+            dist_print(' > NVFP4 scale extremes match single tasks bitwise', once_in_node=True)
     if 'trtllm-local' in arms:
         assert torch.equal(run(arms['trtllm-local'], 'trtllm'), y_mm), 'row-localized trtllm weights differ from megamoe layout'
         localized = [t is not plain for local, trt in zip(arms['trtllm-local'], arms['trtllm']) for t, plain in zip(local, trt)]
@@ -169,11 +240,15 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
     if args.bench:
         order = [(name, layout_of(name), w) for name, w in arms.items()]
+        if args.check_pairs and not os.getenv('DG_MEGA_MOE_TILES'):
+            order.insert(2, ('trtllm-expert', 'trtllm', arms['trtllm']))
         if args.aa:
             # A/A control for allocation-placement effects.
             order.append(('megamoe#2', 'megamoe',
                           ((mm_l1.clone(), mm_l1_sf.clone()), (mm_l2.clone(), mm_l2_sf.clone()))))
         for label, layout, weights in order:
+            if args.check_pairs:
+                os.environ['DG_MEGA_MOE_EXPERT_TILES'] = '1' if label == 'trtllm-expert' else '0'
             for _ in range(5):
                 run(weights, layout)
             start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
@@ -187,8 +262,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 start.record()
                 deep_gemm.fp8_fp4_mega_moe(
                     y=y, l1_weights=weights[0], l2_weights=weights[1], sym_buffer=buffer,
-                    recipe=(1, 1, GRAN_K), activation='swiglu',
-                    fast_math=bool(args.fast_math), weight_layout=layout)
+                    weight_layout=layout, **options)
                 end.record()
                 torch.cuda.synchronize()
                 times.append(start.elapsed_time(end) * 1e3)
@@ -200,14 +274,17 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     dist_print('OK', once_in_node=True)
     buffer.destroy()
     dist.destroy_process_group()
+    if args.check_pairs:
+        os.environ['DG_MEGA_MOE_EXPERT_TILES'] = '0'
+        cache.cleanup()
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--num-max-tokens-per-rank', type=int, default=8192)
     parser.add_argument('--num-tokens', type=int, default=2048)
-    parser.add_argument('--hidden', type=int, default=4096)
-    parser.add_argument('--intermediate-hidden', type=int, default=4096)
+    parser.add_argument('--hidden', type=int)
+    parser.add_argument('--intermediate-hidden', type=int)
     parser.add_argument('--num-experts', type=int, default=64, help='local experts on this rank')
     parser.add_argument('--num-global-experts', type=int, default=256)
     parser.add_argument('--num-topk', type=int, default=8)
@@ -216,7 +293,15 @@ if __name__ == '__main__':
                         help='also bench a second canonical clone as an A/A control')
     parser.add_argument('--bench', type=int, default=0,
                         help='time the mega kernel N times per weight layout')
+    parser.add_argument('--check-pairs', action='store_true', help='check SM103 expert tiles against single tasks')
+    parser.add_argument('--oai-scales', action='store_true', help='use clamped SwiGLU-OAI with input and expert scales')
     args = parser.parse_args()
+    if args.hidden is None:
+        args.hidden = 7168 if args.check_pairs else 4096
+    if args.intermediate_hidden is None:
+        args.intermediate_hidden = 5120 if args.check_pairs else 4096
+    if args.check_pairs and (args.hidden, args.intermediate_hidden) != (7168, 5120):
+        parser.error('expert tiles require --hidden 7168 --intermediate-hidden 5120')
     assert args.num_tokens <= args.num_max_tokens_per_rank
     torch.multiprocessing.spawn(test, args=(1, args), nprocs=1)
     sys.exit(0)

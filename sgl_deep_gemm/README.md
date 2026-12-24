@@ -15,6 +15,25 @@ K-grouped FP8 GEMM and its scale-packing helper preserve compact per-group scali
 
 SM100 Mega MoE sizes `BLOCK_M` from the expected tokens per expert, assuming every EP rank sends as many tokens as the local rank. Under attention data parallelism the ranks can be uneven, and an idle rank would then pick the smallest tile while it still computes the experts other ranks route to it. Pass `global_num_tokens` (the real token count summed over all EP ranks, identical on every rank) to `fp8_fp4_mega_moe`, `nvfp4_mega_moe`, or `bf16_mega_moe` to size tiles from the EP-wide load; pass the same value to `get_block_m_for_mega_moe` when laying out shared-expert scales. The hint only affects tile selection, and omitting it keeps the previous heuristic.
 
+### Per-expert Mega MoE tiles (SM103)
+
+Set `DG_MEGA_MOE_EXPERT_TILES=1` on all ranks and leave `DG_MEGA_MOE_TILES` unset. This opt-in path uses ordinary TRT-LLM NVFP4 weights, gated activation, hidden size 7168, intermediate size 5120 and plain BF16 combine. It requires SM103 K96, SIMT pull, a full token pool and at most 64 local experts. Unsupported configurations use the regular heuristic.
+
+Each expert takes the largest tile that fits its remaining tokens (256, 128 or 64 rows), masking the last partial page. Each full 512-row span runs as two independent 256-row tasks. In the remaining span, adjacent tiles of the same expert and N group can share a weight load. Each output retains its own FP32 accumulator and K reduction order.
+
+For a small pair such as 128 + 64, each of six stages holds both activation slices. The two `tcgen05.mma` instructions for a K slice share the weight through the A collector (the kernel swaps the operands). For a pair containing a 256-row tile, the activations instead take turns in the same slots, reusing weights over a K window. For example, 448 tokens use a 256 + 128 pair and a separate 64-row task.
+
+Run the host schedule checks from the repository root, then check bitwise agreement on SM103:
+
+```bash
+c++ -std=c++20 -O2 -I"$CUDA_HOME/include" -I"$CUDA_HOME/include/cccl" -Ithird-party/cutlass/include -Ideep_gemm/include \
+    sgl_deep_gemm/tests/test_mega_moe_paired_tasks.cpp -o /tmp/check_mega_moe_pairs && /tmp/check_mega_moe_pairs
+python3 sgl_deep_gemm/tests/test_mega_moe_nvfp4_trtllm.py --check-pairs --oai-scales \
+    --num-experts 48 --num-global-experts 48 --num-topk 4 --num-tokens 3072
+```
+
+### Validation
+
 Run wheel validation with `bash sgl_deep_gemm/run_tests.sh`. The Mega MoE reference comparisons require DeepEP with `ElasticBuffer`; Mega Gate and Mega mHC also require TileKernels and TileLang. Install the validation extras with `pip install 'sgl-deep-gemm[dev]'` (TileLang 0.1.9 and TileKernels 1.0.0). It runs legacy, lazy-init, and compute-sanitizer checks; `--skip-sanitizer` is available for ordinary development runs. Distributed MegaMoE runs include separate Hopper numerical accuracy coverage; the sanitizer's automatic discovery covers single-process tests and reports distributed entrypoints separately.
 
 Run `bash sgl_deep_gemm/run_tests.sh --release` for reduced attention coverage and focused `memcheck`/`synccheck`, targeting a release gate under one hour. Selected cases retain their original assertions; other ordinary and distributed tests remain unchanged. The default command keeps the full suite; the table shows release / full attention case counts.
