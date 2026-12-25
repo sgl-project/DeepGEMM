@@ -182,6 +182,14 @@ static void sm100_fp8_fp4_mega_moe(
         .has_shared = num_shared_experts > 0,
         .is_gated = is_gated,
         .use_fp8_combine = use_fp8_combine,
+        .with_post_expert_norm = with_post_expert_norm,
+        .allow_in_kernel_combine =
+            (not broadcast_y) and (y.scalar_type() == torch::kBFloat16) and
+            (combine_epilogue.rms_weights == nullptr) and
+            (combine_epilogue.residual == nullptr) and
+            (combine_epilogue.extra_residual == nullptr) and
+            (activation != MegaMoEActivation::PowLU3p5),
+        .native_weight_layout = not use_shuffled_weights and not use_interleaved_weights,
     });
 
     if (use_shuffled_weights or use_interleaved_weights) {
@@ -204,10 +212,10 @@ static void sm100_fp8_fp4_mega_moe(
     const int block_k_inner = to_inner(config.block_k);
     const int sf_smem_outer_dim = ceil_div(config.block_k, kGranK * 4);
 
-    // SM107 K=64 MMA: routed FP4 weights are loaded packed with 64B swizzle, and the shared expert's activations
-    // and FP8 weights are loaded in 64-wide K halves with 64B swizzle
+    // Packed FP4 weight rows use a 64B or 128B swizzle to match their byte width.
+    // Shared experts keep the 128-element tile split into two 64-wide halves.
     const bool use_k64 = uses_packed_fp4_weights(config.mainloop);
-    const int routed_weights_swizzle_mode = use_k64 ? 64 : config.swizzle_weights_mode;
+    const int routed_weights_swizzle_mode = use_k64 ? config.block_k / 2 : config.swizzle_weights_mode;
     const int shared_block_k_inner = use_k64 ? block_k_inner / 2 : block_k_inner;
     const int shared_acts_swizzle_mode = use_k64 ? 64 : config.swizzle_acts_mode;
     const int shared_weights_swizzle_mode = use_k64 ? 64 : config.swizzle_weights_mode;
@@ -340,7 +348,7 @@ static void sm100_fp8_fp4_mega_moe(
     if (cumulative_local_expert_recv_stats.has_value())
         cumulative_local_expert_recv_stats_ptr = cumulative_local_expert_recv_stats->data_ptr<int>();
 
-    const auto num_sms = get_num_sms_for_mega_moe();
+    const auto num_sms = config.num_sms;
 
     // Compile
     const auto kernel = jit->compile("sm100_fp8_fp4_mega_moe", std::format(R"(
@@ -371,7 +379,7 @@ static void __instantiate_kernel() {{
         {}, {},
         {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, {}, {}, {}, {},
-        {}, {}, {}, {}, {}
+        {}, {}, {}, {}, {}, {}, {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -415,7 +423,10 @@ static void __instantiate_kernel() {{
     combine_epilogue.extra_residual != nullptr ? "true" : "false",
     combine_epilogue.residual_out != nullptr ? "true" : "false",
     y.scalar_type() == torch::kFloat8_e4m3fn ? "true" : "false",
-    config.use_async_l2_release ? "true" : "false"));
+    config.use_async_l2_release ? "true" : "false",
+    config.fast_dispatch_mode,
+    config.allow_atomic_peers ? "true" : "false",
+    config.use_in_kernel_combine ? "true" : "false"));
     // Launch
     launch_with_shared_memory_mode(
         get_smem_mode_for_mega_moe(config.smem_size), kernel, {

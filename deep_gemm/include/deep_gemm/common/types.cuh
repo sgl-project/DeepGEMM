@@ -111,7 +111,7 @@ CUTLASS_HOST_DEVICE constexpr bool is_mega_moe_mainloop_valid(
             return true;
         case MegaMoEMainloop::SM107PackedK64:
             return arch == SM10xArch::SM107 and fp4_weights and mma_kind == MmaKind::MXFP8FP4 and
-                   block_k == 128 and gran_k == 32;
+                   (block_k == 128 or block_k == 256) and gran_k == 32;
         case MegaMoEMainloop::SM103UltraK96:
             // `block_m <= 192` leaves 2 TMEM SF slots; 3-stage groups need >= 3 stages
             return arch == SM10xArch::SM103 and mma_kind == MmaKind::NVFP4 and

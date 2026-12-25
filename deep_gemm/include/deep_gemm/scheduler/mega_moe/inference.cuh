@@ -224,6 +224,9 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t kNumSharedExperts = 0,
           bool kEnableLPTSwizzle = false,
           bool kL1Lead = false,
+          bool kDecode = false,
+          // BF16 contributes once per SM. FP8 dispatch aggregates on the sender.
+          uint32_t kArrivalsPerRank = kNumSMs,
           uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExpertsPerRank, 32u),
           uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N,
           uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N,
@@ -359,6 +362,25 @@ struct MegaMoEScheduler {
 
     CUTLASS_DEVICE void fetch_expert_recv_count() {
         const uint32_t lane_idx = ptx::get_lane_idx();
+        if constexpr (kDecode) {
+            // Issue independent groups of 32 loads before retrying any pending count.
+            bool waiting;
+            do {
+                waiting = false;
+                #pragma unroll
+                for (uint32_t i = 0; i < kNumExpertsPerLane; ++ i) {
+                    const auto expert = i * 32 + lane_idx;
+                    if (expert < kNumExpertsPerRank) {
+                        const auto value = ptx::ld_volatile(workspace.get_expert_recv_count_sum_ptr(expert));
+                        waiting |= (value >> 32) != kArrivalsPerRank * kNumRanks;
+                        stored_num_tokens_per_expert[i] = static_cast<uint32_t>(value);
+                    }
+                }
+            } while (waiting);
+            __syncwarp();
+            num_total_m_blocks = get_num_total_pool_blocks();
+            return;
+        }
         uint32_t raw_tokens[kNumExpertsPerLane] = {};
         uint32_t num_m_blocks[kNumExpertsPerLane] = {};
         uint32_t lane_max_nb = 0u;
@@ -369,7 +391,7 @@ struct MegaMoEScheduler {
             if (expert_idx < kNumExpertsPerRank) {
                 do {
                     value = ptx::ld_volatile(workspace.get_expert_recv_count_sum_ptr(expert_idx));
-                } while (static_cast<uint32_t>(value >> 32) != kNumSMs * kNumRanks);
+                } while (static_cast<uint32_t>(value >> 32) != kArrivalsPerRank * kNumRanks);
             }
             raw_tokens[i] = static_cast<uint32_t>(value);
             stored_num_tokens_per_expert[i] = raw_tokens[i];
@@ -467,11 +489,11 @@ struct MegaMoEScheduler {
         }
     }
 
-    CUTLASS_DEVICE void init_l1_schedule() {
+    CUTLASS_DEVICE void init_l1_schedule(uint32_t clusters) {
         // Each domain claims L1 tasks from its own queue, one per CTA pair and wave. Size the waves by this domain's
         // CTA pairs: with the even-split count, the smaller domain's L2 claims can catch up with its unclaimed L1
         // tasks, and every scheduler then waits in `get_next_task` with none left to claim them.
-        const uint32_t num_wave_clusters = get_num_domain_clusters() * kNumLocalityDomains;
+        const uint32_t num_wave_clusters = clusters * kNumLocalityDomains;
         const uint32_t num_total_l1_tasks = num_total_m_blocks * kNumL1Clusters;
         const uint32_t num_total_l1_waves = math::ceil_div(num_total_l1_tasks, num_wave_clusters);
         const uint32_t min_l1_warmup_waves = get_num_l1_warmup_waves(
@@ -590,6 +612,33 @@ struct MegaMoEScheduler {
             return true;
         return kNumLocalityDomains > 1 and num_m_blocks * kNumClusters >= kNumMinStealWaves * (kNumSMs / 2) and
                get_next_task_idx<kNumClusters>(task_count_ptr, sm_locality_domain_idx ^ 1, num_m_blocks, m_block_idx, local_n_cluster_idx, domain_idx);
+    }
+
+    // One queue per locality domain, with all L1 tiles followed by all L2 tiles.
+    // When the pool fits, L1 never waits for L2 to free a ring slot. Each domain
+    // can therefore finish issuing its own L1 prefix independently. The L2
+    // activation loader still waits for the actual L1 writes from both domains.
+    CUTLASS_DEVICE task_info_t get_decode_task(const uint32_t& clusters) const {
+        constexpr uint32_t kLocalL1 = kNumL1Clusters / kNumLocalityDomains;
+        constexpr uint32_t kLocalL2 = kNumL2Clusters / kNumLocalityDomains;
+        uint32_t domain = sm_locality_domain_idx;
+        auto task = get_next_local_task_idx(workspace.get_l1_task_count_ptr(), domain);
+        // A restricted SM launch can leave one domain empty. Interleave both
+        // weight slices on the single populated queue in that case.
+        DG_STATIC_ASSERT(kNumLocalityDomains <= 2, "Empty-domain detection assumes at most two locality domains");
+        if (kNumLocalityDomains > 1 and clusters == kNumSMs / 2) {
+            domain = task % kNumLocalityDomains;
+            task /= kNumLocalityDomains;
+        }
+        const auto num_l1 = num_total_m_blocks * kLocalL1;
+        if (task < num_l1)
+            return create_task<kNumL1Clusters>(BlockPhase::Linear1, task / kLocalL1, task % kLocalL1,
+                                               domain, L1_SHAPE_N, L1_SHAPE_K);
+        task -= num_l1;
+        if (task < num_total_m_blocks * kLocalL2)
+            return create_task<kNumL2Clusters>(BlockPhase::Linear2, task / kLocalL2, task % kLocalL2,
+                                               domain, L2_SHAPE_N, L2_SHAPE_K);
+        return task_info_t(BlockPhase::None, 0, 0, 0, 0, 0, 0, 0, 0);
     }
 
     CUTLASS_DEVICE task_info_t get_next_task() {
@@ -718,8 +767,11 @@ struct MegaMoEScheduler {
         }
 
         // Wait dispatch's results
+        const auto clusters = kDecode ? get_num_domain_clusters() : 0u;
         fetch_expert_recv_count();
-        init_l1_schedule();
+        const bool use_decode_queue = kDecode and num_total_m_blocks <= kNumRingBlocks;
+        if (not use_decode_queue)
+            init_l1_schedule(kDecode ? clusters : get_num_domain_clusters());
 
         // Generate routed tasks. Keep the original wait -> claim -> publish ordering:
         // `get_next_task()` advances global task counters and must not run before the
@@ -727,7 +779,7 @@ struct MegaMoEScheduler {
         task_info_t task_info;
         do {
             task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
-            task_info = get_next_task();
+            task_info = use_decode_queue ? get_decode_task(clusters) : get_next_task();
             if (task_info.is_valid()) publish_task(task_info, lane_idx);
         } while (task_info.is_valid());
 

@@ -18,6 +18,13 @@ static constexpr int kMaxCandidateBlockM = 256;
 static constexpr int kMinCandidateBlockM = 8;
 static constexpr int kLCMCandidateBlockM = 1920;
 static constexpr int kLCMCandidateBlockMWith256 = 3840;
+// Shared by the dispatch policy and the workspace bound for the SM107 decode combine.
+static constexpr int kMaxFastDispatchTokens = 64;
+// One lane per source rank in the pull warp's prefix sum and sentinel ballot.
+static constexpr int kMaxSentinelRanks = 32;
+// The two 32-bit L1 signal tails together hold as many rows as the 64-bit L2 tail.
+static constexpr int kMaxExtendedDispatchTokens = 2 * kMaxFastDispatchTokens;
+static constexpr int kMaxAtomicCombineTokens = 128;
 
 // Routed L1/L2 activation maps with fewer rows than `LOAD_BLOCK_M`, indexed `[phase - 1][rows / kRowStep - 1]`
 struct MegaMoEPartialActMaps {
@@ -93,30 +100,44 @@ struct alignas(128) MegaMoESignals {
     uint32_t shared_l2_task_count[kNumDeviceLocalityDomains];
     uint32_t sched_cluster_count[kNumDeviceLocalityDomains];
 
-    // Combine readiness: each launch subtracts one per peer and the peer adds one back once its L2 writes into
+    // Combine readiness (2-parity): each launch subtracts one per peer and the peer adds one back once its L2 writes into
     // this rank are done, so a peer is ready at zero and graph replays need no reset
-    alignas(128) uint64_t combine_ready_count[kNumMaxRanks];
+    alignas(128) uint64_t combine_ready_count[2 * kNumMaxRanks];
     // Broadcast output readiness, counted the same way for the peer's rows in this rank's gathered `y`
     alignas(128) uint64_t output_ready_count[kNumMaxRanks];
     // Dispatch SM arrivals; the last SM publishes the expert counts and resets it
     alignas(128) uint32_t dispatch_arrival_count;
+    uint32_t dispatch_parity;
 
-    // Expert token counts
+    // Expert token counts (recv counts are 2-parity so trailing nvlink_barrier can be omitted safely)
     alignas(128) uint64_t expert_send_count[kNumMaxExperts];
-    uint64_t expert_recv_count[kNumMaxExperts];
-    uint64_t expert_recv_count_sum[kNumMaxExpertsPerRank];
+    // Low word holds the count. Bits 32–33 indicate pending (0), ordinary (1), sentinel (2) or atomic (3)
+    // combine. For singleton routes the sender may inline the one-based source slot in bits 34–63.
+    uint64_t expert_recv_count[2 * kNumMaxExperts];
+    uint64_t expert_recv_count_sum[2 * kNumMaxExpertsPerRank];
 
     // Routed-expert ring signals: `l2_full_mask` is one bit per L1 N block up to
     // 64 blocks, or a cumulative completion counter for wider intermediates.
-    uint32_t l1_full_count[kNumMaxRingBlocks];
-    uint32_t l1_empty_count[kNumMaxRingBlocks];
-    uint64_t l2_full_mask[kNumMaxRingBlocks];
+    alignas(16) uint32_t l1_full_count[kNumMaxRingBlocks];
+    alignas(16) uint32_t l1_empty_count[kNumMaxRingBlocks];
+    // Sentinel and atomic combine reuse the unused tail. Keep vector stores aligned.
+    alignas(16) uint64_t l2_full_mask[kNumMaxRingBlocks];
     uint32_t l2_empty_count[kNumMaxRingBlocks];
 
     // Shared-expert signals
     uint32_t shared_l2_full_count[kNumMaxSharedL2Blocks];
 };
 DG_STATIC_ASSERT(offsetof(MegaMoESignals, combine_ready_count) == 128, "Invalid control signal layout");
+
+// The front must fit the smallest ring tile used by any peer. Each mask
+// word left at the back holds four BF16 values and is zero between launches.
+CUTLASS_HOST_DEVICE constexpr uint64_t combine_mask_words(uint32_t rows, uint32_t hidden) {
+    return static_cast<uint64_t>(rows) * hidden / 4;
+}
+
+CUTLASS_HOST_DEVICE constexpr bool has_combine_space(uint32_t ring_tokens, uint32_t rows, uint32_t hidden) {
+    return ring_tokens / kMinCandidateBlockM + combine_mask_words(rows, hidden) <= MegaMoESignals::kNumMaxRingBlocks;
+}
 
 struct Workspace {
     MegaMoESignals* signals;
@@ -128,6 +149,7 @@ struct Workspace {
 
     // Full-pool span used by non-ring token metadata
     uint32_t num_max_pool_tokens;
+    mutable uint32_t dispatch_parity = 0;
 
     Workspace() = default;
 
@@ -161,8 +183,8 @@ struct Workspace {
         // Fixed-position global and expert signals
         num_bytes += sizeof(MegaMoESignals);
 
-        // Source token-topk: [local expert][source rank][token], with distinct experts per token
-        num_bytes += num_experts * num_max_tokens_per_rank * sizeof(uint32_t);
+        // Source token-topk (2-parity): [parity][local expert][source rank][token], with distinct experts per token
+        num_bytes += 2ull * num_experts * num_max_tokens_per_rank * sizeof(uint32_t);
 
         // Combine push source indices (full)
         num_bytes += num_max_pool_tokens * sizeof(TokenSrcMetadata);
@@ -201,7 +223,7 @@ struct Workspace {
 
     CUTLASS_DEVICE
     uint64_t* get_combine_ready_count_ptr(const uint32_t& peer_rank_idx = 0) const {
-        return signals->combine_ready_count + peer_rank_idx;
+        return signals->combine_ready_count + dispatch_parity * kNumMaxRanks + peer_rank_idx;
     }
 
     CUTLASS_DEVICE
@@ -247,12 +269,12 @@ struct Workspace {
     CUTLASS_DEVICE
     uint64_t* get_expert_recv_count_ptr(
         const uint32_t& rank_idx = 0, const uint32_t& expert_idx = 0) const {
-        return signals->expert_recv_count + expert_idx * num_ranks + rank_idx;
+        return signals->expert_recv_count + dispatch_parity * MegaMoESignals::kNumMaxExperts + expert_idx * num_ranks + rank_idx;
     }
 
     CUTLASS_DEVICE
     uint64_t* get_expert_recv_count_sum_ptr(const uint32_t& expert_idx = 0) const {
-        return signals->expert_recv_count_sum + expert_idx;
+        return signals->expert_recv_count_sum + dispatch_parity * MegaMoESignals::kNumMaxExpertsPerRank + expert_idx;
     }
 
     CUTLASS_DEVICE
@@ -290,18 +312,19 @@ struct Workspace {
         return get_l2_full_mask_ptr(pool_block_idx);
     }
 
-    // For dispatch pulling
+    // For dispatch pulling (2-parity)
     CUTLASS_DEVICE
     uint32_t* get_src_token_topk_idx_ptr(
         const uint32_t& expert_idx = 0, const uint32_t& rank_idx = 0, const uint32_t& token_idx = 0) const {
-        const auto offset = (expert_idx * num_ranks + rank_idx) * num_max_tokens_per_rank + token_idx;
+        const auto offset = (static_cast<uint64_t>(dispatch_parity) * num_experts + expert_idx * num_ranks + rank_idx) * num_max_tokens_per_rank + token_idx;
         return math::advance_ptr<uint32_t>(signals, sizeof(MegaMoESignals)) + offset;
     }
 
     // For combine usages (full)
     CUTLASS_DEVICE
     TokenSrcMetadata* get_token_src_metadata_ptr(const uint32_t& pool_token_idx = 0) const {
-        const auto base = reinterpret_cast<TokenSrcMetadata*>(get_src_token_topk_idx_ptr(num_experts_per_rank));
+        const auto base = reinterpret_cast<TokenSrcMetadata*>(
+            math::advance_ptr<uint32_t>(signals, sizeof(MegaMoESignals)) + 2ull * num_experts * num_max_tokens_per_rank);
         return base + pool_token_idx;
     }
 
