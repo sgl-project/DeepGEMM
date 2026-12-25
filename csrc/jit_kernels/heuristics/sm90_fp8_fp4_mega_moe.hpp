@@ -376,6 +376,13 @@ static std::tuple<int, int, int> get_block_mn_config_sm90_fp8_fp4(
     return {block_m, block_n, num_epilogue_threads};
 }
 
+static int get_block_m_for_sm90_fp8_fp4_mega_moe(
+    int ranks, int experts, int local_slots, int all_rank_bound, int topk, int hidden,
+    int intermediate, int l2_gran, bool mxfp4, bool tiled) {
+    return std::get<0>(get_block_mn_config_sm90_fp8_fp4(
+        ranks, experts, local_slots, all_rank_bound, topk, hidden, intermediate, l2_gran, mxfp4, tiled));
+}
+
 // Lag schedule: the ring holds the lag + group units plus the in-flight blocks (get_lag_ring_blocks_sm90_fp8_fp4), sized at BLOCK_M 128.
 static std::pair<int, int> get_lag_ring_tokens_sm90_fp8_fp4(
     const int& num_ranks, const int& num_max_tokens_per_rank, const int& num_topk, const int& num_experts_per_rank) {
@@ -557,11 +564,18 @@ static MegaMoESM90FP8FP4Config get_mega_moe_config_sm90_fp8_fp4(
     const bool& mxfp4_tiled = false,
     // caller hint for the MXFP4 small-B split-K instance (see split_k_max_tokens below)
     const bool& split_k_hint = false,
-    const bool& mxfp4_preexpanded = false) {
+    const bool& mxfp4_preexpanded = false,
+    const int num_borrowed_slots = 0) {
+    DG_HOST_ASSERT(!num_borrowed_slots || (!mxfp4_preexpanded && !split_k_hint));
+    // The planner partitions whole tiles, including on ranks without input.
+    // Keep native tile selection local for calls without borrowed slots.
+    const int tile_tokens = num_borrowed_slots > 0
+        ? (num_tokens_bound > 0 ? num_tokens_bound : num_max_tokens_per_rank)
+        : num_tokens;
     // The preexpanded layout requires split-M, independently of the local token count.
     const auto [block_m, block_n, num_epilogue_threads] = get_block_mn_config_sm90_fp8_fp4(
         num_ranks, num_experts, num_experts_per_rank,
-        num_tokens, num_topk, hidden, intermediate_hidden, l2_act_sf_gran_k,
+        tile_tokens, num_topk, hidden, intermediate_hidden, l2_act_sf_gran_k,
         mxfp4_weights, mxfp4_tiled, mxfp4_preexpanded);
     // MXFP4 split-M tile: shared-memory decode (mode 3) into two shared expanded tiles, no swapAB
     const bool mxfp4_split_m = mxfp4_weights and block_m == 128;
@@ -591,7 +605,10 @@ static MegaMoESM90FP8FP4Config get_mega_moe_config_sm90_fp8_fp4(
         ((2 * intermediate_hidden) / block_n) % 2 == 0 and
         (hidden / block_n) % 2 == 0 and
         (2 * intermediate_hidden) % block_n == 0 and hidden % block_n == 0;
-    const int cluster_size = (block_m == 128 and block_n == 256 and cluster_pairing_valid and not mxfp4_weights) ? 2 : 1;
+    // Native decode keeps its original CTA topology. Migration can pair
+    // either FP8 tile size when both GEMMs have even, complete N stripes.
+    const bool fp8_pair = block_m == 128 || (num_borrowed_slots && block_m == 64);
+    const int cluster_size = (fp8_pair and block_n == 256 and cluster_pairing_valid and not mxfp4_weights) ? 2 : 1;
     const bool multicast_on_b = cluster_size == 2;
     const int num_max_pool_tokens = get_num_max_pool_tokens_sm90_fp8_fp4(
         num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
@@ -676,7 +693,7 @@ static MegaMoESM90FP8FP4Config get_mega_moe_config_sm90_fp8_fp4(
     const int num_combine_warps = num_epilogue_threads / 32;
     const int num_ec_token_stripes = ceil_div(num_max_tokens_per_rank, num_sms * num_combine_warps);
     const int num_ec_claim_words = ceil_div(num_ec_token_stripes * num_combine_warps, 32);
-    const bool early_combine_fits_smem = hidden >= 512 * num_topk and
+    const bool early_combine_fits_smem = (!num_borrowed_slots || block_m == 128) && hidden >= 512 * num_topk and
         num_ec_token_stripes <= 32 and 32 + num_ec_claim_words * 4 <= 64;
     const int num_task_pool_tokens = num_max_pool_tokens;
     DG_HOST_ASSERT(num_task_pool_tokens <= num_max_pool_tokens and num_task_pool_tokens % block_m == 0);

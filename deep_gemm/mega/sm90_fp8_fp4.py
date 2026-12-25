@@ -32,7 +32,11 @@ class SM90FP8FP4SymmBuffer:
                  use_fp8_dispatch: bool = True,
                  activation: str = 'swiglu',
                  num_experts_per_wave: Optional[int] = None,
-                 l2_act_sf_gran_k: Optional[int] = None):
+                 l2_act_sf_gran_k: Optional[int] = None,
+                 num_borrowed_slots: int = 0):
+        if num_borrowed_slots not in (0, 2, 4) or (num_borrowed_slots and group.size() not in (2, 4, 8)):
+            raise ValueError("Expected Q=0, or Q=2/4 on EP2/4/8")
+        self.num_borrowed_slots = num_borrowed_slots
         self.group = group
         self.num_experts = num_experts
         self.num_max_tokens_per_rank = num_max_tokens_per_rank
@@ -58,8 +62,15 @@ class SM90FP8FP4SymmBuffer:
         # Ring capacity (0 = full pool) and encoded L2-lag schedule the buffer was sized for; passed back at every launch
         self.num_ring_tokens = num_ring_tokens
         self.l2_lag_encoded = l2_lag_encoded
+        self.native_buffer_bytes = num_bytes
+        if num_borrowed_slots:
+            args = (group.size(), num_experts, num_max_tokens_per_rank, num_topk,
+                    hidden, intermediate_hidden, use_fp8_dispatch, activation)
+            num_bytes, self.migration_ring, self.migration_lag = _C.get_sm90_migration_buffer_size(
+                *args, self.num_experts_per_wave, self.l2_act_sf_gran_k, num_borrowed_slots, num_ring_tokens)
         self.buffer, self.handle = _allocate_symm_buffer(
             group, num_bytes, local_single_rank=True)
+        self.migration_extra_bytes = self.buffer.nbytes - self.native_buffer_bytes
 
         (self.x, self.x_sf,
          self.topk_idx, self.topk_weights,
@@ -69,7 +80,15 @@ class SM90FP8FP4SymmBuffer:
             num_topk, hidden, intermediate_hidden, use_fp8_dispatch, activation,
             self.num_ring_tokens, self.l2_act_sf_gran_k)
 
+        # The input and activation views alias. Consume them on one ordered stream
+        # before pre-dispatching the next layer. Each path retains its own parity.
+        if num_borrowed_slots:
+            self.migration_views = _C.slice_sm90_migration_buffer(
+                self.buffer, *args, self.migration_ring, self.l2_act_sf_gran_k, num_borrowed_slots, num_ring_tokens)
+
     def destroy(self):
+        if self.num_borrowed_slots:
+            self.migration_views = None
         self.handle = None
         for name in (
             'x', 'x_sf', 'topk_idx', 'topk_weights',
@@ -91,7 +110,8 @@ def fp8_mxfp4_mega_moe(y: torch.Tensor,
                        *,
                        num_tokens_bound: Optional[int] = None,
                        split_k: bool = False,
-                       preexpanded_weights: Optional[Tuple[torch.Tensor, torch.Tensor]] = None):
+                       preexpanded_weights: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+                       migration=None):
     """SM90 FP8/FP4 MegaMoE with packed MXFP4 routed weights (opt-in).
 
     ``split_k`` is a hint that the call is a decode step of ONE global token (the same value on every rank); it selects the instance
@@ -124,6 +144,11 @@ def fp8_mxfp4_mega_moe(y: torch.Tensor,
         raise ValueError(
             f'SM90 MXFP4 weights do not match the buffer: expected {expected_l1_shape} and {expected_l2_shape}, '
             f'got {tuple(l1_weights[0].shape)} and {tuple(l2_weights[0].shape)}')
+    if migration is not None and migration.active(num_tokens_bound, y.size(0)):
+        if preexpanded_weights is not None:
+            raise ValueError("Preexpanded weights are incompatible with active migration")
+        return migration.launch(y, l1_weights, l2_weights, sym_buffer, cumulative_local_expert_recv_stats,
+                                recipe, activation, activation_clamp, fast_math, num_tokens_bound)
     if preexpanded_weights is not None:
         if sym_buffer.l2_act_sf_gran_k != 128:
             raise ValueError('SM90 MXFP4 weight reuse requires l2_act_sf_gran_k=128')

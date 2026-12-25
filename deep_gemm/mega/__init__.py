@@ -15,6 +15,7 @@ except Exception as exception:
     print(f'Failed to load mega kernels, please check your PyTorch version: {exception}')
 
 from .. import _C
+from .dynamic_migration import SM90DynamicMigrationState
 from .sm90_fp8_fp4 import (
     SM90FP8FP4SymmBuffer,
     fp8_mxfp4_mega_moe,
@@ -613,7 +614,11 @@ def mega_moe_pre_dispatch_sm90(x: torch.Tensor,
                                buf_topk_weights: torch.Tensor,
                                num_tokens: int,
                                group_size: int = 128,
-                               routed_scaling_factor: float = 1.0) -> None:
+                               routed_scaling_factor: float = 1.0, *,
+                               migration=None, num_tokens_bound: Optional[int] = None) -> None:
+    """Pass the same migration state and common token bound to the subsequent fused call."""
+    if migration is not None and migration.active(num_tokens_bound, num_tokens):
+        return migration.pre_dispatch(x, topk_idx, topk_weights, num_tokens, group_size, routed_scaling_factor)
     _C.mega_moe_pre_dispatch_sm90(
         x, topk_idx, topk_weights,
         buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights,
