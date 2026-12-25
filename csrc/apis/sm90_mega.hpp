@@ -41,8 +41,8 @@ get_symm_buffer_size_for_sm90_mega_moe(
     DG_HOST_ASSERT(activation == "swiglu");
     // also asserted at launch; here so a shape this kernel cannot serve is reported before a buffer is allocated for it
     DG_HOST_ASSERT(intermediate_hidden / 64 <= 64);
-    // the per-128 L2 activation SF takes the 256-wide tiles, whose L1 and L2 N block counts must be even
-    DG_HOST_ASSERT(hidden % 512 == 0 and intermediate_hidden % 256 == 0);
+    // Each 256-column gate/up tile produces 128 intermediate channels after SwiGLU.
+    DG_HOST_ASSERT(hidden % 512 == 0 and intermediate_hidden % 128 == 0);
     // the kernel keeps one flag per rank in a lane
     DG_HOST_ASSERT(num_ranks <= 32);
 
@@ -186,9 +186,8 @@ static void fp8_mega_moe(
     DG_HOST_ASSERT(hidden == hidden_);
     DG_HOST_ASSERT(intermediate_hidden_2 == 2 * intermediate_hidden);
     DG_HOST_ASSERT(l1_weights.is_contiguous() and l2_weights.is_contiguous());
-    DG_HOST_ASSERT(hidden % 128 == 0 and intermediate_hidden % 128 == 0);
     DG_HOST_ASSERT(intermediate_hidden / 64 <= 64);
-    DG_HOST_ASSERT(hidden % 512 == 0 and intermediate_hidden % 256 == 0);
+    DG_HOST_ASSERT(hidden % 512 == 0 and intermediate_hidden % 128 == 0);
 
     constexpr int kGranMN = 128, kGranK = 128;
     check_sf_layout(l1_weights_sf, intermediate_hidden * 2, hidden, kGranMN, kGranK,
