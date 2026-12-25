@@ -299,21 +299,25 @@ _WEIGHT_LAYOUTS = {
     'row_shuffled': 'row_shuffled', 'trtllm': 'row_shuffled',
     'gate_up_interleaved': 'gate_up_interleaved',
     'up_gate_block16': 'up_gate_block16',
+    'gate_up_concat': 'gate_up_concat',
 }
 
 
 def _validate_weight_layout(weight_layout, shared_l1_weights, shared_l2_weights) -> str:
     # Row orders are spelled out on `MegaMoEWeightLayout` (`common/types.cuh`).
     # `gate_up_block8`: `transform_weights_for_mega_moe` output; supports shared experts.
-    # `row_shuffled`: TRT-LLM / FlashInfer `shuffle_matrix_a` order, CUTLASS 128x4-atom SFs; NVFP4 or BF16.
+    # `row_shuffled`: TRT-LLM / FlashInfer `shuffle_matrix_a` order, CUTLASS 128x4-atom SFs; NVFP4, FP8xFP8
+    # (FlashInfer trtllm-gen MXFP8 MoE weights, uint8 UE8M0 SFs) or BF16.
     # `gate_up_interleaved`: L1 gate/up rows interleaved per row, unpacked `[E, N, K]` weights,
     # CUTLASS 128x4-atom SFs (`[E][N / 128][K / (4 * gran_k)][128 words]`); NVFP4 or FP8xFP8.
     # `up_gate_block16`: as `gate_up_interleaved`, with L1 rows in 16-row blocks of up then gate
     # (FlashInfer CuTe DSL swap-AB MoE order); NVFP4 or FP8xFP8.
+    # `gate_up_concat`: checkpoint `[gate; up]` L1 and plain L2 weights, SFs as `gate_up_block8`; FP8xFP8 (supports shared experts).
     if weight_layout not in _WEIGHT_LAYOUTS:
         raise ValueError(f'Unsupported MegaMoE weight layout: {weight_layout!r}')
     weight_layout = _WEIGHT_LAYOUTS[weight_layout]
-    if weight_layout != 'gate_up_block8' and (shared_l1_weights is not None or shared_l2_weights is not None):
+    if weight_layout not in ('gate_up_block8', 'gate_up_concat') and \
+            (shared_l1_weights is not None or shared_l2_weights is not None):
         raise ValueError(f'{weight_layout} weight layout does not support shared experts')
     return weight_layout
 
@@ -419,10 +423,10 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     _validate_global_num_tokens(global_num_tokens, sym_buffer.group.size(), sym_buffer.num_max_tokens_per_rank)
     if activation == 'relu2' and weight_layout != 'gate_up_block8':
         raise ValueError('ReLU2 requires gate_up_block8 weight layout')
-    if weight_layout == 'row_shuffled' and sym_buffer.mma_type != 'nvfp4xnvfp4':
-        raise ValueError('Row-shuffled (TRT-LLM) weights require NVFP4 MMA')
-    if weight_layout in ('gate_up_interleaved', 'up_gate_block16') and sym_buffer.mma_type not in ('nvfp4xnvfp4', 'fp8xfp8'):
-        raise ValueError('Gate/up interleaved weights require NVFP4 or FP8xFP8 MMA')
+    if weight_layout == 'gate_up_concat' and sym_buffer.mma_type != 'fp8xfp8':
+        raise ValueError('gate_up_concat weights require FP8xFP8 MMA')
+    if weight_layout in ('row_shuffled', 'gate_up_interleaved', 'up_gate_block16') and sym_buffer.mma_type not in ('nvfp4xnvfp4', 'fp8xfp8'):
+        raise ValueError(f'{weight_layout} weights require NVFP4 or FP8xFP8 MMA')
     if post_expert_norm_weight is not None and post_expert_norm_weight.dim() == 2:
         num_experts_per_rank = sym_buffer.num_experts // sym_buffer.group.size()
         if post_expert_norm_weight.shape != (num_experts_per_rank, sym_buffer.hidden) or post_expert_norm_weight_first:
@@ -547,8 +551,8 @@ def bf16_mega_moe(y: torch.Tensor,
                   post_expert_norm_eps: float = 1e-6,
                   post_expert_norm_weight_first: bool = False):
     weight_layout = _validate_weight_layout(weight_layout, shared_l1_weights, shared_l2_weights)
-    if weight_layout in ('gate_up_interleaved', 'up_gate_block16'):
-        raise ValueError('Gate/up interleaved weights require NVFP4 or FP8xFP8 MMA')
+    if weight_layout not in ('gate_up_block8', 'row_shuffled'):
+        raise ValueError(f'bf16_mega_moe supports gate_up_block8 and row_shuffled weight layouts, got {weight_layout!r}')
     _validate_global_num_tokens(global_num_tokens, sym_buffer.group.size(), sym_buffer.num_max_tokens_per_rank)
     _C.bf16_mega_moe(
         y,

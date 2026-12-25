@@ -16,6 +16,10 @@ from deep_gemm.testing import bench_kineto, calc_diff
 def import_baseline():
     # Load legacy implements from third-party
     deep_ep, tilelang_ops, do_bench, is_legacy_loaded = None, None, None, False
+    # `ElasticBuffer` needs DeepEP v2 over NCCL GIN and throws past this guard without it.
+    if os.environ.get('DG_SKIP_LEGACY'):
+        dist_print('DG_SKIP_LEGACY set, skip baseline benchmarking', once_in_node=True)
+        return deep_ep, tilelang_ops, do_bench, is_legacy_loaded
     # noinspection PyBroadException
     try:
         import deep_ep
@@ -104,6 +108,21 @@ def _fp32_combine_reference(x: torch.Tensor, handle, shared: Optional[torch.Tens
     return combined
 
 
+def _to_trtllm_mxfp8_layout(weights: Tuple[torch.Tensor, torch.Tensor], is_l1: bool) -> Tuple[torch.Tensor, torch.Tensor]:
+    # FlashInfer trtllm-gen MXFP8 layout from `[E, N, K]` FP8 (L1 `[gate; up]`) and packed UE8M0 SFs:
+    # L1 rows `[u0 g0 u1 g1 ..]`, then row 4a + b of every 32 moves to 8b + a; SFs as uint8 UE8M0 in 128x4 atoms
+    w, sf = weights
+    num_groups, n, k = w.shape
+    sf = sf.contiguous().view(torch.uint8)
+    rows = torch.arange(n, device=w.device)
+    if is_l1:
+        rows = rows.view(2, n // 2).flip(0).t().reshape(-1)
+    rows = rows.view(n // 32, 8, 4).transpose(1, 2).reshape(-1)
+    w, sf = w[:, rows].contiguous(), sf[:, rows]
+    sf = sf.view(num_groups, n // 128, 4, 32, k // 128, 4).permute(0, 1, 4, 3, 2, 5).contiguous()
+    return w, sf
+
+
 # TODO: skip the test for SM90
 # noinspection PyUnboundLocalVariable,PyShadowingNames
 def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
@@ -174,6 +193,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     # Create inputs
     # noinspection PyGlobalUndefined
     def create_inputs():
+        global layout_l1_weights, layout_l2_weights, layout_shared_l1_weights, layout_shared_l2_weights
         global x, shared_x, shared_l1_x_sf, topk_idx, topk_weights, l1_weights, l2_weights
         global transformed_l1_weights, transformed_l2_weights, rms_weights
         global shared_l1_weights, shared_l2_weights, transformed_shared_l1_weights, transformed_shared_l2_weights
@@ -240,6 +260,18 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         else:
             transformed_shared_l1_weights = transformed_shared_l2_weights = None
 
+        layout_shared_l1_weights = layout_shared_l2_weights = None
+        if args.weight_layout == 'row_shuffled':
+            assert args.mma_type == 'fp8xfp8' and gran_k == 32 and num_shared_experts == 0
+            layout_l1_weights = _to_trtllm_mxfp8_layout(l1_weights, True)
+            layout_l2_weights = _to_trtllm_mxfp8_layout(l2_weights, False)
+        elif args.weight_layout == 'gate_up_concat':
+            layout_l1_weights = (l1_weights[0], transformed_l1_weights[1])
+            layout_l2_weights = transformed_l2_weights
+            if num_shared_experts > 0:
+                layout_shared_l1_weights = (shared_l1_weights[0], transformed_shared_l1_weights[1])
+                layout_shared_l2_weights = transformed_shared_l2_weights
+
         if args.use_localization:
             def localize(transformed):
                 if isinstance(transformed, tuple):
@@ -264,23 +296,27 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         buffer.topk_idx[:num_tokens].copy_(topk_idx)
         buffer.topk_weights[:num_tokens].copy_(topk_weights)
 
-    def run_fused():
+    def run_fused(weight_layout: str = args.weight_layout):
         cumulative_local_expert_recv_stats_fused.copy_(initial_cumulative_local_expert_recv_stats_fused)
         copy_inputs_to_buffer()
 
+        use_alt_layout = weight_layout != 'gate_up_block8'
         y = torch.empty((num_tokens, hidden), dtype=output_dtype, device='cuda')
         kernel_kwargs = dict(
-            y=y, l1_weights=transformed_l1_weights, l2_weights=transformed_l2_weights,
+            y=y,
+            l1_weights=layout_l1_weights if use_alt_layout else transformed_l1_weights,
+            l2_weights=layout_l2_weights if use_alt_layout else transformed_l2_weights,
             sym_buffer=buffer,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats_fused,
             activation_clamp=args.activation_clamp,
-            fast_math=bool(args.fast_math))
+            fast_math=bool(args.fast_math),
+            weight_layout=weight_layout)
         if not is_bf16xbf16:
             kernel_kwargs.update(rms_weights=rms_weights if args.rms_norm else None, rms_eps=args.rms_eps)
         if num_shared_experts > 0 and not no_shared[0]:
             kernel_kwargs.update(
-                shared_l1_weights=transformed_shared_l1_weights,
-                shared_l2_weights=transformed_shared_l2_weights
+                shared_l1_weights=layout_shared_l1_weights if use_alt_layout else transformed_shared_l1_weights,
+                shared_l2_weights=layout_shared_l2_weights if use_alt_layout else transformed_shared_l2_weights
             )
         (deep_gemm.bf16_mega_moe if is_bf16xbf16 else deep_gemm.fp8_fp4_mega_moe)(**kernel_kwargs)
         return y, cumulative_local_expert_recv_stats_fused
@@ -290,6 +326,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     dist_print(f' > Output: {args.output_dtype}, RMSNorm: {bool(args.rms_norm)}, eps: {args.rms_eps}', once_in_node=True)
     dist_print(f' > SF K granularity: {gran_k}', once_in_node=True)
     dist_print(f' > Localized weights: {args.use_localization}', once_in_node=True)
+    dist_print(f' > Weight layout: {args.weight_layout}', once_in_node=True)
     dist_print(f' > Tokens: {num_tokens}/{num_max_tokens_per_rank}', once_in_node=True)
     dist_print(f' > Hidden: {hidden}', once_in_node=True)
     dist_print(f' > Intermediate: {intermediate_hidden}', once_in_node=True)
@@ -432,6 +469,17 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     else:
         create_inputs()
 
+    if args.weight_layout != 'gate_up_block8':
+        for i in range(num_correctness_tests):
+            if i > 0:
+                create_inputs()
+            y_layout, stats_layout = run_fused()
+            stats_layout = stats_layout.clone()
+            y_ref, stats_ref = run_fused('gate_up_block8')
+            assert torch.equal(stats_layout, stats_ref)
+            assert torch.equal(y_layout, y_ref), f'calc_diff={calc_diff(y_layout, y_ref)}'
+        dist_print(f' > {args.weight_layout} output equals gate_up_block8 bitwise ({num_correctness_tests} inputs)', once_in_node=True)
+
     if gran_k == 128 and num_shared_experts > 0:
         def shared_ref() -> torch.Tensor:
             # FP32 shared expert with the kernel's quantization: 1x128 inputs, 128x128 weights, the L1 output rounded
@@ -570,6 +618,9 @@ if __name__ == '__main__':
     parser.add_argument('--gran-k', type=int, default=32, choices=(32, 128),
                         help='SF K granularity: 32 (MX) or 128 (blockwise-128 FP8, `fp8xfp8` only)')
     parser.add_argument('--use-localization', action='store_true', help='Localize the weights into the locality domains (requires MLOPart)')
+    parser.add_argument('--weight-layout', type=str, default='gate_up_block8',
+                        choices=('gate_up_block8', 'row_shuffled', 'gate_up_concat'),
+                        help='fp8xfp8: also run this layout and check it against gate_up_block8 bitwise (row_shuffled requires gran_k=32 and num_shared_experts=0)')
     parser.add_argument('--rms-norm', action='store_true', help='Enable fused post-combine RMSNorm (FP8/FP4 only)')
     parser.add_argument('--rms-eps', type=float, default=1e-6, help='RMSNorm epsilon')
     parser.add_argument('--output-dtype', type=str, default='bf16', choices=('bf16', 'fp32'), help='Output tensor dtype')

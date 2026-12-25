@@ -331,6 +331,7 @@ static void fp8_fp4_mega_moe(
     const bool use_shuffled_weights = weight_layout == MegaMoEWeightLayout::RowShuffled;
     const bool use_interleaved_weights = weight_layout == MegaMoEWeightLayout::GateUpInterleaved or
                                          weight_layout == MegaMoEWeightLayout::UpGateBlock16;
+    const bool use_concat_weights = weight_layout == MegaMoEWeightLayout::GateUpConcat;
 
     // Config checks; a broadcast `y` holds every rank's rows (rank-major) inside the symmetric buffer
     const auto num_ranks_y = broadcast_y ? static_cast<int>(sym_buffer_ptrs.size()) : 1;
@@ -358,7 +359,6 @@ static void fp8_fp4_mega_moe(
                             " does not match `" + mma_type + "` (expected " +
                             std::to_string(get_sf_gran_k(mma_kind)) + ", or 128 for blockwise-128 FP8 SFs)");
     DG_HOST_ASSERT(not use_x_scales or mma_kind == MmaKind::NVFP4);
-    DG_HOST_ASSERT(not use_shuffled_weights or mma_kind == MmaKind::NVFP4);
     const auto activation_kind = parse_activation(activation);
     const bool is_gated = is_gated_activation(activation_kind);
     const bool is_relu2 = activation_kind == MegaMoEActivation::ReLU2;
@@ -393,13 +393,15 @@ static void fp8_fp4_mega_moe(
     const auto [num_experts_per_rank, l1_n, hidden] = check_weights_layout_3d(l1_weights);
     const auto [num_experts_per_rank_, hidden_, intermediate_hidden] = check_weights_layout_3d(l2_weights);
     DG_HOST_ASSERT(is_localized(l1_weights) == is_localized(l2_weights));
-    DG_HOST_ASSERT(not use_shuffled_weights or not is_localized(l1_weights));
-    DG_HOST_ASSERT(not use_interleaved_weights or not is_localized(l1_weights));
+    DG_HOST_ASSERT(weight_layout == MegaMoEWeightLayout::GateUpBlock8 or not is_localized(l1_weights));
     const auto weight_dtype = l1_weights.scalar_type();
     DG_HOST_ASSERT(weight_dtype == torch::kFloat8_e4m3fn or weight_dtype == kPackedFP4);
     DG_HOST_ASSERT(activation_kind != MegaMoEActivation::PowLU3p5 or weight_dtype == kPackedFP4);
-    DG_HOST_ASSERT(not use_interleaved_weights or mma_kind == MmaKind::NVFP4 or
-                   (mma_kind == MmaKind::MXFP8FP4 and weight_dtype == torch::kFloat8_e4m3fn));
+    const bool is_fp8x8 = mma_kind == MmaKind::MXFP8FP4 and weight_dtype == torch::kFloat8_e4m3fn;
+    DG_HOST_ASSERT(not (use_interleaved_weights or use_shuffled_weights) or mma_kind == MmaKind::NVFP4 or is_fp8x8);
+    DG_HOST_ASSERT(not use_concat_weights or is_fp8x8);
+    const bool use_atom_sf = use_interleaved_weights or (use_shuffled_weights and mma_kind != MmaKind::NVFP4);
+    DG_HOST_ASSERT(not use_atom_sf or not blockwise_128);
     DG_HOST_ASSERT(l2_weights.scalar_type() == weight_dtype);
     DG_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
     DG_HOST_ASSERT(num_experts_per_rank == num_experts_per_rank_);
@@ -414,7 +416,7 @@ static void fp8_fp4_mega_moe(
     // TRT weights require matching dense TRT scales; descriptors encode their layout.
     if (use_shuffled_weights or use_interleaved_weights)
         DG_HOST_ASSERT(l1_weights_sf.is_contiguous() and l2_weights_sf.is_contiguous());
-    if (use_interleaved_weights) {
+    if (use_atom_sf) {
         // CUTLASS 128x4 atoms: one byte per (row, K group) over 128-row-padded rows
         DG_HOST_ASSERT(l1_n_expected % 128 == 0 and hidden % 128 == 0);
         DG_HOST_ASSERT(l1_weights_sf.nbytes() == int64_t(num_experts_per_rank) * l1_n_expected * (hidden / kGranK));
@@ -612,8 +614,8 @@ static void bf16_mega_moe(
     // Config checks
     const auto num_tokens = static_cast<int>(y.size(0));
     const auto weight_layout = parse_weight_layout(weight_layout_str);
-    DG_HOST_ASSERT(weight_layout != MegaMoEWeightLayout::GateUpInterleaved and
-                   weight_layout != MegaMoEWeightLayout::UpGateBlock16);
+    DG_HOST_ASSERT(weight_layout == MegaMoEWeightLayout::GateUpBlock8 or
+                   weight_layout == MegaMoEWeightLayout::RowShuffled);
     const bool use_shuffled_weights = weight_layout == MegaMoEWeightLayout::RowShuffled;
     DG_HOST_ASSERT(parse_activation(activation) == MegaMoEActivation::SwiGLU);
     DG_HOST_ASSERT(shared_l1_weights_opt.has_value() == shared_l2_weights_opt.has_value());

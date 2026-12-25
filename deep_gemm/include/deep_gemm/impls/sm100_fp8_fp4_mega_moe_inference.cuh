@@ -279,6 +279,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr bool kUseShuffledWeights = kWeightLayout == MegaMoEWeightLayout::RowShuffled;
     constexpr bool kUseUpGateBlock16 = kWeightLayout == MegaMoEWeightLayout::UpGateBlock16;
     constexpr bool kUseInterleavedWeights = kWeightLayout == MegaMoEWeightLayout::GateUpInterleaved or kUseUpGateBlock16;
+    constexpr bool kUseConcatWeights = kWeightLayout == MegaMoEWeightLayout::GateUpConcat;
     constexpr bool kUseSitu = kActivation == MegaMoEActivation::SiTU;
     constexpr bool kUsePowLU = kActivation == MegaMoEActivation::PowLU3p5;
     constexpr bool kUseReLU2 = kActivation == MegaMoEActivation::ReLU2;
@@ -310,8 +311,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                       kActivationClamp == cute::numeric_limits<float>::infinity()),
                      "ReLU2 requires MXFP8FP4 (gran_k=32), gate_up_block8 weights, no shared experts, and no clamp");
     DG_STATIC_ASSERT(not kUseShuffledWeights or
-                     (kMmaKind == MmaKind::NVFP4 and kNumSharedExperts == 0),
-                     "TRT weight layout requires routed NVFP4 experts");
+                     (kNumSharedExperts == 0 and
+                      (kMmaKind == MmaKind::NVFP4 or (kMmaKind == MmaKind::MXFP8FP4 and
+                                                      cute::is_same_v<weight_dtype_t, cutlass::float_e4m3_t>))),
+                     "TRT weight layout requires routed NVFP4 or FP8xFP8 experts");
+    DG_STATIC_ASSERT(not kUseConcatWeights or
+                     (kMmaKind == MmaKind::MXFP8FP4 and kIsGated and
+                      cute::is_same_v<weight_dtype_t, cutlass::float_e4m3_t>),
+                     "Gate/up concatenated weight layout requires gated FP8xFP8 experts");
     DG_STATIC_ASSERT(not kUseInterleavedWeights or
                      (kNumSharedExperts == 0 and
                       (kMmaKind == MmaKind::NVFP4 or (kMmaKind == MmaKind::MXFP8FP4 and
@@ -1617,8 +1624,13 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             shared_storage.full_barriers[stage_idx].arrive(0u);
                         }
                     } else if (task_info.is_shared()) {
-                        tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, shared_b_dtype_t, 4>(
-                            tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<shared_b_dtype_t*>(shared_storage.smem_b[stage_idx]), 2, k_idx, half_n_idx, half_idx, expert_idx);
+                        if (kUseConcatWeights and task_info.block_phase == sched::BlockPhase::SharedLinear1) {
+                            tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, shared_b_dtype_t, 5>(
+                                tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<shared_b_dtype_t*>(shared_storage.smem_b[stage_idx]), 2, k_idx, 0u, 0u, n_idx / 16, 0u);
+                        } else {
+                            tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, shared_b_dtype_t, 4>(
+                                tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<shared_b_dtype_t*>(shared_storage.smem_b[stage_idx]), 2, k_idx, half_n_idx, half_idx, expert_idx);
+                        }
                         if (load_sfb) {
                             tma::copy<BLOCK_N, 1, 0>(
                                 tensor_map_sfb_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfb[stage_idx], sfb_n_idx, sfb_k_idx, 2);
@@ -1637,6 +1649,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             } else {
                                 tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleK64Mode, cutlass::float_e2m1_t, 4, kWeightEvictFirst>(
                                     tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<cutlass::float_e2m1_t*>(shared_storage.smem_b[stage_idx]), 2, k_idx, half_n_idx, half_idx, expert_idx);
+                            }
+                        } else if (kUseConcatWeights and task_info.block_phase == sched::BlockPhase::Linear1) {
+                            if (reuse_weights_in_l2) {
+                                tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 5, kWeightEvictLast>(
+                                    tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2, k_idx, 0u, 0u, n_idx / 16, expert_idx);
+                            } else {
+                                tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 5, kWeightEvictFirst>(
+                                    tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2, k_idx, 0u, 0u, n_idx / 16, expert_idx);
                             }
                         } else if (reuse_weights_in_l2) {
                             tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 4, kWeightEvictLast>(
@@ -2523,7 +2543,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                         static_cast<uint8_t>(packed >> (t * 8));
                                 }
                             } else {
-                                const auto fp8x4_values = __nv_fp8x4_e4m3(make_float4(first.x, first.y, second.x, second.y));
+                                auto fp8x4_values = __nv_fp8x4_e4m3(make_float4(first.x, first.y, second.x, second.y));
+                                if constexpr (kUseShuffledWeights) {
+                                    // Row-shuffled L1: lane group `r` holds channels (2r, 2r + 1) of its warp, the store takes (r, r + 8)
+                                    const uint32_t src_lane = (lane_idx / 8) * 4 + lane_idx % 4;
+                                    const uint32_t lo = __shfl_sync(0xffffffff, fp8x4_values.__x, src_lane);
+                                    const uint32_t hi = __shfl_sync(0xffffffff, fp8x4_values.__x, src_lane + 16);
+                                    fp8x4_values.__x = __byte_perm(lo, hi, (lane_idx / 4) % 2 ? 0x7632 : 0x5410);
+                                }
 
                                 // STSM
                                 uint32_t row = lane_idx;
