@@ -358,7 +358,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t kMaxRingBlocks = layout::MegaMoESignals::kNumMaxRingBlocks;
     constexpr uint32_t kCombineRows = layout::kMaxFastDispatchTokens * kNumTopk;
     constexpr uint64_t kCombineBlocks = layout::combine_mask_words(kCombineRows, kHidden);
-    constexpr bool kCanUseSentinel = kMainloop == MegaMoEMainloop::SM107PackedK64 and kUseSimtPull and
+    constexpr bool kCanUseSentinel =
         kNumRanks > 1 and kNumRanks <= layout::kMaxSentinelRanks and kNumTopk <= 16 and kHidden % 256 == 0 and
         not kHasShared and not kUsePowLU and not kBroadcastY and not kWithPostExpertNorm and
         not kUseFp8Combine and not kIsOutputFP32 and not kIsOutputMXFP8 and not kWithResidual and not kWithRMSNorm and
@@ -508,9 +508,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr bool kSplitPull = kDecode or (kCanUseSentinel and kNumRanks > 16 and BLOCK_M == 128);
     // With a warp for every (expert, source) pair, start each first row
     // independently. A second pass across all warps covers any excess.
-    constexpr bool kEarlyPull = kDecode and kInlineRoutes and BLOCK_M <= 32 and
+    constexpr bool kEarlyPull = kDecode and kUseSimtPull and kInlineRoutes and BLOCK_M <= 32 and
         kNumExpertsPerRank <= 32 and kNumHiddenTokenBytes == 7168 and kNumPullSMs * kNumDispatchWarps >= kNumExperts;
-    constexpr uint32_t kWarpsPerPull = kSplitPull and not kEarlyPull and kNumHiddenTokenBytes >= 7168 and
+    constexpr uint32_t kWarpsPerPull = kUseSimtPull and kSplitPull and not kEarlyPull and kNumHiddenTokenBytes >= 7168 and
         kNumHiddenTokenBytes % 1024 == 0 and kHidden % (2 * kSFChunkK) == 0 and kNumDispatchWarps % 2 == 0 ? 2 : 1;
     constexpr bool kWidePull = kInlineRoutes and kWarpsPerPull == 2;
     constexpr uint32_t kNumUTCCPAlignedElems = 128;
@@ -1484,7 +1484,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
         // Batched pull: lane `t` holds token `t` of the batch until the batch is full or the pull ends
         uint32_t num_pending_pulls = 0;
-        uint32_t stored_rank_idx = 0, stored_src_token_topk_idx = 0, stored_pool_token_idx = 0, stored_num_l1_full_arrivals = 0;
+        uint32_t stored_rank_idx = 0, stored_src_token_topk_idx = 0, stored_src_topk_idx = 0, stored_pool_token_idx = 0, stored_num_l1_full_arrivals = 0;
         const auto flush_batched_pulls = [&]() {
             const uint32_t num_pulls = num_pending_pulls;
             const bool is_active = lane_idx < num_pulls;
@@ -1545,7 +1545,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 if constexpr (kUseXScales)
                     *buffer.l1_x_scales_buffer.get_data_buffer(ring_token_idx).template get_base_ptr<float>() = x_scale;
                 *workspace.get_token_src_metadata_ptr(stored_pool_token_idx) =
-                    {stored_rank_idx, src_token_idx, stored_src_token_topk_idx % kNumTopk};
+                    {stored_rank_idx, src_token_idx, stored_src_topk_idx};
             }
             __syncwarp();
 
@@ -1841,6 +1841,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 if (lane_idx == num_pending_pulls) {
                     stored_rank_idx = current_rank_in_expert_idx;
                     stored_src_token_topk_idx = src_token_topk_idx;
+                    stored_src_topk_idx = src_topk_idx;
                     stored_pool_token_idx = pool_token_idx;
                     stored_num_l1_full_arrivals = num_l1_full_arrivals;
                 }

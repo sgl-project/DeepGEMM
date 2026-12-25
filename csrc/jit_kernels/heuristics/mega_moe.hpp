@@ -355,12 +355,11 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
     // Start with 64 rows for decode to avoid splitting hot experts over
     // several M blocks. At most two expected tokens use 16 rows.
     int block_m = num_expected_tokens <= 2 ? 16 : 64;
-    // SM107 FP8 x FP4 decode benefits from smaller activation tiles. Allow
+    // FP8 x FP4 decode benefits from smaller activation tiles. Allow
     // extra rows for routing skew before an expert needs a second weight load.
     // Use the same choice for shared scale layout queries.
     if (mma_kind == MmaKind::MXFP8FP4 and num_ranks > 1 and num_ranks <= layout::kMaxSentinelRanks and num_topk <= 16 and
-        num_tokens <= layout::kMaxFastDispatchTokens and num_expected_tokens > 2 and num_expected_tokens <= 16 and
-        get_sm10x_arch() == SM10xArch::SM107)
+        num_tokens <= layout::kMaxFastDispatchTokens and num_expected_tokens > 2 and num_expected_tokens <= 16)
         block_m = num_expected_tokens <= 4 ? 16 : 32;
     if (num_expected_tokens > 24) {
         int num_blocks = static_cast<int>(std::ceil(num_covered_tokens / 240));
@@ -583,7 +582,7 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
 
     const bool extended_dispatch = num_ranks > 16 and num_ranks <= layout::kMaxSentinelRanks and num_topk <= 8 and
         num_tokens > layout::kMaxFastDispatchTokens and num_tokens <= layout::kMaxExtendedDispatchTokens;
-    const bool sm107_decode = policy.mainloop == MegaMoEMainloop::SM107PackedK64 and policy.use_simt_pull and
+    const bool sentinel_decode =
         allow_in_kernel_combine and not use_in_kernel_combine and not has_shared and not use_fp8_combine and
         not with_post_expert_norm and num_ranks > 1 and num_ranks <= layout::kMaxSentinelRanks and num_topk <= 16 and
         (num_tokens <= layout::kMaxFastDispatchTokens or extended_dispatch) and hidden % 256 == 0 and
@@ -591,7 +590,7 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
 
     // Load two packed weight slices per stage for wide decode and dense tiles.
     // Keep the original 64-element MMA order and one scale word per 128 elements.
-    const bool wide_decode = sm107_decode and num_topk <= 8 and hidden >= 7168;
+    const bool wide_decode = sentinel_decode and num_topk <= 8 and hidden >= 7168;
     if (policy.mainloop == MegaMoEMainloop::SM107PackedK64 and policy.use_simt_pull and
         not has_tile_override and native_weight_layout and not has_shared and
         num_ranks > 16 and num_ranks <= layout::kMaxSentinelRanks and
@@ -600,7 +599,7 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
 
     // Use one warpgroup for the two stores of a small tile. Larger batches
     // keep both warpgroups for combine, with shorter stores on 32-row tiles.
-    if (sm107_decode and not has_tile_override and block_m <= 32) {
+    if (sentinel_decode and not has_tile_override and block_m <= 32) {
         if (num_tokens <= 16)
             num_epilogue_threads = 128;
         else if (block_m == 32)
@@ -651,11 +650,11 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
     // Async L1 -> L2 release: gated by measured perf, `DG_MEGA_MOE_L2_ASYNC_RELEASE=0/1` overrides
     const int async_l2_release_env = deep_jit::get_env<int>("DG_MEGA_MOE_L2_ASYNC_RELEASE", -1);
     const bool use_async_l2_release = async_l2_release_env >= 0 ? async_l2_release_env != 0 :
-        sm107_decode or hidden < 2 * intermediate_hidden or (hidden == 2 * intermediate_hidden and sm10x_arch != SM10xArch::SM107);
+        sentinel_decode or hidden < 2 * intermediate_hidden or (hidden == 2 * intermediate_hidden and sm10x_arch != SM10xArch::SM107);
 
     // Mode 3 uses the second half of the sentinel slots and a larger route array.
     const int fast_dispatch_mode =
-        sm107_decode and extended_dispatch ? 3 :
+        sentinel_decode and extended_dispatch ? 3 :
         ((num_ranks > 1) and (num_tokens <= layout::kMaxFastDispatchTokens) and (not with_post_expert_norm))
             ? ((num_tokens <= (num_dispatch_threads / 32) * (32 / num_topk)) ? 1 : 2)
             : 0;
@@ -663,7 +662,7 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
     // A single wide decode row has little work per expert. On full SM107
     // EP8 grids, fewer CTA pairs reduce polling and queue contention.
     int num_sms = get_num_sms_for_mega_moe();
-    if (sm107_decode and not has_tile_override and num_ranks == 8 and
+    if (sentinel_decode and not has_tile_override and num_ranks == 8 and
         num_sms == 212 and num_sms == jit->device.get_num_sms() and
         num_tokens == 1 and block_m == 16 and hidden >= 7168)
         num_sms = 194;
