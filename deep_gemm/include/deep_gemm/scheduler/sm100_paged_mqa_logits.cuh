@@ -111,13 +111,23 @@ void sm100_paged_mqa_logits_metadata(const uint32_t num_q_tokens_total,
         return 2 * BLOCK_Q * math::ceil_div(num_q_tokens, BLOCK_Q) + num_q_tokens;
     };
 
+    // An SM that starts a request also re-initializes its request cursor and fills the KV pipeline before the first
+    // MMA; charge that as `kNumRequestStartSplits` splits at the head of every non-empty request (1 and 2 measured
+    // the same on MXFP4, 1 is better on MXFP8)
+    constexpr uint32_t kNumRequestStartSplits = 1;
+    const auto get_start_cost = [&](const uint32_t& num_q_tokens) {
+        return kNumRequestStartSplits * get_split_cost(num_q_tokens);
+    };
+
     // Use the spare request-count bit to flag overflow and fall back to token cost
     constexpr uint32_t kCostOverflowFlag = 0x80000000u;
     bool cost_overflow = false;
     for (uint32_t request_idx = thread_idx; request_idx < num_requests; request_idx += kNumThreads) {
         uint32_t q_token_start_idx, num_q_tokens, context_len;
         get_request_info(request_idx, q_token_start_idx, num_q_tokens, context_len);
-        const uint64_t cost = static_cast<uint64_t>(math::ceil_div(context_len, SPLIT_KV)) * get_split_cost(num_q_tokens);
+        const uint32_t num_kv_splits = math::ceil_div(context_len, SPLIT_KV);
+        const uint64_t cost = static_cast<uint64_t>(num_kv_splits) * get_split_cost(num_q_tokens) +
+                              (num_kv_splits > 0 ? get_start_cost(num_q_tokens) : 0u);
         request_work_prefix[request_idx] = static_cast<uint32_t>(cost);
         cost_overflow |= cost > 0xffffffffu;
     }
@@ -152,7 +162,14 @@ void sm100_paged_mqa_logits_metadata(const uint32_t num_q_tokens_total,
             const uint32_t cost_before = request_idx == 0 ? 0u : request_work_prefix[request_idx - 1];
             uint32_t num_q_tokens, context_len;
             get_request_info(request_idx, q_token_idx, num_q_tokens, context_len);
-            kv_split_idx = (target - cost_before) / (use_token_cost ? num_q_tokens : get_split_cost(num_q_tokens));
+            const uint32_t cost_in_request = target - cost_before;
+            if (use_token_cost) {
+                kv_split_idx = cost_in_request / num_q_tokens;
+            } else {
+                // A target inside the start charge starts the request at its first split
+                const uint32_t start_cost = get_start_cost(num_q_tokens);
+                kv_split_idx = cost_in_request < start_cost ? 0u : (cost_in_request - start_cost) / get_split_cost(num_q_tokens);
+            }
         }
         reinterpret_cast<uint2*>(schedule_meta)[sm_idx] = make_uint2(q_token_idx, kv_split_idx);
     }
