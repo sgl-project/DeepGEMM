@@ -36,3 +36,5 @@ SM90 FP8/FP4 MegaMoE uses FP8 activations with FP8 or MXFP4 routed weights. SM90
 Create the buffer with `get_symm_buffer_for_sm90_mega_moe(..., use_fp8_fp4=True)`, then call `fp8_mega_moe` for FP8 weights or `fp8_mxfp4_mega_moe` for MXFP4 weights. The default FP8 path and buffer remain unchanged. See the docstrings in [`mega/sm90_fp8_fp4.py`](../deep_gemm/mega/sm90_fp8_fp4.py) and [`mega/mxfp4.py`](../deep_gemm/mega/mxfp4.py) for weight preparation, buffer lifetime, and API contracts.
 
 For any incoming pull requests, it should be rebased upon `dev` branch. Any newly added or modified tests should be put under `sgl_deep_gemm/tests`
+
+SM90 BF16 MegaGate supports standalone routing and optional MegaMoE FP8 pre-dispatch output. See [the API, execution paths and benchmark recipe](../docs/sm90_mega_gate.md).
