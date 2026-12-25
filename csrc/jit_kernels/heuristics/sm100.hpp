@@ -3,6 +3,7 @@
 #include "../../runtime/runtime.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <cute/arch/mma_sm100_desc.hpp>
 // Reuse some types in the JIT modules
 #include <deep_gemm/common/types.cuh>
@@ -251,10 +252,14 @@ struct SM100ArchSpec {
         const int num_k_blocks = ceil_div(desc.get_expected_k(), layout.block_k);
         const int num_store_blocks = layout.block_m * layout.block_n * c10::elementSize(desc.cd_dtype) / smem_cd_per_stage;
         const int min_k_blocks = num_store_blocks <= 4 ? 8 : 24;
+        const int num_waves = get_layout_info(desc, layout).num_waves;
+        // Beyond 6 * min_k_blocks, only trade double-buffered TMA stores for an extra mainloop stage
+        // when the double-store pipeline is shallow (<= 5 stages) and multi-wave execution amortizes store drain.
+        const bool relax_k_cap = num_waves >= 4 and num_stages_double_store <= 5;
         return std::min(num_stages_single_store, num_k_blocks) > num_stages_double_store and
-               get_layout_info(desc, layout).num_waves > 1 and
+               num_waves > 1 and
                num_k_blocks >= min_k_blocks and
-               num_k_blocks <= 6 * min_k_blocks ? 1 : 2;
+               (relax_k_cap or num_k_blocks <= 6 * min_k_blocks) ? 1 : 2;
     }
 
     static PipelineConfig get_pipeline_config(const GemmDesc& desc, const Layout& layout, const StorageConfig& storage_config) {
@@ -316,10 +321,9 @@ struct SM100ArchSpec {
     }
 
     static LayoutInfo get_layout_info(const GemmDesc& desc, const Layout& layout) {
-        const auto num_blocks =
-            ceil_div(desc.get_expected_m(), layout.block_m) *
-            ceil_div(desc.get_expected_n(), layout.block_n) *
-            desc.get_expected_num_groups();
+        const auto m_blocks = ceil_div(desc.get_expected_m(), layout.block_m);
+        const auto n_blocks = ceil_div(desc.get_expected_n(), layout.block_n);
+        const auto num_blocks = m_blocks * n_blocks * desc.get_expected_num_groups();
         const auto num_waves = ceil_div(num_blocks, desc.num_sms);
         const auto num_last_blocks = num_blocks % desc.num_sms;
         const auto last_wave_util = num_last_blocks == 0 ? desc.num_sms : num_last_blocks;
@@ -328,9 +332,118 @@ struct SM100ArchSpec {
              desc.kernel_type == KernelType::Kernel1D1D and
              desc.get_expected_m() >= 64 and desc.get_expected_m() <= 256 and
              desc.get_expected_n() >= 4096)
-            ? ceil_div(ceil_div(desc.get_expected_m(), layout.block_m), layout.cluster_m) : 0;
-        // TODO: calculate expected cycles
-        return {num_waves, last_wave_util, 0, layout, num_effective_m_blocks};
+            ? ceil_div(m_blocks, layout.cluster_m) : 0;
+
+        // Estimate per-SM work across waves for multi-wave large-tile 1D1D Normal GEMMs:
+        // K-scaled mainloop cost (tile compute area + TMA perimeter) plus epilogue store serialization
+        // (proportional to TMA store atom count) and fixed wave drain overhead.
+        int64_t num_cycles = 0;
+        int64_t padded_area = 0;
+        const int64_t tile_area = static_cast<int64_t>(layout.block_m) * layout.block_n;
+        if (desc.gemm_type == GemmType::Normal and desc.kernel_type == KernelType::Kernel1D1D and
+            num_waves >= 4 and tile_area >= 128 * 192) {
+            const int64_t tile_perim = static_cast<int64_t>(layout.block_m) + layout.block_n;
+            const int64_t num_k_blocks = ceil_div(desc.get_expected_k(), layout.block_k);
+            const auto storage_config = get_storage_config(desc, layout);
+            const int64_t cd_elem_size = static_cast<int64_t>(c10::elementSize(desc.cd_dtype));
+            const int64_t smem_cd_per_stage = layout.swap_ab
+                ? static_cast<int64_t>(storage_config.store_block_m) * storage_config.store_block_n * cd_elem_size
+                : static_cast<int64_t>(storage_config.store_block_m) * storage_config.swizzle_cd_mode;
+            const int64_t num_store_blocks = (tile_area * cd_elem_size) / smem_cd_per_stage;
+            const int64_t num_store_m_iters = ceil_div(layout.block_m, storage_config.store_block_m);
+            const int64_t mainloop_per_k = tile_area + 64 * tile_perim;
+            const int64_t epilogue_cost = (num_store_blocks + num_store_m_iters) * 2048 + 65536;
+            num_cycles = static_cast<int64_t>(num_waves) * (num_k_blocks * mainloop_per_k + epilogue_cost);
+            padded_area = (static_cast<int64_t>(m_blocks) * layout.block_m) *
+                          (static_cast<int64_t>(n_blocks) * layout.block_n);
+        }
+        return {num_waves, last_wave_util, num_cycles, layout, num_effective_m_blocks, padded_area};
+    }
+
+    static void tune_layout(const GemmDesc& desc, Layout& layout) {
+        if (desc.gemm_type != GemmType::Normal or desc.kernel_type != KernelType::Kernel1D1D or
+            not desc.cd_n_contiguous)
+            return;
+
+        const int64_t l2_bytes = runtime->get_l2_cache_size();
+        if (l2_bytes <= 0)
+            return;
+
+        const int64_t m = desc.get_expected_m();
+        const int64_t n = desc.get_expected_n();
+        const int64_t k = desc.get_expected_k();
+        const int m_blocks = ceil_div(static_cast<int>(m), layout.block_m);
+        const int n_blocks = ceil_div(static_cast<int>(n), layout.block_n);
+        const int num_waves = ceil_div(m_blocks * n_blocks, desc.num_sms);
+        if (num_waves <= 1)
+            return;
+
+        // If the write-only output tensor D alone exceeds L2 capacity, it cannot provide
+        // inter-kernel L2 hits and only evicts reused input tiles during the GEMM.
+        const int64_t d_bytes = m * n * static_cast<int64_t>(c10::elementSize(desc.cd_dtype));
+        if (not desc.with_accumulation and d_bytes >= l2_bytes)
+            layout.evict_first_d = true;
+
+        // Hardware-parameterized L2 working-set rasterization: minimize full HBM rescans
+        // of the streaming operand while keeping the reused operand inside L2.
+        const int cluster_size = layout.get_cluster_size();
+        const bool is_multicast_on_a = layout.cluster_n > 1;
+        int def_g = 8, min_usage = std::numeric_limits<int>::max();
+        for (const int cand : {8, 16}) {
+            const int usage = is_multicast_on_a ?
+                cand * layout.block_n + ceil_div(desc.num_sms, cand) * layout.block_m :
+                cand * layout.block_m + ceil_div(desc.num_sms, cand) * layout.block_n;
+            if (usage < min_usage)
+                min_usage = usage, def_g = cand;
+        }
+
+        const int pack_factor = desc.get_smem_pack_factor();
+        const int64_t sf_bytes = desc.max_gran_k > 0 ? ceil_div(k, static_cast<int64_t>(desc.max_gran_k)) : 0;
+        const int64_t row_bytes_a = (k * static_cast<int64_t>(c10::elementSize(desc.a_dtype))) / pack_factor + sf_bytes;
+        const int64_t col_bytes_b = (k * static_cast<int64_t>(c10::elementSize(desc.b_dtype))) / pack_factor + sf_bytes;
+        const int64_t a_total = m * row_bytes_a;
+        const int64_t b_total = n * col_bytes_b;
+        const int64_t l2_hot = (l2_bytes * 7) / 20;
+
+        if (not is_multicast_on_a) {
+            // Grouping along M, streaming B across N: widen M-group up to the effective
+            // L2 hot-set capacity (35% of L2) only when B itself is large enough to risk
+            // L2 eviction (> 20% of L2) and the working set exceeds L2 capacity, and widening
+            // strictly reduces full HBM rescans of B.
+            const bool l2_overflow = b_total > l2_bytes / 5 and
+                ((a_total + b_total > l2_bytes / 2) or (a_total + b_total + d_bytes > l2_bytes));
+            const int64_t blk_a_bytes = std::max<int64_t>(1, static_cast<int64_t>(layout.block_m) * row_bytes_a);
+            const int g_cap = static_cast<int>(std::min<int64_t>(64, l2_hot / blk_a_bytes));
+            if (l2_overflow and g_cap >= def_g and n_blocks >= 16 and m_blocks > def_g) {
+                const int min_scans = ceil_div(m_blocks, g_cap);
+                if (min_scans < ceil_div(m_blocks, def_g)) {
+                    const int g_bal = align(ceil_div(m_blocks, min_scans), cluster_size);
+                    // Quantize to a small discrete palette to prevent JIT cache bloat across dynamic M.
+                    int chosen = def_g;
+                    for (const int p : {16, 24, 32, 48, 64}) {
+                        if (p >= g_bal and p <= g_cap and p % cluster_size == 0) {
+                            chosen = p;
+                            break;
+                        }
+                    }
+                    if (ceil_div(m_blocks, chosen) < ceil_div(m_blocks, def_g))
+                        layout.num_1d_blocks_per_group = chosen;
+                }
+            }
+        } else {
+            // Grouping along N (swap_ab), sweeping all M-blocks of A: only narrow N-group when
+            // combined inputs exceed L2 hot-set capacity (otherwise B cannot evict A) while A itself
+            // fits in L2 and is smaller than B, keeping >= 2 concurrent groups per die.
+            if (a_total + b_total > l2_hot and a_total <= (l2_bytes * 2) / 5 and b_total > a_total and m_blocks >= 6) {
+                const int target = ceil_div(desc.num_sms, 4 * m_blocks);
+                for (const int p : {2, 4, 8}) {
+                    if (p >= target and p < def_g and p % cluster_size == 0) {
+                        layout.num_1d_blocks_per_group = p;
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     // A regular comparator
@@ -350,6 +463,14 @@ struct SM100ArchSpec {
         // Doing multicast is better
         if (a.layout.get_cluster_size() != b.layout.get_cluster_size())
             return a.layout.get_cluster_size() > b.layout.get_cluster_size();
+
+        // Multi-wave large-tile 1D1D: minimize estimated per-SM work, then padding waste
+        if (a.num_cycles > 0 and b.num_cycles > 0) {
+            if (a.num_cycles != b.num_cycles)
+                return a.num_cycles < b.num_cycles;
+            if (a.padded_area != b.padded_area)
+                return a.padded_area < b.padded_area;
+        }
 
         // Smaller number of waves is better
         if (a.num_waves != b.num_waves)
