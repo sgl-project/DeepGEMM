@@ -1,4 +1,5 @@
 """Quantization stays bitwise exact; alternate GEMMs retain the routing contract."""
+import argparse
 import math
 from types import SimpleNamespace
 
@@ -34,10 +35,12 @@ def fixture(tokens, shared=False, topk=6):
     return args, kwargs, buffers
 
 
-def run(args, kwargs, b, fused):
+def run(args, kwargs, b, fused, *, kperm64=False):
     t = args[0].shape[0]
     if fused:
-        result = deep_gemm.bf16_mega_gate(*args, **kwargs, out=(b.ids, b.weights), pre_dispatch_out=(b.x, b.sf))
+        result = deep_gemm.bf16_mega_gate(
+            *args, **kwargs, out=(b.ids, b.weights), pre_dispatch_out=(b.x, b.sf), kperm64=kperm64
+        )
         assert result[0] is b.ids and result[1] is b.weights
     else:
         ids, weights = b.ids[:t], b.weights[:t]
@@ -117,6 +120,25 @@ def test_sm90_gate_pre_dispatch():
     finally:
         deep_gemm.set_num_sms(sms)
         deep_gemm.use_deterministic_algorithms(deterministic)
+
+
+@torch.no_grad()
+def test_sm90_gate_pre_dispatch_kperm64():
+    if not available():
+        return
+    torch.manual_seed(918)
+    for t in (0, 32, 4096):
+        args, kwargs, buffers = fixture(t)
+        args[0][~kwargs["mask"]] = float("nan")
+        actual, expected = buffers(), buffers()
+        run(args, kwargs, expected, False)
+        run(args, kwargs, actual, True, kperm64=True)
+        # Compare K64 against a permutation of the ordinary quantizer output.
+        canonical = expected.x[:t].view(torch.uint8)
+        permuted = canonical.reshape(t, expected.x.size(1) // 64, 4, 4, 4).transpose(2, 3)
+        canonical.copy_(permuted.contiguous().view_as(canonical))
+        check(actual, expected, t, args, kwargs)
+        print("PRE_DISPATCH_KPERM64_OK", t, flush=True)
 
 
 @torch.no_grad()
@@ -222,6 +244,12 @@ def test_sm90_gate_pre_dispatch_pdl():
 if __name__ == "__main__":
     if not available():
         print("SKIP: SM90 MegaGate pre-dispatch requires a Hopper GPU", flush=True)
+        raise SystemExit(0)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--kperm64-only", action="store_true")
+    args = parser.parse_args()
+    test_sm90_gate_pre_dispatch_kperm64()
+    if args.kperm64_only:
         raise SystemExit(0)
     test_sm90_gate_pre_dispatch()
     test_sm90_gate_pre_dispatch_graphs()

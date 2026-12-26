@@ -22,12 +22,12 @@ static void mega_moe_pre_dispatch_sm90(
     const torch::Tensor& buf_topk_weights,
     const int& num_tokens,
     const int& group_size,
-    const float& routed_scaling_factor) {
+    const float& routed_scaling_factor, bool kperm64 = false) {
     DG_HOST_ASSERT(jit->device.get_arch_major() == 9);
     sm90_mega_moe_pre_dispatch(
         x, topk_idx, topk_weights,
         buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights,
-        num_tokens, group_size, routed_scaling_factor);
+        num_tokens, group_size, routed_scaling_factor, kperm64);
 }
 
 static std::tuple<int64_t, std::function<std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>(const torch::Tensor&)>>

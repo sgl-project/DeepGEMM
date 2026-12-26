@@ -170,6 +170,7 @@ DEFAULT_SINGLE_GPU_TESTS=(
   test_attention_legacy.py
   test_legacy.py
   test_sm90_mxfp4_weights.py
+  test_sm90_nvfp4_weights.py
 )
 SM120_SINGLE_GPU_TESTS=(
   test_bf16.py
@@ -222,7 +223,7 @@ if [ "${ARCH_MAJOR}" -eq 9 ] || [ "${ARCH_MAJOR}" -eq 10 ]; then
 fi
 
 if [ "${ARCH_MAJOR}" -eq 9 ]; then
-  SINGLE_GPU_JOBS+=("test_sm90_mega_mhc.py")
+  SINGLE_GPU_JOBS+=("test_sm90_mega_mhc.py" "test_sm90_mega_gate_pre_dispatch.py --kperm64-only")
 fi
 
 run_parallel "${SINGLE_GPU_JOBS[@]}"
@@ -261,6 +262,8 @@ MEGA_MOE_HOPPER=(
   test_mega_moe_pre_dispatch_sm90.py
   test_sm90_fp8_fp4.py
   test_sm90_fp8_mxfp4.py
+  test_sm90_fp8_nvfp4.py
+  test_sm90_nvfp4_decode.py
   test_sm90_mxfp4_expand.py
 )
 MEGA_MOE_ALL=(
@@ -337,7 +340,7 @@ else
   for t in "${MEGA_MOE_HOPPER[@]}"; do
     # The SM90 FP8/FP4 tests use --np and the focused cases below.
     case "${t}" in
-      test_sm90_fp8_fp4.py|test_sm90_fp8_mxfp4.py|test_sm90_mxfp4_expand.py) continue ;;
+      test_sm90_fp8_fp4.py|test_sm90_fp8_mxfp4.py|test_sm90_fp8_nvfp4.py|test_sm90_nvfp4_decode.py|test_sm90_mxfp4_expand.py) continue ;;
     esac
     [ -f "${TESTS_DIR}/${t}" ] && run_test "${t}" --num-processes "${NPROC}"
   done
@@ -358,6 +361,22 @@ else
     MXFP4_MASK_ARGS+=(--uneven)
   fi
   run_test test_sm90_fp8_mxfp4.py "${MXFP4_MASK_ARGS[@]}" --m 1024 --fm 1 --graph --bound --reuse mask --route concentrated
+  NVFP4_ARGS=(--np "$((NPROC < 4 ? NPROC : 4))")
+  if [ "${NPROC}" -ge 4 ]; then
+    NVFP4_ARGS+=(--uneven)
+  fi
+  NVFP4_ACT=(--clamp 7 --activation-alpha 1.702 --activation-up-bias 1)
+  DG_NVFP4_SPLIT_N=0 run_test test_sm90_fp8_nvfp4.py "${NVFP4_ARGS[@]}" --m 0 1 129 --fm 0 1 --graph
+  DG_NVFP4_SPLIT_N=1 run_test test_sm90_fp8_nvfp4.py "${NVFP4_ARGS[@]}" --m 64 65 --fm 1 --graph --kperm64 "${NVFP4_ACT[@]}"
+  # A 512-wide BF16 row cannot hold four combine slices. Fall back to split-M.
+  DG_NVFP4_SPLIT_N=1 run_test test_sm90_fp8_nvfp4.py --np 1 --hidden 512 --topk 4 --m 64 --fm 1
+  run_test test_sm90_nvfp4_decode.py
+  if [ "${NPROC}" -ge 4 ]; then
+    for split_n in 0 1; do
+      DG_NVFP4_SPLIT_N=$split_n run_test test_sm90_fp8_nvfp4.py --np 4 --m 64 --fm 0 1 --graph --swap-boundaries "${NVFP4_ACT[@]}"
+    done
+    run_test test_sm90_fp8_nvfp4.py --np 4 --m 16384 --fm 1 --graph --require-ring
+  fi
 fi
 
 if [ -f "${TESTS_DIR}/test_sanitizer.py" ]; then
