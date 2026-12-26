@@ -365,11 +365,16 @@ else
   if [ "${NPROC}" -ge 4 ]; then
     NVFP4_ARGS+=(--uneven)
   fi
-  run_test test_sm90_fp8_nvfp4.py "${NVFP4_ARGS[@]}" --m 0 1 129 --fm 0 1 --graph
-  run_test test_sm90_fp8_nvfp4.py "${NVFP4_ARGS[@]}" --m 60 64 --fm 0 1 --graph --kperm64 --clamp 7 --activation-alpha 1.702 --activation-up-bias 1
+  NVFP4_ACT=(--clamp 7 --activation-alpha 1.702 --activation-up-bias 1)
+  DG_NVFP4_SPLIT_N=0 run_test test_sm90_fp8_nvfp4.py "${NVFP4_ARGS[@]}" --m 0 1 129 --fm 0 1 --graph
+  DG_NVFP4_SPLIT_N=1 run_test test_sm90_fp8_nvfp4.py "${NVFP4_ARGS[@]}" --m 64 65 --fm 1 --graph --kperm64 "${NVFP4_ACT[@]}"
+  # A 512-wide BF16 row cannot hold four combine slices. Fall back to split-M.
+  DG_NVFP4_SPLIT_N=1 run_test test_sm90_fp8_nvfp4.py --np 1 --hidden 512 --topk 4 --m 64 --fm 1
   run_test test_sm90_nvfp4_decode.py
   if [ "${NPROC}" -ge 4 ]; then
-    run_test test_sm90_fp8_nvfp4.py --np 4 --m 64 --fm 0 1 --graph --swap-boundaries --clamp 7 --activation-alpha 1.702 --activation-up-bias 1
+    for split_n in 0 1; do
+      DG_NVFP4_SPLIT_N=$split_n run_test test_sm90_fp8_nvfp4.py --np 4 --m 64 --fm 0 1 --graph --swap-boundaries "${NVFP4_ACT[@]}"
+    done
     run_test test_sm90_fp8_nvfp4.py --np 4 --m 16384 --fm 1 --graph --require-ring
   fi
 fi

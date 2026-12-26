@@ -180,7 +180,11 @@ def fp8_nvfp4_mega_moe(
     before capture. L1 global scales preserve separate gate/up multipliers.
     After clamping, compute gate * sigmoid(activation_alpha * gate)
     * (up + activation_up_bias). Both parameters specialize the JIT kernel.
-    All ranks, including idle ranks, participate with K128 activation scales.
+    All ranks, including idle ranks, must use the same settings. With
+    DG_NVFP4_SPLIT_N=1 a common positive num_tokens_bound <= 64 permits
+    split-N when the pipeline and combine layout fit. Other calls use
+    split-M. Both require K128 activation scales. In split-M, ratios of
+    successive activation scales and rescaled partial sums must fit FP32.
     """
     if not isinstance(sym_buffer, SM90FP8FP4SymmBuffer):
         raise TypeError('fp8_nvfp4_mega_moe requires an SM90FP8FP4SymmBuffer (use_fp8_fp4=True)')

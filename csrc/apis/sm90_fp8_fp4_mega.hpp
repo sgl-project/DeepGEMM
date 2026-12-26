@@ -30,6 +30,7 @@ get_symm_buffer_layout_for_sm90_fp8_fp4_mega_moe(
     const bool& use_fp8_dispatch, const std::string& activation,
     const int& num_ring_tokens, const int& l2_act_sf_gran_k) {
     DG_HOST_ASSERT(num_ranks > 0);
+    DG_HOST_ASSERT(num_topk > 0 and num_topk <= 32);
     DG_HOST_ASSERT(num_experts % num_ranks == 0);
     if (not use_fp8_dispatch)
         DG_HOST_UNREACHABLE("SM90 FP8/FP4 MegaMoE supports FP8 dispatch only");
@@ -159,6 +160,7 @@ get_symm_buffer_size_for_sm90_fp8_fp4_mega_moe(
     const bool& use_fp8_dispatch, const std::string& activation,
     const int& num_experts_per_wave, const int& l2_act_sf_gran_k) {
     DG_HOST_ASSERT(num_ranks > 0);
+    DG_HOST_ASSERT(num_topk > 0 and num_topk <= 32);
     DG_HOST_ASSERT(num_experts % num_ranks == 0);
     const auto [num_ring_tokens, l2_lag_encoded] = get_num_ring_tokens_for_sm90_fp8_fp4_mega_moe(
         num_ranks, num_experts, num_experts / num_ranks,
@@ -304,7 +306,7 @@ static void sm90_fp8_fp4_mega_moe(
 
 // Shared host validation for packed MXFP4/NVFP4 routed weights and FP8 activations.
 // MXFP4 uses relative UE8M0 scales and per-expert secondary scales; NVFP4 uses
-// K16 E4M3 scales and independent gate/up global scales. NVFP4 currently uses tiled split-M only.
+// K16 E4M3 scales and independent gate/up global scales. NVFP4 uses tiled split-M or bounded split-N.
 static void sm90_fp8_fp4_quantized_mega_moe(
     const torch::Tensor& y,
     const std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>& l1_weights_tuple,

@@ -81,7 +81,7 @@ public:
         const float* l1_mxfp4_secondary;
         const uint8_t* l2_mxfp4_sfb;
         const float* l2_mxfp4_secondary;
-        // MXFP4 tiled weight layout only (decode modes 3..7): raw pointers to the [E, N / 256, K / 128, 16 KiB] payloads
+        // Tiled FP4 weight layout only (decode modes 3..7): raw pointers to the [E, N / 256, K / 128, 16 KiB] payloads
         const uint8_t* l1_mxfp4_tiled_w;
         const uint8_t* l2_mxfp4_tiled_w;
 
@@ -264,8 +264,8 @@ static void sm90_fp8_fp4_mega_moe(
     bool kperm64 = false
 ) {
     const bool fp4_weights = fp4_scales.has_value();
-    // Packed tiled weights use the shared tile layout; NVFP4 currently selects decode mode 3 only.
-    const bool mxfp4_tiled = fp4_weights and l1_weights.dim() == 4;
+    // Packed tiled weights use the shared tile layout; NVFP4 supports decode modes 3 and 4.
+    const bool fp4_tiled = fp4_weights and l1_weights.dim() == 4;
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
     const auto num_max_pool_tokens_h = get_num_max_pool_tokens_sm90_fp8_fp4(
@@ -278,21 +278,25 @@ static void sm90_fp8_fp4_mega_moe(
     const int num_padded_sf_pool_tokens = get_num_padded_sf_pool_tokens_sm90_fp8_fp4(num_data_pool_tokens);
     DG_HOST_ASSERT(static_cast<int>(l1_acts_sf.size(0)) == num_padded_sf_pool_tokens);
 
-    // Heuristics
     const auto config = get_mega_moe_config_sm90_fp8_fp4(
-        num_ranks, num_experts, num_experts_per_rank,
-        num_max_tokens_per_rank, num_tokens, num_topk,
-        hidden, intermediate_hidden, num_padded_sf_pool_tokens, l2_act_sf_gran_k,
-        num_ring_tokens, num_tokens_bound, l2_lag_encoded, fp4_weights, mxfp4_tiled, split_k_hint, mxfp4_preexpanded, nvfp4_weights, kperm64);
-    // Register-A instances declare the compile-time stage loop for both GEMMs.
-    // Reject an empty round before JIT kernel instantiation hits its static assertion.
-    if (fp4_weights and config.mxfp4_swap_ab and config.mxfp4_decode_mode >= 4 and
-        (hidden / config.block_k < config.num_stages or intermediate_hidden / config.block_k < config.num_stages))
-        DG_HOST_UNREACHABLE(std::format(
-            "SM90 MXFP4 register-A requires H/block_k and I/block_k >= pipeline stages; "
-            "got H={}, I={}, block_k={}, stages={}",
-            hidden, intermediate_hidden, config.block_k, config.num_stages));
-    DG_HOST_ASSERT(not mxfp4_preexpanded or (fp4_weights and mxfp4_tiled and
+        num_ranks, num_experts, num_experts_per_rank, num_max_tokens_per_rank,
+        num_tokens, num_topk, hidden, intermediate_hidden, num_padded_sf_pool_tokens,
+        l2_act_sf_gran_k, num_ring_tokens, num_tokens_bound, l2_lag_encoded,
+        fp4_weights, fp4_tiled, split_k_hint, mxfp4_preexpanded, nvfp4_weights, kperm64,
+        nvfp4_weights and deep_jit::get_env<int>("DG_NVFP4_SPLIT_N", 0) == 1);
+    // Report only the final schedule, after any layout fallback.
+    if (deep_jit::get_env<int>("DG_JIT_DEBUG") or deep_jit::get_env<int>("DG_PRINT_CONFIGS")) {
+        const auto key = std::format(
+            "MegaMoESM90FP8FP4Config(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, num_tokens_bound={}, num_topk={}, fp4={}, nvfp4={}, kperm64={}, block_m={})",
+            num_ranks, num_experts, hidden, intermediate_hidden, num_max_tokens_per_rank, num_tokens,
+            num_tokens_bound, num_topk, fp4_weights, nvfp4_weights, kperm64, config.block_m);
+        static std::unordered_set<std::string> printed;
+        if (printed.count(key) == 0) {
+            std::cout << key << ": " << config << std::endl;
+            printed.insert(key);
+        }
+    }
+    DG_HOST_ASSERT(not mxfp4_preexpanded or (fp4_weights and fp4_tiled and
         config.block_m == 128 and config.block_n == 256 and config.block_k == 128 and
         config.num_epilogue_threads == 256 and config.cluster_size == 1 and
         config.mxfp4_decode_mode == 3 and config.mxfp4_expanded_buffers == 2 and
@@ -330,7 +334,7 @@ static void sm90_fp8_fp4_mega_moe(
         not l2_arrival_counter;
     // Tensormap construction
     // Acts/weights: standard 2D TMA descriptors (FP8 K-major).
-    // Activation SF: per-128 channel float for L1, per-128 or per-64 K for L2 (MN-major, no swizzle). Weight SF: raw float pointer.
+    // Activation SF: K128 for L1, K128 or K64 for L2 (MN-major, no swizzle).
     constexpr int kGranK = 128;
     DG_HOST_ASSERT(l2_act_sf_gran_k == 64 or l2_act_sf_gran_k == 128);
     const int kL2ActsSFGranK = l2_act_sf_gran_k;
@@ -381,36 +385,14 @@ static void sm90_fp8_fp4_mega_moe(
         (split_mn_warpgroups ? 2 : 1);
     DG_HOST_ASSERT(wg_split_m * wg_split_n == num_epilogue_warpgroups_h);
     const auto combine_smem_bytes = get_sm90_fp8_fp4_pre_barrier_smem_size_for_combine(hidden, config);
-    if (not layout::is_sm90_fp8_fp4_moe_combine_vectorization_legal(
+    if (not config.mxfp4_swap_ab and
+        not layout::is_sm90_fp8_fp4_moe_combine_vectorization_legal(
             static_cast<uint32_t>(hidden),
             static_cast<uint32_t>(config.num_epilogue_threads / 32),
             combine_smem_bytes,
             split_mn_warpgroups))
         DG_HOST_UNREACHABLE(
             "SM90 FP8/FP4 MegaMoE hidden size is incompatible with the selected combine vectorization");
-    if (fp4_weights and decode_split_n_path) {
-        const auto num_combine_warps = config.num_epilogue_threads / 32;
-        const auto num_chunks = layout::get_sm90_fp8_fp4_moe_combine_num_chunks(
-            hidden, num_combine_warps, combine_smem_bytes, split_mn_warpgroups);
-        const auto hidden_bytes = hidden * layout::kSM90FP8FP4CombineElemBytes;
-        const auto chunk_bytes = hidden_bytes / num_chunks;
-        const auto slice_bytes = layout::get_sm90_mxfp4_combine_slice_bytes(
-            hidden, num_topk, num_combine_warps, chunk_bytes);
-        if (hidden_bytes % slice_bytes != 0 or num_topk * slice_bytes > chunk_bytes)
-            DG_HOST_UNREACHABLE(std::format(
-                "SM90 MXFP4 decode combine requires each chunk to hold topk slices; "
-                "got chunk_bytes={}, topk={}, slice_bytes={}", chunk_bytes, num_topk, slice_bytes));
-        const auto sfa_bytes_per_stage = align(
-            (kL2ActsSFGranK == config.block_k ? 1 : 2) * config.block_m * static_cast<int>(sizeof(float)), 128);
-        const auto sfb_bytes_per_stage = config.mxfp4_preexpanded ? 0 : config.block_n * (config.block_k / 32);
-        const auto worklist_bytes = layout::get_sm90_fp8_fp4_moe_combine_worklist_bytes(
-            num_max_tokens_per_rank, runtime->get_num_sms(), num_combine_warps);
-        const auto available_bytes = config.num_stages * (sfa_bytes_per_stage + sfb_bytes_per_stage);
-        if (worklist_bytes > static_cast<uint64_t>(available_bytes))
-            DG_HOST_UNREACHABLE(std::format(
-                "SM90 MXFP4 decode combine requires the work list to fit retired SFA/SFB stages; "
-                "got required_bytes={}, available_bytes={}", worklist_bytes, available_bytes));
-    }
     const int wg_block_m = config.block_m / wg_split_m;
     const int wg_block_n = config.block_n / wg_split_n;
     const int wg_l1_out_block_n = wg_block_n / 2;
@@ -492,8 +474,8 @@ static void sm90_fp8_fp4_mega_moe(
         .l1_mxfp4_secondary = fp4_weights ? std::get<1>(*fp4_scales).data_ptr<float>() : nullptr,
         .l2_mxfp4_sfb = fp4_weights ? std::get<2>(*fp4_scales).data_ptr<uint8_t>() : nullptr,
         .l2_mxfp4_secondary = fp4_weights ? std::get<3>(*fp4_scales).data_ptr<float>() : nullptr,
-        .l1_mxfp4_tiled_w = mxfp4_tiled ? static_cast<const uint8_t*>(l1_weights.data_ptr()) : nullptr,
-        .l2_mxfp4_tiled_w = mxfp4_tiled ? static_cast<const uint8_t*>(l2_weights.data_ptr()) : nullptr,
+        .l1_mxfp4_tiled_w = fp4_tiled ? static_cast<const uint8_t*>(l1_weights.data_ptr()) : nullptr,
+        .l2_mxfp4_tiled_w = fp4_tiled ? static_cast<const uint8_t*>(l2_weights.data_ptr()) : nullptr,
         // Match the launch attribute to the kernel's griddepcontrol instructions.
         .options = deep_jit::cuda::LaunchOptions{
             .num_smem_bytes = config.smem_size,
