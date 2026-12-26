@@ -184,7 +184,7 @@ CUTLASS_DEVICE uint2 sm90_nvfp4_e4m3_lookup(const uint32_t scale) {
 }
 
 // Use the same sign permutation and tiled payload as the MXFP4 path.
-// The low and high output halves cover different K16 groups.
+// The halves use different K16 scales in the standard layout and the same scale after K64 permutation.
 CUTLASS_DEVICE uint2 sm90_nvfp4_reordered_signs_e2m1x8_to_e4m3x8_bits(
     const uint32_t packed, const uint2 low_lookup, const uint2 high_lookup) {
     uint2 result;

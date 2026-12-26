@@ -223,7 +223,7 @@ if [ "${ARCH_MAJOR}" -eq 9 ] || [ "${ARCH_MAJOR}" -eq 10 ]; then
 fi
 
 if [ "${ARCH_MAJOR}" -eq 9 ]; then
-  SINGLE_GPU_JOBS+=("test_sm90_mega_mhc.py")
+  SINGLE_GPU_JOBS+=("test_sm90_mega_mhc.py" "test_sm90_mega_gate_pre_dispatch.py --kperm64-only")
 fi
 
 run_parallel "${SINGLE_GPU_JOBS[@]}"
@@ -366,7 +366,7 @@ else
     NVFP4_ARGS+=(--uneven)
   fi
   run_test test_sm90_fp8_nvfp4.py "${NVFP4_ARGS[@]}" --m 0 1 129 --fm 0 1 --graph
-  run_test test_sm90_fp8_nvfp4.py "${NVFP4_ARGS[@]}" --m 60 64 --fm 0 1 --graph --clamp 7 --activation-alpha 1.702 --activation-up-bias 1
+  run_test test_sm90_fp8_nvfp4.py "${NVFP4_ARGS[@]}" --m 60 64 --fm 0 1 --graph --kperm64 --clamp 7 --activation-alpha 1.702 --activation-up-bias 1
   run_test test_sm90_nvfp4_decode.py
   if [ "${NPROC}" -ge 4 ]; then
     run_test test_sm90_fp8_nvfp4.py --np 4 --m 64 --fm 0 1 --graph --swap-boundaries --clamp 7 --activation-alpha 1.702 --activation-up-bias 1

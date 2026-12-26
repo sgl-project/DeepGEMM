@@ -475,7 +475,7 @@ static std::pair<int, int> get_pipeline_config_sm90_fp8_fp4(
     const bool& fp4_weights = false,
     const int& mxfp4_expanded_buffers = 1,
     const bool& mxfp4_preexpanded = false,
-    const bool& nvfp4_weights = false) {
+    const bool& nvfp4_weights = false, bool kperm64 = false) {
     constexpr int kSmemAlignment = 1024;
     const int num_l2_cd_passes = l2_cd_passes != 0 ? l2_cd_passes : (half_l2_cd ? 2 : 1);
 
@@ -514,7 +514,7 @@ static std::pair<int, int> get_pipeline_config_sm90_fp8_fp4(
     const int smem_tile_table_region = std::max(smem_tile_table, smem_expert_count_bytes) + 8;
     const int smem_pull_pending = pull_publish_batch > 1 ?
         align(num_dispatch_warps * pull_publish_batch * static_cast<int>(sizeof(uint32_t)), 16) + 8 : 0;
-    const int smem_nvfp4_lut = nvfp4_weights ? 128 * 8 : 0;
+    const int smem_nvfp4_lut = nvfp4_weights ? 128 * 8 * (kperm64 ? 8 : 1) : 0;
     const int smem_fixed = smem_dispatch_size + smem_cd + smem_expanded_b + smem_weight_sf + smem_barriers_fixed + smem_early_combine +
                            smem_tile_table_region + smem_pull_pending + smem_nvfp4_lut;
 
@@ -564,7 +564,7 @@ static MegaMoESM90FP8FP4Config get_mega_moe_config_sm90_fp8_fp4(
     // caller hint for the MXFP4 small-B split-K instance (see split_k_max_tokens below)
     const bool& split_k_hint = false,
     const bool& mxfp4_preexpanded = false,
-    const bool& nvfp4_weights = false) {
+    const bool& nvfp4_weights = false, bool kperm64 = false) {
     // Preexpanded MXFP4 and packed NVFP4 require split-M, independently of the local token count.
     DG_HOST_ASSERT(not nvfp4_weights or (fp4_weights and mxfp4_tiled and not mxfp4_preexpanded and not split_k_hint and l2_act_sf_gran_k == 128 and intermediate_hidden >= 512));
     const auto [block_m, block_n, num_epilogue_threads] = get_block_mn_config_sm90_fp8_fp4(
@@ -724,7 +724,7 @@ static MegaMoESM90FP8FP4Config get_mega_moe_config_sm90_fp8_fp4(
         num_dispatch_threads / 32, num_epilogue_threads / 32,
         half_l2_cd, l2_cd_passes, tile_table_entries, l2_act_sf_gran_k,
         early_combine_fits_smem, pull_publish_batch, fp4_weights,
-        mxfp4_expanded_buffers, mxfp4_preexpanded, nvfp4_weights);
+        mxfp4_expanded_buffers, mxfp4_preexpanded, nvfp4_weights, kperm64);
     if (not split_m2 and split_phase_prefill and num_stages < 3 and not fp4_weights) {
         const auto [ns_half, sz_half] = get_pipeline_config_sm90_fp8_fp4(
             SM90ArchSpec::smem_capacity,

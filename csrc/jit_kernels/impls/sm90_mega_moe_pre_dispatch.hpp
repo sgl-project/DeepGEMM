@@ -17,6 +17,7 @@ public:
         int group_size;
         bool use_pdl;
         bool copy_topk;
+        bool kperm64;
 
         const void* x;
         const void* topk_idx;
@@ -43,10 +44,10 @@ using namespace deep_gemm;
 
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&sm90_mega_moe_pre_dispatch_kernel<
-        {}, {}, {}
+        {}, {}, {}, {}
     >);
 }}
-)", args.group_size, args.use_pdl, args.copy_topk);
+)", args.group_size, args.use_pdl, args.copy_topk, args.kperm64);
     }
 
     static void launch(const std::shared_ptr<deep_jit::cuda::Kernel>& kernel, const Args& args) {
@@ -68,10 +69,17 @@ static void sm90_mega_moe_pre_dispatch(
     const torch::Tensor& buf_topk_weights,
     const int& num_tokens,
     const int& group_size,
-    const float& routed_scaling_factor) {
+    const float& routed_scaling_factor, bool kperm64 = false) {
     DG_HOST_ASSERT(group_size == 128);
-    DG_HOST_ASSERT(x.scalar_type() == torch::kBFloat16);
-    DG_HOST_ASSERT(x.is_contiguous());
+    DG_HOST_ASSERT(x.is_cuda() and x.scalar_type() == torch::kBFloat16);
+    for (const auto* tensor: {&x, &topk_idx, &topk_weights, &buf_x, &buf_x_sf, &buf_topk_idx, &buf_topk_weights}) {
+        DG_HOST_ASSERT(tensor->device() == x.device());
+        DG_HOST_ASSERT(tensor->dim() == 2 and tensor->is_contiguous());
+    }
+    // Each thread loads eight BF16 values and stores one FP8 pack or two K64 words.
+    DG_HOST_ASSERT(reinterpret_cast<uintptr_t>(x.const_data_ptr()) % 16 == 0);
+    const auto pack_alignment = kperm64 ? alignof(uint32_t) : alignof(uint64_t);
+    DG_HOST_ASSERT(reinterpret_cast<uintptr_t>(buf_x.data_ptr()) % pack_alignment == 0);
     const bool copy_topk = topk_idx.scalar_type() == torch::kInt32;
     if (not copy_topk) {
         // A gate may write directly to the first num_tokens rows of both routing buffers.
@@ -81,15 +89,10 @@ static void sm90_mega_moe_pre_dispatch(
                        routed_scaling_factor == 1.0f);
     }
     DG_HOST_ASSERT(topk_weights.scalar_type() == torch::kFloat);
-    DG_HOST_ASSERT(topk_idx.is_contiguous() && topk_weights.is_contiguous());
-    DG_HOST_ASSERT(x.dim() == 2 && topk_idx.dim() == 2 && topk_weights.dim() == 2);
-    DG_HOST_ASSERT(buf_x.dim() == 2 && buf_x_sf.dim() == 2);
-    DG_HOST_ASSERT(buf_topk_idx.dim() == 2 && buf_topk_weights.dim() == 2);
     DG_HOST_ASSERT(buf_x.scalar_type() == torch::kFloat8_e4m3fn);
     DG_HOST_ASSERT(buf_x_sf.scalar_type() == torch::kFloat);
     DG_HOST_ASSERT(buf_topk_idx.scalar_type() == torch::kInt64);
     DG_HOST_ASSERT(buf_topk_weights.scalar_type() == torch::kFloat);
-    DG_HOST_ASSERT(buf_x.is_contiguous() && buf_x_sf.is_contiguous());
 
     const auto m = static_cast<int>(x.size(0));
     const auto hidden = static_cast<int>(x.size(1));
@@ -127,6 +130,7 @@ static void sm90_mega_moe_pre_dispatch(
         .group_size = group_size,
         .use_pdl = use_pdl,
         .copy_topk = copy_topk,
+        .kperm64 = kperm64,
         .x = x.const_data_ptr(),
         .topk_idx = copy_topk ? topk_idx.const_data_ptr() : nullptr,
         .topk_weights = copy_topk ? topk_weights.const_data_ptr() : nullptr,

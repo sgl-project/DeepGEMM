@@ -702,10 +702,10 @@ void dg_mega_moe_pre_dispatch(const Tensor& x, const Tensor& topk_idx, const Ten
 void dg_mega_moe_pre_dispatch_sm90(const Tensor& x, const Tensor& topk_idx, const Tensor& topk_weights,
                                    const Tensor& buf_x, const Tensor& buf_x_sf,
                                    const Tensor& buf_topk_idx, const Tensor& buf_topk_weights,
-                                   int64_t num_tokens, int64_t group_size, double routed_scaling_factor) {
+                                   int64_t num_tokens, int64_t group_size, double routed_scaling_factor, bool kperm64) {
     mega::mega_moe_pre_dispatch_sm90(x, topk_idx, topk_weights, buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights,
                                      static_cast<int>(num_tokens), static_cast<int>(group_size),
-                                     static_cast<float>(routed_scaling_factor));
+                                     static_cast<float>(routed_scaling_factor), kperm64);
 }
 
 // ---------------------------------------------------------------------------
@@ -750,7 +750,8 @@ std::tuple<Tensor, Tensor> dg_bf16_mega_gate(const Tensor& x, const Tensor& weig
                                              const OptTensor& logical_count, const OptTensor& unmapped_topk_idx,
                                              const OptTensor& force_random,
                                              const OptTensor& out_idx, const OptTensor& out_weights,
-                                             const OptTensor& pre_dispatch_x, const OptTensor& pre_dispatch_sf) {
+                                             const OptTensor& pre_dispatch_x, const OptTensor& pre_dispatch_sf,
+                                             bool kperm64) {
     DG_HOST_ASSERT(out_idx.has_value() == out_weights.has_value());
     std::optional<std::tuple<Tensor, Tensor>> out;
     if (out_idx.has_value())
@@ -763,7 +764,7 @@ std::tuple<Tensor, Tensor> dg_bf16_mega_gate(const Tensor& x, const Tensor& weig
         x, weight, static_cast<int>(num_topk), use_shared_as_routed, static_cast<int>(num_shared_experts),
         static_cast<float>(routed_scaling_factor), static_cast<int>(ep_rank), scoring_func,
         mask, bias, image_bias, image_token_mask, fix_routing_mask, to_physical_map,
-        logical_count, unmapped_topk_idx, force_random, out, pre_dispatch);
+        logical_count, unmapped_topk_idx, force_random, out, pre_dispatch, kperm64);
 }
 
 }  // namespace
@@ -848,14 +849,14 @@ void dg_sm90_nvfp4_mega_moe(
     int64_t rank, int64_t capacity, int64_t experts, int64_t topk,
     const std::string& activation, std::optional<double> clamp,
     bool fast_math, int64_t ring, int64_t bound, int64_t lag, int64_t l2_gran,
-    double activation_alpha, double activation_up_bias) {
+    double activation_alpha, double activation_up_bias, bool kperm64) {
     sm90_fp8_fp4_mega::sm90_fp8_fp4_quantized_mega_moe(
         y, std::make_tuple(l1, l1_sf, l1_global), std::make_tuple(l2, l2_sf, l2_global),
         stats, buffer, pointers.vec(), static_cast<int>(rank), static_cast<int>(capacity),
         static_cast<int>(experts), static_cast<int>(topk), std::make_tuple(1, 1, 16),
         activation, to_optional_float(clamp), fast_math, static_cast<int>(ring),
         static_cast<int>(bound), static_cast<int>(lag), static_cast<int>(l2_gran), false, true,
-        static_cast<float>(activation_alpha), static_cast<float>(activation_up_bias));
+        static_cast<float>(activation_alpha), static_cast<float>(activation_up_bias), kperm64);
 }
 
 #define DG_SM90_SYMM_BUFFER_ARGS "int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, bool use_fp8_dispatch, str activation"
@@ -1013,7 +1014,7 @@ TORCH_LIBRARY(deep_gemm, m) {
           "str mma_type, Tensor(e!)? buf_x_scales, Tensor? expert_scales) -> ()");
     m.def("mega_moe_pre_dispatch_sm90(Tensor x, Tensor topk_idx, Tensor topk_weights, Tensor(a!) buf_x, "
           "Tensor(b!) buf_x_sf, Tensor(c!) buf_topk_idx, Tensor(d!) buf_topk_weights, int num_tokens, int group_size, "
-          "float routed_scaling_factor) -> ()");
+          "float routed_scaling_factor, bool kperm64=False) -> ()");
 
 
     m.def("get_token_alignment_for_sm90_fp8_fp4_mega_moe() -> int", []() -> int64_t {
@@ -1035,7 +1036,7 @@ TORCH_LIBRARY(deep_gemm, m) {
           "Tensor l2, Tensor l2_sf, Tensor l2_global, Tensor(b!)? stats, Tensor(c!) buffer, int[] pointers, "
           "int rank, int capacity, int experts, int topk, str activation, float? clamp, "
           "bool fast_math, int ring, int bound, int lag, int l2_gran, "
-          "float activation_alpha=1.0, float activation_up_bias=0.0) -> ()");
+          "float activation_alpha=1.0, float activation_up_bias=0.0, bool kperm64=False) -> ()");
 
     m.def("build_mxfp4_mega_moe_expert_mask(Tensor ids, Tensor(a!) mask) -> ()");
     m.def("expand_mxfp4_mega_moe_weight(Tensor packed, Tensor sf, Tensor(a!) output, Tensor? mask=None, int expert_offset=0) -> ()");
@@ -1052,7 +1053,7 @@ TORCH_LIBRARY(deep_gemm, m) {
           "float routed_scaling_factor, int ep_rank, str scoring_func, Tensor? mask, Tensor? bias, Tensor? image_bias, "
           "Tensor? image_token_mask, Tensor? fix_routing_mask, Tensor? to_physical_map, Tensor? logical_count, "
           "Tensor(a!)? unmapped_topk_idx, Tensor? force_random, Tensor(b!)? out_idx, Tensor(c!)? out_weights, "
-          "Tensor(d!)? pre_dispatch_x=None, Tensor(e!)? pre_dispatch_sf=None) -> (Tensor, Tensor)");
+          "Tensor(d!)? pre_dispatch_x=None, Tensor(e!)? pre_dispatch_sf=None, bool kperm64=False) -> (Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(deep_gemm, CUDA, m) {

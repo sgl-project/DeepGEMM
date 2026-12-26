@@ -152,6 +152,14 @@ def fp8_mxfp4_mega_moe(y: torch.Tensor,
     )
 
 
+def _nvfp4_kernel_weights(weights: _NVFP4ProcessedWeights) -> _NVFP4ProcessedWeights:
+    """The native operator accepts the logical [E, N, K/16] shape for both layouts."""
+    packed, scales, global_scale = weights
+    if scales.ndim == 4:
+        scales = scales.view(scales.size(0), scales.size(2), -1)
+    return packed, scales, global_scale
+
+
 def fp8_nvfp4_mega_moe(
     y: torch.Tensor,
     l1_weights: _NVFP4ProcessedWeights,
@@ -186,10 +194,11 @@ def fp8_nvfp4_mega_moe(
         raise ValueError('SM90 NVFP4 MegaMoE requires l2_act_sf_gran_k=128')
     if y.device != sym_buffer.buffer.device or l1_weights[0].device != y.device:
         raise ValueError('NVFP4 weights, output, and symmetric buffer must share a device')
+    kperm64 = l1_weights[1].ndim == 4
     _C.sm90_fp8_nvfp4_mega_moe(
         y,
-        *l1_weights,
-        *l2_weights,
+        *_nvfp4_kernel_weights(l1_weights),
+        *_nvfp4_kernel_weights(l2_weights),
         cumulative_local_expert_recv_stats,
         sym_buffer.buffer,
         sym_buffer.handle.buffer_ptrs,
@@ -206,6 +215,7 @@ def fp8_nvfp4_mega_moe(
         sym_buffer.l2_act_sf_gran_k,
         activation_alpha,
         activation_up_bias,
+        kperm64,
     )
 
 

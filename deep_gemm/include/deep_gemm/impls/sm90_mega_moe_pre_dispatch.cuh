@@ -9,7 +9,7 @@
 
 namespace deep_gemm {
 
-template <uint32_t kGroupSize, bool kUsePDL, bool kCopyTopk>
+template <uint32_t kGroupSize, bool kUsePDL, bool kCopyTopk, bool kPerm64 = false>
 __launch_bounds__(1024, 2)
 __global__ void sm90_mega_moe_pre_dispatch_kernel(
     const __nv_bfloat16* __restrict__ x,
@@ -72,7 +72,16 @@ __global__ void sm90_mega_moe_pre_dispatch_kernel(
         }
         auto* row_out = reinterpret_cast<uint64_t*>(buf_x) +
                         static_cast<uint64_t>(token_id) * (hidden / 8u);
-        row_out[tid] = packed;
+        if constexpr (kPerm64) {
+            // Logical K = 16c + 8i + 4h + j -> physical K = 32i + 16h + 4c + j.
+            // Scatter two words within the original K128 quantization group.
+            auto* words = reinterpret_cast<uint32_t*>(row_out);
+            const uint32_t dst = (tid / 8) * 16 + (tid % 2) * 8 + (tid % 8) / 2;
+            words[dst] = static_cast<uint32_t>(packed);
+            words[dst + 4] = static_cast<uint32_t>(packed >> 32);
+        } else {
+            row_out[tid] = packed;
+        }
 
         const uint32_t group_id = tid / kThreadsPerGroup;
         const uint32_t within_group_id = tid % kThreadsPerGroup;

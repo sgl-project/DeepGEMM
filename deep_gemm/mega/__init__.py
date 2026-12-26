@@ -615,9 +615,11 @@ def mega_moe_pre_dispatch_sm90(x: torch.Tensor,
                                buf_topk_weights: torch.Tensor,
                                num_tokens: int,
                                group_size: int = 128,
-                               routed_scaling_factor: float = 1.0) -> None:
+                               routed_scaling_factor: float = 1.0,
+                               *, kperm64: bool = False) -> None:
+    """Set kperm64 only for matching SM90 NVFP4 K64 weights."""
     _C.mega_moe_pre_dispatch_sm90(
         x, topk_idx, topk_weights,
         buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights,
-        num_tokens, group_size, float(routed_scaling_factor),
+        num_tokens, group_size, float(routed_scaling_factor), kperm64,
     )

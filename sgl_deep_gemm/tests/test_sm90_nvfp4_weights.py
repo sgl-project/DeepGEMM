@@ -43,6 +43,25 @@ class NVFP4WeightContracts(unittest.TestCase):
                 self.assertEqual(tuple(transformed[0].shape), (2, 4 if i == 0 else 2, 4, 16384))
                 self.assertTrue(torch.equal(transformed[2], torch.ones((2, 2) if i == 0 else (2,))))
 
+    def test_kperm64_both_projections(self):
+        inputs = self.weights()
+        processed = nvfp4.transform_weights_for_fp8_nvfp4_mega_moe_sm90(*inputs, kperm64=True)
+        p = torch.arange(64)
+        order = 16 * (p // 4 % 4) + 8 * (p // 32) + 4 * (p // 16 % 2) + p % 4
+        for i, ((raw, scales), (weight, sf, gain)) in enumerate(zip(inputs, processed)):
+            e, n, half_k = raw.shape
+            self.assertEqual(sf.shape, (e, half_k // 64, n, 8))
+            packed, groups, _ = self.restore((weight, sf.view_as(scales), gain), i == 0)
+            if i == 0:
+                rows = (torch.arange(n // 64)[:, None] * 64 + order).flatten()
+                raw, scales = raw[:, rows], scales[:, rows]
+            expected = raw.view(-1, 32)[:, order[::2] // 2].view_as(raw)
+            self.assertTrue(torch.equal(packed, expected))
+            self.assertTrue(torch.equal(groups, scales))
+        plain = nvfp4.transform_weights_for_fp8_nvfp4_mega_moe_sm90(*inputs)
+        with self.assertRaisesRegex(ValueError, 'layouts must match'):
+            nvfp4.validate_nvfp4_mega_moe_weights(processed[0], plain[1])
+
     def test_global_scales_and_dequantized_reference(self):
         inputs = self.weights()
         globals = (torch.tensor([[2.0, 3.0], [4.0, 5.0]]), torch.tensor([0.5, 1.5]))

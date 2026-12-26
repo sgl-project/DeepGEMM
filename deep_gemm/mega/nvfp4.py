@@ -108,11 +108,20 @@ def _transpose_nvfp4_scales_for_sm90(sf: torch.Tensor) -> torch.Tensor:
     return sf.reshape(experts, rows, groups // 8, 8).permute(0, 2, 1, 3).contiguous().view(sf.shape)
 
 
+def _permute_k64(tensor: torch.Tensor, dim: int, packed: bool = False) -> torch.Tensor:
+    """Transpose the two 4-way groups within each 64-channel block."""
+    width = 2 if packed else 4  # Two E2M1 values per byte in packed columns.
+    blocks = tensor.unflatten(dim, (-1, 4, 4, width))
+    return blocks.transpose(dim + 1, dim + 2).contiguous().view_as(tensor)
+
+
 def transform_weights_for_fp8_nvfp4_mega_moe_sm90(
     l1_weights: NVFP4CheckpointWeights,
     l2_weights: NVFP4CheckpointWeights,
     l1_weight_scale_2: Optional[torch.Tensor] = None,
     l2_weight_scale_2: Optional[torch.Tensor] = None,
+    *,
+    kperm64: bool = False,
 ) -> Tuple[NVFP4ProcessedWeights, NVFP4ProcessedWeights]:
     """Prepare tiled NVFP4 triples ``(packed_e2m1, e4m3_scale, global_scale)``.
 
@@ -128,6 +137,9 @@ def transform_weights_for_fp8_nvfp4_mega_moe_sm90(
 
     Packed output uses ``[E, N/256, K/128, 16384]``. The scale retains logical
     ``[E, N, K/16]`` shape with opaque physical ``[E, K/128, N, 8]`` order.
+    With kperm64=True, pass the same flag to pre-dispatch. Scale tensors
+    expose their physical 4-D shape to identify the K64 layout. FC1 output
+    channels are permuted offline, so the FC2 input needs no extra kernel.
     This load-time conversion preserves weight codes and may synchronize CUDA
     to validate scales; inference wrappers only inspect tensor metadata.
     """
@@ -137,10 +149,18 @@ def transform_weights_for_fp8_nvfp4_mega_moe_sm90(
     result = []
     for (weight, sf), scale, gate_up in ((l1, l1_weight_scale_2, True), (l2, l2_weight_scale_2, False)):
         global_scale = _normalize_nvfp4_global_scale(scale, weight, gate_up)
+        if kperm64:
+            weight = _permute_k64(weight, dim=2, packed=True)
+            if gate_up:
+                weight = _permute_k64(weight, dim=1)
+                sf = _permute_k64(sf, dim=1)
         if gate_up:
             weight, sf = _interleave_mxfp4_rows(weight), _interleave_mxfp4_rows(sf)
         weight = _tile_mxfp4_weights_for_sm90(_reorder_mxfp4_sign_bits_for_sm90(weight))
         sf = _transpose_nvfp4_scales_for_sm90(sf)
+        if kperm64:
+            experts, rows, groups = sf.shape
+            sf = sf.view(experts, groups // 8, rows, 8)
         result.append((weight, sf, global_scale))
     # Values were checked before packing. Avoid a second device synchronization.
     _validate_processed_nvfp4_kernel_weights(*result)
@@ -165,10 +185,16 @@ def _validate_processed_nvfp4_kernel_weights(
         if weight.dtype != torch.int8 or sf.dtype != torch.uint8 or global_scale.dtype != torch.float32:
             raise TypeError('NVFP4 processed triples require int8 weights, uint8 scales, and FP32 globals')
         experts, n_blocks, k_blocks, _ = weight.shape
-        _require(
-            tuple(sf.shape) == (experts, n_blocks * 256, k_blocks * 8),
-            'NVFP4 scale must have logical shape [E, N, K/16]',
-        )
+        if sf.ndim == 4:
+            _require(
+                tuple(sf.shape) == (experts, k_blocks, n_blocks * 256, 8),
+                'K64 scales must have shape [E, K/128, N, 8]',
+            )
+        else:
+            _require(
+                tuple(sf.shape) == (experts, n_blocks * 256, k_blocks * 8),
+                'NVFP4 scale must have logical shape [E, N, K/16]',
+            )
         _require(
             tuple(global_scale.shape) == ((experts, 2) if index == 0 else (experts,)),
             'NVFP4 global scales must be [E, 2] for L1 and [E] for L2',
@@ -176,6 +202,7 @@ def _validate_processed_nvfp4_kernel_weights(
         _require(all(t.is_contiguous() for t in weights), 'NVFP4 processed tensors must be contiguous')
         _require(weight.device == sf.device == global_scale.device, 'NVFP4 processed tensors must share a device')
         logical.append(weight.view(experts, n_blocks * 256, k_blocks * 64))
+    _require(l1_weights[1].ndim == l2_weights[1].ndim, 'NVFP4 K layouts must match')
     _validate_nvfp4_layer_pair(*logical)
 
 

@@ -105,7 +105,7 @@ def run_case(args, rank, nr, group, tokens, fast_math, *, uneven=False):
     l2_global = torch.linspace(0.7, 1.4, epr, device='cuda')
     globals_ = (l1_global, l2_global)
     transformed = deep_gemm.transform_weights_for_fp8_nvfp4_mega_moe_sm90(
-        *raw, l1_global, l2_global
+        *raw, l1_global, l2_global, kperm64=args.kperm64
     )
     hidden_states = torch.randn((local_m, hidden), device='cuda', dtype=torch.bfloat16) * 0.25
     if local_m > 1:
@@ -159,6 +159,7 @@ def run_case(args, rank, nr, group, tokens, fast_math, *, uneven=False):
             buf.topk_idx,
             buf.topk_weights,
             local_m,
+            kperm64=args.kperm64,
         )
 
     def launch(recv_stats):
@@ -281,6 +282,7 @@ if __name__ == '__main__':
     parser.add_argument('--activation-up-bias', type=float, default=0.0)
     parser.add_argument('--clamp', type=float, default=10.0)
     parser.add_argument('--graph', action='store_true')
+    parser.add_argument('--kperm64', action='store_true')
     parser.add_argument(
         '--swap-boundaries',
         action='store_true',

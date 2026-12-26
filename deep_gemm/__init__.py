@@ -302,14 +302,14 @@ def bf16_mega_gate(x, weight, num_topk, use_shared_as_routed, num_shared_experts
                      routed_scaling_factor, ep_rank, scoring_func='sqrtsoftplus', mask=None,
                      bias=None, image_bias=None, image_token_mask=None, fix_routing_mask=None,
                      to_physical_map=None, logical_count=None, unmapped_topk_idx=None,
-                     force_random=None, out=None, pre_dispatch_out=None):
+                     force_random=None, out=None, pre_dispatch_out=None, *, kperm64=False):
     pre_dispatch_x, pre_dispatch_sf = (None, None) if pre_dispatch_out is None else pre_dispatch_out
     out_idx, out_weights = (None, None) if out is None else out
     result = _C.bf16_mega_gate(
         x, weight, num_topk, use_shared_as_routed, num_shared_experts,
         routed_scaling_factor, ep_rank, scoring_func, mask, bias, image_bias,
         image_token_mask, fix_routing_mask, to_physical_map, logical_count,
-        unmapped_topk_idx, force_random, out_idx, out_weights, pre_dispatch_x, pre_dispatch_sf)
+        unmapped_topk_idx, force_random, out_idx, out_weights, pre_dispatch_x, pre_dispatch_sf, kperm64)
     return (out_idx, out_weights) if out is not None else result
 
 
@@ -481,22 +481,6 @@ def fp8_mega_moe(y: torch.Tensor,
         int(num_tokens_bound) if num_tokens_bound is not None else 0
     )
 
-
-def mega_moe_pre_dispatch_sm90(x: torch.Tensor,
-                               topk_idx: torch.Tensor,
-                               topk_weights: torch.Tensor,
-                               buf_x: torch.Tensor,
-                               buf_x_sf: torch.Tensor,
-                               buf_topk_idx: torch.Tensor,
-                               buf_topk_weights: torch.Tensor,
-                               num_tokens: int,
-                               group_size: int = 128,
-                               routed_scaling_factor: float = 1.0) -> None:
-    _C.mega_moe_pre_dispatch_sm90(
-        x, topk_idx, topk_weights,
-        buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights,
-        num_tokens, group_size, float(routed_scaling_factor),
-    )
 
 # Locality domain helpers
 from . import locality_domain

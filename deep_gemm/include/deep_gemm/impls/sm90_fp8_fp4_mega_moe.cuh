@@ -37,9 +37,29 @@ CUTLASS_DEVICE void check_nvfp4_scales(uint32_t scales) {
 }
 
 // Decode K16 weights directly into register-A fragments.
-template <uint32_t GroupBytes, uint32_t Row, uint32_t Slot>
+template <uint32_t GroupBytes, uint32_t Row, uint32_t Slot, bool KPerm64>
 CUTLASS_DEVICE void sm90_nvfp4_decode_rs_row(uint32_t word_addr, uint32_t scale_addr,
                                              const uint2* lut, uint32_t (&frag)[4][4]) {
+    if constexpr (KPerm64) {
+        // Lane c owns the same K16 group across two K32 fragments.
+        const uint32_t c = threadIdx.x % 4;
+        const uint32_t replica = (threadIdx.x / 4) % 8;
+        #pragma unroll
+        for (uint32_t u = 0; u < 2; ++u) {
+            const uint32_t sf = sm90_mxfp4_ld_shared_u32<Row * 8>(scale_addr + u * 4);
+            check_nvfp4_scales(sf);
+            const uint2 table = ptx::ld_shared(lut + ((sf >> (8 * c)) & 255u) * 8 + replica);
+            #pragma unroll
+            for (uint32_t i = 0; i < 2; ++i) {
+                const uint32_t g = 2 * u + i;
+                const uint32_t word = sm90_mxfp4_ld_shared_u32<Row * 16>(word_addr + g * GroupBytes);
+                const uint2 decoded = sm90_nvfp4_reordered_signs_e2m1x8_to_e4m3x8_bits(word, table, table);
+                frag[g][Slot] = decoded.x;
+                frag[g][Slot + 2] = decoded.y;
+            }
+        }
+        return;
+    }
     const uint32_t lo = sm90_mxfp4_ld_shared_u32<Row * 8>(scale_addr);
     const uint32_t hi = sm90_mxfp4_ld_shared_u32<Row * 8 + 4>(scale_addr);
     check_nvfp4_scales(lo);
@@ -178,6 +198,7 @@ template <
     bool kNVFP4Weights = false,
     float kActivationAlpha = 1.0f,
     float kActivationUpBias = 0.0f,
+    bool kNVFP4KPerm64 = false,
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
     uint32_t L2_SHAPE_N = kHidden,
@@ -592,12 +613,12 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
 
     // K16 scale indices differ across the warp. Stage the table once before
     // the CTA initialization barrier instead of serializing constant loads.
-    constexpr uint32_t SMEM_NVFP4_LUT_SIZE = kNVFP4Weights ? sizeof(kSM90NVFP4E4M3Lookup) : 0u;
+    constexpr uint32_t kLutCopies = kNVFP4KPerm64 ? 8 : 1;
+    constexpr uint32_t SMEM_NVFP4_LUT_SIZE = kNVFP4Weights ? sizeof(kSM90NVFP4E4M3Lookup) * kLutCopies : 0u;
     auto nvfp4_lut = reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(smem_weight_sf) + SMEM_WEIGHT_SF_SIZE);
     if constexpr (kNVFP4Weights) {
-        DG_STATIC_ASSERT(kNumThreads >= 128 and SMEM_NVFP4_LUT_SIZE == 1024, "NVFP4 LUT needs 128 entries");
-        if (thread_idx < 128)
-            nvfp4_lut[thread_idx] = sm90_nvfp4_e4m3_lookup(thread_idx);
+        for (uint32_t i = thread_idx; i < 128 * kLutCopies; i += kNumThreads)
+            nvfp4_lut[i] = sm90_nvfp4_e4m3_lookup(i / kLutCopies);
     }
 
     // Barriers follow the weight-SF staging area and the optional NVFP4 lookup.
@@ -1918,13 +1939,18 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                     for (uint32_t g = 0; g < 4; ++ g) {
                         const uint32_t scale_word = g < 2 ? scales.x : scales.y;
                         const uint32_t shift = (g % 2) * 16;
-                        const uint2 low_lookup = ptx::ld_shared(nvfp4_lut + ((scale_word >> shift) & 0xffu));
-                        const uint2 high_lookup = ptx::ld_shared(nvfp4_lut + ((scale_word >> (shift + 8)) & 0xffu));
                         const uint4 w = ptx::ld_shared(reinterpret_cast<const uint4*>(src + g * BLOCK_N * 16u));
-                        const uint2 d0 = sm90_nvfp4_reordered_signs_e2m1x8_to_e4m3x8_bits(w.x, low_lookup, high_lookup);
-                        const uint2 d1 = sm90_nvfp4_reordered_signs_e2m1x8_to_e4m3x8_bits(w.y, low_lookup, high_lookup);
-                        const uint2 d2 = sm90_nvfp4_reordered_signs_e2m1x8_to_e4m3x8_bits(w.z, low_lookup, high_lookup);
-                        const uint2 d3 = sm90_nvfp4_reordered_signs_e2m1x8_to_e4m3x8_bits(w.w, low_lookup, high_lookup);
+                        const auto decode = [&](uint32_t word, uint32_t c) {
+                            const uint32_t lo = kNVFP4KPerm64 ? 8 * c : shift;
+                            const uint32_t hi = kNVFP4KPerm64 ? lo : shift + 8;
+                            const auto lookup = [&](uint32_t offset) {
+                                return ptx::ld_shared(nvfp4_lut + ((scale_word >> offset) & 255u) * kLutCopies +
+                                                      (lane_idx % kLutCopies));
+                            };
+                            return sm90_nvfp4_reordered_signs_e2m1x8_to_e4m3x8_bits(word, lookup(lo), lookup(hi));
+                        };
+                        const uint2 d0 = decode(w.x, 0), d1 = decode(w.y, 1);
+                        const uint2 d2 = decode(w.z, 2), d3 = decode(w.w, 3);
                         ptx::st_shared(dst + (2u * g) * 128u, d0.x, d1.x, d2.x, d3.x);
                         ptx::st_shared(dst + (2u * g + 1u) * 128u, d0.y, d1.y, d2.y, d3.y);
                     }
@@ -2624,10 +2650,10 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                                 const uint32_t scale_addr = scale_lane + stage * SMEM_SFB_SIZE_PER_STAGE;
                                 // weight rows lane_row + 64 h + 8 s
                                 if constexpr (kNVFP4Weights) {
-                                    sm90_nvfp4_decode_rs_row<BLOCK_N * 16, 0, 0>(word_addr, scale_addr, nvfp4_lut, frag[0]);
-                                    sm90_nvfp4_decode_rs_row<BLOCK_N * 16, 8, 1>(word_addr, scale_addr, nvfp4_lut, frag[0]);
-                                    sm90_nvfp4_decode_rs_row<BLOCK_N * 16, 64, 0>(word_addr, scale_addr, nvfp4_lut, frag[1]);
-                                    sm90_nvfp4_decode_rs_row<BLOCK_N * 16, 72, 1>(word_addr, scale_addr, nvfp4_lut, frag[1]);
+                                    sm90_nvfp4_decode_rs_row<BLOCK_N * 16, 0, 0, kNVFP4KPerm64>(word_addr, scale_addr, nvfp4_lut, frag[0]);
+                                    sm90_nvfp4_decode_rs_row<BLOCK_N * 16, 8, 1, kNVFP4KPerm64>(word_addr, scale_addr, nvfp4_lut, frag[0]);
+                                    sm90_nvfp4_decode_rs_row<BLOCK_N * 16, 64, 0, kNVFP4KPerm64>(word_addr, scale_addr, nvfp4_lut, frag[1]);
+                                    sm90_nvfp4_decode_rs_row<BLOCK_N * 16, 72, 1, kNVFP4KPerm64>(word_addr, scale_addr, nvfp4_lut, frag[1]);
                                 } else {
                                     sm90_mxfp4_decode_rs_row<BLOCK_N * 16, 0, 0>(word_addr, scale_addr, frag[0]);
                                     sm90_mxfp4_decode_rs_row<BLOCK_N * 16, 8, 1>(word_addr, scale_addr, frag[0]);

@@ -43,6 +43,7 @@ public:
         float activation_clamp;
         float activation_alpha;
         float activation_up_bias;
+        bool kperm64;
         bool fast_math;
         int epilogue_registers;
         bool reuse_accum_as_final;
@@ -140,6 +141,7 @@ static void __instantiate_kernel() {{
         {},
         {},
         {},
+        {},
         {}
     >);
 }};
@@ -188,7 +190,7 @@ static void __instantiate_kernel() {{
     args.config.mxfp4_preexpanded ? "true" : "false",
     args.config.nvfp4_weights ? "true" : "false",
     to_string(args.activation_alpha),
-    to_string(args.activation_up_bias));
+    to_string(args.activation_up_bias), args.kperm64);
         // Metadata collection by CTA0 is validated for this bounded EP8 Flash shape.
         // num_tokens_bound must cover the local row count on every peer.
         const int dispatch_cta_rows = (args.config.num_dispatch_threads / 32) * (32 / args.num_topk);
@@ -258,7 +260,8 @@ static void sm90_fp8_fp4_mega_moe(
     const bool& mxfp4_preexpanded = false,
     const bool& nvfp4_weights = false,
     float activation_alpha = 1.0f,
-    float activation_up_bias = 0.0f
+    float activation_up_bias = 0.0f,
+    bool kperm64 = false
 ) {
     const bool fp4_weights = fp4_scales.has_value();
     // Packed tiled weights use the shared tile layout; NVFP4 currently selects decode mode 3 only.
@@ -280,7 +283,7 @@ static void sm90_fp8_fp4_mega_moe(
         num_ranks, num_experts, num_experts_per_rank,
         num_max_tokens_per_rank, num_tokens, num_topk,
         hidden, intermediate_hidden, num_padded_sf_pool_tokens, l2_act_sf_gran_k,
-        num_ring_tokens, num_tokens_bound, l2_lag_encoded, fp4_weights, mxfp4_tiled, split_k_hint, mxfp4_preexpanded, nvfp4_weights);
+        num_ring_tokens, num_tokens_bound, l2_lag_encoded, fp4_weights, mxfp4_tiled, split_k_hint, mxfp4_preexpanded, nvfp4_weights, kperm64);
     // Register-A instances declare the compile-time stage loop for both GEMMs.
     // Reject an empty round before JIT kernel instantiation hits its static assertion.
     if (fp4_weights and config.mxfp4_swap_ab and config.mxfp4_decode_mode >= 4 and
@@ -459,6 +462,7 @@ static void sm90_fp8_fp4_mega_moe(
         .activation_clamp = activation_clamp,
         .activation_alpha = activation_alpha,
         .activation_up_bias = activation_up_bias,
+        .kperm64 = kperm64,
         .fast_math = fast_math,
         .epilogue_registers = epilogue_registers,
         .reuse_accum_as_final = reuse_accum_as_final,

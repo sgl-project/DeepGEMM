@@ -326,7 +326,8 @@ static void sm90_fp8_fp4_quantized_mega_moe(
     const bool& split_k_hint,
     const bool& nvfp4_weights = false,
     float activation_alpha = 1.0f,
-    float activation_up_bias = 0.0f
+    float activation_up_bias = 0.0f,
+    bool kperm64 = false
 ) {
     DG_HOST_ASSERT(std::isfinite(activation_alpha) and std::isfinite(activation_up_bias));
     const auto [l1_weights, l1_sfb, l1_secondary] = l1_weights_tuple;
@@ -442,7 +443,7 @@ static void sm90_fp8_fp4_quantized_mega_moe(
                             activation_clamp, fast_math,
                             num_tokens_bound, l2_lag_encoded,
                             std::make_tuple(l1_sfb, l1_secondary, l2_sfb, l2_secondary), split_k_hint, preexpanded, nvfp4_weights,
-                            activation_alpha, activation_up_bias);
+                            activation_alpha, activation_up_bias, kperm64);
 
     if (deep_jit::get_env<int>("DG_COMM_KERNEL_DEBUG"))
         sym_buffer.zero_();
