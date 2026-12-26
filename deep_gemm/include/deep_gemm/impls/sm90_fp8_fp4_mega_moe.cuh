@@ -30,10 +30,10 @@
 
 namespace deep_gemm {
 
-// Check every scale byte before indexing the shared LUT, including raw or modified weights.
-// Only nonnegative finite E4M3 codes (0..126) are valid.
-CUTLASS_DEVICE void check_nvfp4_scales(uint32_t scales) {
-    DG_TRAP_ONLY_DEVICE_ASSERT(__vsetgtu4(scales, 0x7e7e7e7eu) == 0);
+// Weight preparation validates nonnegative finite E4M3 scales (0..126).
+// Extract the low seven bits so even an unchecked byte stays within the 128-row LUT.
+CUTLASS_DEVICE uint32_t nvfp4_lut_index(uint32_t scales, uint32_t shift) {
+    return (scales >> shift) & 0x7fu;
 }
 
 // Split-M and split-N register-A paths share the same K16 decoder.
@@ -47,8 +47,7 @@ CUTLASS_DEVICE void sm90_nvfp4_decode_rs_row(uint32_t word_addr, uint32_t scale_
         #pragma unroll
         for (uint32_t u = 0; u < 2; ++u) {
             const uint32_t sf = sm90_mxfp4_ld_shared_u32<Row * 8>(scale_addr + u * 4);
-            check_nvfp4_scales(sf);
-            const uint2 table = ptx::ld_shared(lut + ((sf >> (8 * c)) & 255u) * 8 + replica);
+            const uint2 table = ptx::ld_shared(lut + nvfp4_lut_index(sf, 8 * c) * 8 + replica);
             #pragma unroll
             for (uint32_t i = 0; i < 2; ++i) {
                 const uint32_t g = 2 * u + i;
@@ -62,14 +61,13 @@ CUTLASS_DEVICE void sm90_nvfp4_decode_rs_row(uint32_t word_addr, uint32_t scale_
     }
     const uint32_t lo = sm90_mxfp4_ld_shared_u32<Row * 8>(scale_addr);
     const uint32_t hi = sm90_mxfp4_ld_shared_u32<Row * 8 + 4>(scale_addr);
-    check_nvfp4_scales(lo);
-    check_nvfp4_scales(hi);
     #pragma unroll
     for (uint32_t g = 0; g < 4; ++g) {
         const uint32_t pair = (g < 2 ? lo : hi) >> (16 * (g & 1u));
         const uint32_t word = sm90_mxfp4_ld_shared_u32<Row * 16>(word_addr + g * GroupBytes);
         const uint2 decoded = sm90_nvfp4_reordered_signs_e2m1x8_to_e4m3x8_bits(
-            word, ptx::ld_shared(lut + (pair & 255u)), ptx::ld_shared(lut + ((pair >> 8) & 255u)));
+            word, ptx::ld_shared(lut + nvfp4_lut_index(pair, 0)),
+            ptx::ld_shared(lut + nvfp4_lut_index(pair, 8)));
         frag[g][Slot] = decoded.x;
         frag[g][Slot + 2] = decoded.y;
     }
@@ -1933,8 +1931,6 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                     const uint32_t n = mxfp4_decode_n_offset + warp_idx_in_wg * 32 + lane_idx;
                     const auto* scale_row = reinterpret_cast<const uint2*>(smem_sfb[stage]) + n;
                     const uint2 scales = ptx::ld_shared(scale_row);
-                    check_nvfp4_scales(scales.x);
-                    check_nvfp4_scales(scales.y);
                     const auto* packed = reinterpret_cast<const uint8_t*>(smem_b[stage]);
                     auto* expanded = reinterpret_cast<uint8_t*>(smem_expanded_b) + buf * SMEM_EXPANDED_B_TILE_SIZE;
                     const uint8_t* src = packed + n * 16u;
@@ -1948,8 +1944,8 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                             const uint32_t lo = kNVFP4KPerm64 ? 8 * c : shift;
                             const uint32_t hi = kNVFP4KPerm64 ? lo : shift + 8;
                             const auto lookup = [&](uint32_t offset) {
-                                return ptx::ld_shared(nvfp4_lut + ((scale_word >> offset) & 255u) * kLutCopies +
-                                                      (lane_idx % kLutCopies));
+                                const uint32_t row = nvfp4_lut_index(scale_word, offset);
+                                return ptx::ld_shared(nvfp4_lut + row * kLutCopies + lane_idx % kLutCopies);
                             };
                             return sm90_nvfp4_reordered_signs_e2m1x8_to_e4m3x8_bits(word, lookup(lo), lookup(hi));
                         };

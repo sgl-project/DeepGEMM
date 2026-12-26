@@ -176,8 +176,12 @@ def fp8_nvfp4_mega_moe(
 ) -> None:
     """Run FP8 activations and tiled NVFP4 weights on SM90.
 
-    Prepare weights with :func:`transform_weights_for_fp8_nvfp4_mega_moe_sm90`
-    before capture. L1 global scales preserve separate gate/up multipliers.
+    :func:`transform_weights_for_fp8_nvfp4_mega_moe_sm90` validates scales at load time.
+    For prepacked or modified weights, call :func:`validate_nvfp4_mega_moe_weights`
+    before inference or graph capture. Keep validated weights immutable during use.
+    Inference checks metadata only.
+
+    L1 global scales preserve separate gate/up multipliers.
     After clamping, compute gate * sigmoid(activation_alpha * gate)
     * (up + activation_up_bias). Both parameters specialize the JIT kernel.
     All ranks, including idle ranks, must use the same settings. With
