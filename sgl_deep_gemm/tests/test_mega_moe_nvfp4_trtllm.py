@@ -159,6 +159,26 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         localized = [t is not plain for local, trt in zip(arms['trtllm-local'], arms['trtllm']) for t, plain in zip(local, trt)]
         dist_print(f' > row-localized trtllm (L1 w/sf, L2 w/sf localized: {localized}) == megamoe layout, bitwise', once_in_node=True)
 
+    # Pack the domain axis in ordinary CUDA memory, independent of physical placement.
+    domains = deep_gemm.get_num_locality_domains()
+    split = tuple((w.unflatten(1, (domains, -1)).movedim(1, 0).clone(memory_format=torch.contiguous_format), sf)
+                  for w, sf in arms['megamoe'])
+    assert all(not deep_gemm.is_localized(w) for w, _ in split)
+    assert torch.equal(run(split, 'megamoe'), y_mm), 'domain-major weights differ from plain weights'
+    w, sf = split[0]
+    for weights, layout, expected in (
+        (split, 'trtllm', 'l1_weights.dim()'),
+        ((split[0], arms['megamoe'][1]), 'megamoe', 'l1_weights.dim()'),
+        (((w[:1].expand_as(w), sf), split[1]), 'megamoe', 'is_domain_major'),
+    ):
+        try:
+            run(weights, layout)
+        except RuntimeError as error:
+            assert expected in str(error), str(error)
+        else:
+            raise AssertionError(f'{layout} accepted an incompatible weight layout')
+    del split, w, weights
+
     # Incorrect weights or scale packing must change the output.
     assert not torch.equal(run(((mm_l1, trt_l1_sf), arms['trtllm'][1]), 'trtllm'), y_mm), \
         'unshuffled L1 weights also matched -- the weight check has no teeth'
