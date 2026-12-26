@@ -18,10 +18,12 @@ from .. import _C
 from .sm90_fp8_fp4 import (
     SM90FP8FP4SymmBuffer,
     fp8_mxfp4_mega_moe,
+    fp8_nvfp4_mega_moe,
     expand_mxfp4_mega_moe_weights,
     build_mxfp4_mega_moe_expert_mask,
 )
 from .mxfp4 import transform_weights_for_fp8_mxfp4_mega_moe_sm90
+from .nvfp4 import transform_weights_for_fp8_nvfp4_mega_moe_sm90, validate_nvfp4_mega_moe_weights
 
 
 _MEGA_MOE_ACTIVATIONS = frozenset(('swiglu', 'swigluoai', 'situ', 'powlu_3p5', 'relu2'))

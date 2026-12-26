@@ -170,6 +170,7 @@ DEFAULT_SINGLE_GPU_TESTS=(
   test_attention_legacy.py
   test_legacy.py
   test_sm90_mxfp4_weights.py
+  test_sm90_nvfp4_weights.py
 )
 SM120_SINGLE_GPU_TESTS=(
   test_bf16.py
@@ -261,6 +262,8 @@ MEGA_MOE_HOPPER=(
   test_mega_moe_pre_dispatch_sm90.py
   test_sm90_fp8_fp4.py
   test_sm90_fp8_mxfp4.py
+  test_sm90_fp8_nvfp4.py
+  test_sm90_nvfp4_decode.py
   test_sm90_mxfp4_expand.py
 )
 MEGA_MOE_ALL=(
@@ -337,7 +340,7 @@ else
   for t in "${MEGA_MOE_HOPPER[@]}"; do
     # The SM90 FP8/FP4 tests use --np and the focused cases below.
     case "${t}" in
-      test_sm90_fp8_fp4.py|test_sm90_fp8_mxfp4.py|test_sm90_mxfp4_expand.py) continue ;;
+      test_sm90_fp8_fp4.py|test_sm90_fp8_mxfp4.py|test_sm90_fp8_nvfp4.py|test_sm90_nvfp4_decode.py|test_sm90_mxfp4_expand.py) continue ;;
     esac
     [ -f "${TESTS_DIR}/${t}" ] && run_test "${t}" --num-processes "${NPROC}"
   done
@@ -358,6 +361,17 @@ else
     MXFP4_MASK_ARGS+=(--uneven)
   fi
   run_test test_sm90_fp8_mxfp4.py "${MXFP4_MASK_ARGS[@]}" --m 1024 --fm 1 --graph --bound --reuse mask --route concentrated
+  NVFP4_ARGS=(--np "$((NPROC < 4 ? NPROC : 4))")
+  if [ "${NPROC}" -ge 4 ]; then
+    NVFP4_ARGS+=(--uneven)
+  fi
+  run_test test_sm90_fp8_nvfp4.py "${NVFP4_ARGS[@]}" --m 0 1 129 --fm 0 1 --graph
+  run_test test_sm90_fp8_nvfp4.py "${NVFP4_ARGS[@]}" --m 60 64 --fm 0 1 --graph --clamp 7 --activation-alpha 1.702 --activation-up-bias 1
+  run_test test_sm90_nvfp4_decode.py
+  if [ "${NPROC}" -ge 4 ]; then
+    run_test test_sm90_fp8_nvfp4.py --np 4 --m 64 --fm 0 1 --graph --swap-boundaries --clamp 7 --activation-alpha 1.702 --activation-up-bias 1
+    run_test test_sm90_fp8_nvfp4.py --np 4 --m 16384 --fm 1 --graph --require-ring
+  fi
 fi
 
 if [ -f "${TESTS_DIR}/test_sanitizer.py" ]; then

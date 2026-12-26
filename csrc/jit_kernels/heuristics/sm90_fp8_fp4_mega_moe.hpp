@@ -48,8 +48,8 @@ struct MegaMoESM90FP8FP4Config {
     int early_combine;
     // pull arrivals published per gpu-scope release fence (1 = one red.release per row; N > 1 ramps 1, 2, 4, ... every 8 rows of a warp)
     int pull_publish_batch;
-    // opt-in packed MXFP4 routed weights (kernel kMXFP4Weights): packed B + SFB stages and one expanded E4M3 B tile
-    bool mxfp4_weights;
+    // opt-in packed FP4 routed weights (kernel kFP4Weights): packed B + SFB stages and one expanded E4M3 B tile
+    bool fp4_weights;
     // MXFP4 expanded-B tiles (kernel kMXFP4ExpandedBuffers): 2 overlaps the next k-block's decode with the current WGMMA
     int mxfp4_expanded_buffers;
     // MXFP4 decode lane mapping (kernel kMXFP4DecodeMode): 0..2 row-major weights, 3..7 tiled weights (3 shared-memory swapAB,
@@ -62,6 +62,7 @@ struct MegaMoESM90FP8FP4Config {
     // split-K: K range of half 1 in sixteenths (kernel kSplitKHalf1Sixteenths; 8 = even split)
     int split_k_half1_sixteenths;
     bool mxfp4_preexpanded;
+    bool nvfp4_weights;
 
     friend std::ostream& operator << (std::ostream& os, const MegaMoESM90FP8FP4Config& config) {
         os << "MegaMoESM90FP8FP4Config("
@@ -84,7 +85,8 @@ struct MegaMoESM90FP8FP4Config {
            << ", early_combine=" << config.early_combine
            << ", pull_publish_batch=" << config.pull_publish_batch
            << ", mxfp4_preexpanded=" << config.mxfp4_preexpanded
-           << ", mxfp4_weights=" << config.mxfp4_weights
+           << ", fp4_weights=" << config.fp4_weights
+           << ", nvfp4_weights=" << config.nvfp4_weights
            << ", mxfp4_expanded_buffers=" << config.mxfp4_expanded_buffers
            << ", mxfp4_decode_mode=" << config.mxfp4_decode_mode
            << ", mxfp4_swap_ab=" << config.mxfp4_swap_ab << ", split_k_max_tokens=" << config.split_k_max_tokens
@@ -343,14 +345,15 @@ static std::tuple<int, int, int> get_block_mn_config_sm90_fp8_fp4(
     const int& num_ranks, const int& num_experts, const int& num_experts_per_rank,
     const int& num_tokens, const int& num_topk,
     const int& hidden, const int& intermediate_hidden, const int& l2_act_sf_gran_k,
-    const bool& mxfp4_weights = false, const bool& mxfp4_tiled = false,
-    const bool& mxfp4_preexpanded = false) {
+    const bool& fp4_weights = false, const bool& mxfp4_tiled = false,
+    const bool& mxfp4_preexpanded = false,
+    const bool& nvfp4_weights = false) {
     // MXFP4 weights run the routed split-N tile (BLOCK_M 64 x BLOCK_N 256 over two math warpgroups, each decoding its own 128 B
-    // rows) or, for tiled weights at large token counts, the split-M 128 x 256 tile (kernel kMXFP4Weights static_assert)
-    if (mxfp4_weights) {
+    // rows) or, for tiled weights at large token counts, the split-M 128 x 256 tile (kernel kFP4Weights static_assert)
+    if (fp4_weights) {
         DG_HOST_ASSERT((2 * intermediate_hidden) % 512 == 0 and hidden % 512 == 0 and
-                       "SM90 MXFP4 MegaMoE needs hidden and 2 x intermediate_hidden to be multiples of 512 (256-wide tile)");
-        if (mxfp4_preexpanded or use_mxfp4_split_m_sm90_fp8_fp4(num_tokens, l2_act_sf_gran_k, mxfp4_tiled))
+                       "SM90 FP4 MegaMoE needs hidden and 2 x intermediate_hidden to be multiples of 512 (256-wide tile)");
+        if (nvfp4_weights or mxfp4_preexpanded or use_mxfp4_split_m_sm90_fp8_fp4(num_tokens, l2_act_sf_gran_k, mxfp4_tiled))
             return {128, 256, 256};
         return {64, 256, 256};
     }
@@ -469,9 +472,10 @@ static std::pair<int, int> get_pipeline_config_sm90_fp8_fp4(
     const int& l2_act_sf_gran_k = 64,
     const bool& early_combine = false,
     const int& pull_publish_batch = 1,
-    const bool& mxfp4_weights = false,
+    const bool& fp4_weights = false,
     const int& mxfp4_expanded_buffers = 1,
-    const bool& mxfp4_preexpanded = false) {
+    const bool& mxfp4_preexpanded = false,
+    const bool& nvfp4_weights = false) {
     constexpr int kSmemAlignment = 1024;
     const int num_l2_cd_passes = l2_cd_passes != 0 ? l2_cd_passes : (half_l2_cd ? 2 : 1);
 
@@ -487,11 +491,12 @@ static std::pair<int, int> get_pipeline_config_sm90_fp8_fp4(
 
     const int smem_sfa_per_stage =
         align((l2_act_sf_gran_k == block_k ? 1 : 2) * block_m * static_cast<int>(sizeof(float)), 128);
-    // MXFP4 (kernel kMXFP4Weights): a B stage holds the packed K/2 bytes plus one u32 SFB word per row, and one expanded E4M3
-    // B tile lives outside the ring
-    const int smem_b_per_stage = mxfp4_weights and not mxfp4_preexpanded ? block_n * block_k / 2 : block_n * block_k;
-    const int smem_sfb_per_stage = mxfp4_weights and not mxfp4_preexpanded ? block_n * (block_k / 32) : 0;
-    const int smem_expanded_b = mxfp4_weights and not mxfp4_preexpanded ? mxfp4_expanded_buffers * block_n * block_k : 0;
+    // Packed FP4 stages hold K/2 bytes and one scale byte per K32 (MXFP4) or K16 (NVFP4).
+    // Expanded E4M3 tiles live outside the stage ring.
+    const int smem_b_per_stage = fp4_weights and not mxfp4_preexpanded ? block_n * block_k / 2 : block_n * block_k;
+    const int weight_sf_gran_k = nvfp4_weights ? 16 : 32;
+    const int smem_sfb_per_stage = fp4_weights and not mxfp4_preexpanded ? block_n * (block_k / weight_sf_gran_k) : 0;
+    const int smem_expanded_b = fp4_weights and not mxfp4_preexpanded ? mxfp4_expanded_buffers * block_n * block_k : 0;
     const int smem_per_stage = block_m * block_k + smem_b_per_stage +
                                smem_sfa_per_stage + smem_sfb_per_stage;
 
@@ -509,8 +514,9 @@ static std::pair<int, int> get_pipeline_config_sm90_fp8_fp4(
     const int smem_tile_table_region = std::max(smem_tile_table, smem_expert_count_bytes) + 8;
     const int smem_pull_pending = pull_publish_batch > 1 ?
         align(num_dispatch_warps * pull_publish_batch * static_cast<int>(sizeof(uint32_t)), 16) + 8 : 0;
+    const int smem_nvfp4_lut = nvfp4_weights ? 128 * 8 : 0;
     const int smem_fixed = smem_dispatch_size + smem_cd + smem_expanded_b + smem_weight_sf + smem_barriers_fixed + smem_early_combine +
-                           smem_tile_table_region + smem_pull_pending;
+                           smem_tile_table_region + smem_pull_pending + smem_nvfp4_lut;
 
     const int num_stages = (smem_capacity - smem_fixed) /
                            (smem_per_stage + smem_barriers_per_stage);
@@ -534,8 +540,8 @@ static uint32_t get_sm90_fp8_fp4_pre_barrier_smem_size_for_combine(
     const int smem_cd_l2 = config.block_m * (config.block_n / num_l2_cd_passes) *
                            static_cast<int>(sizeof(nv_bfloat16));
     const int smem_cd = align(std::max(smem_cd_l1, smem_cd_l2), kSmemAlignment);
-    const int smem_b_per_stage = config.mxfp4_weights and not config.mxfp4_preexpanded ? config.block_n * config.block_k / 2 : config.block_n * config.block_k;
-    const int smem_expanded_b = config.mxfp4_weights and not config.mxfp4_preexpanded ? config.mxfp4_expanded_buffers * config.block_n * config.block_k : 0;
+    const int smem_b_per_stage = config.fp4_weights and not config.mxfp4_preexpanded ? config.block_n * config.block_k / 2 : config.block_n * config.block_k;
+    const int smem_expanded_b = config.fp4_weights and not config.mxfp4_preexpanded ? config.mxfp4_expanded_buffers * config.block_n * config.block_k : 0;
     const int smem_gemm = config.num_stages *
         (config.block_m * config.block_k + smem_b_per_stage);
     return static_cast<uint32_t>(smem_send_buffers + smem_cd + smem_expanded_b + smem_gemm);
@@ -552,31 +558,33 @@ static MegaMoESM90FP8FP4Config get_mega_moe_config_sm90_fp8_fp4(
     const int& num_tokens_bound = 0,
     // encoded L2-lag schedule the symm buffer was sized for (the value the sizing returned); -1 = none, i.e. the wave schedule
     const int& l2_lag_encoded_in = -1,
-    const bool& mxfp4_weights = false,
-    // MXFP4 weights preprocessed into the tiled layout: decode modes 3..7 are the mappings that read it
+    const bool& fp4_weights = false,
+    // Tiled FP4 weights use decode modes 3..7. NVFP4 requires mode 3.
     const bool& mxfp4_tiled = false,
     // caller hint for the MXFP4 small-B split-K instance (see split_k_max_tokens below)
     const bool& split_k_hint = false,
-    const bool& mxfp4_preexpanded = false) {
-    // The preexpanded layout requires split-M, independently of the local token count.
+    const bool& mxfp4_preexpanded = false,
+    const bool& nvfp4_weights = false) {
+    // Preexpanded MXFP4 and packed NVFP4 require split-M, independently of the local token count.
+    DG_HOST_ASSERT(not nvfp4_weights or (fp4_weights and mxfp4_tiled and not mxfp4_preexpanded and not split_k_hint and l2_act_sf_gran_k == 128 and intermediate_hidden >= 512));
     const auto [block_m, block_n, num_epilogue_threads] = get_block_mn_config_sm90_fp8_fp4(
         num_ranks, num_experts, num_experts_per_rank,
         num_tokens, num_topk, hidden, intermediate_hidden, l2_act_sf_gran_k,
-        mxfp4_weights, mxfp4_tiled, mxfp4_preexpanded);
+        fp4_weights, mxfp4_tiled, mxfp4_preexpanded, nvfp4_weights);
     // MXFP4 split-M tile: shared-memory decode (mode 3) into two shared expanded tiles, no swapAB
-    const bool mxfp4_split_m = mxfp4_weights and block_m == 128;
+    const bool mxfp4_split_m = fp4_weights and block_m == 128;
     const int l2_lag_encoded = l2_lag_encoded_in >= 0 ? l2_lag_encoded_in : 0;
     // Two expanded tiles overlap MXFP4 decoding with the current WGMMA.
-    const int mxfp4_expanded_buffers = mxfp4_weights ? 2 : 1;
+    const int mxfp4_expanded_buffers = fp4_weights ? 2 : 1;
     // Small-M tiles use the MXFP4 hybrid swap-AB path; split-M stays on shared operands.
-    const bool mxfp4_swap_ab = mxfp4_weights and not mxfp4_split_m;
+    const bool mxfp4_swap_ab = fp4_weights and not mxfp4_split_m;
     const float mxfp4_expected_tokens_per_expert =
         static_cast<float>(sm90_fp8_fp4_rule_tokens_per_rank(num_tokens, num_tokens_bound)) * num_ranks * num_topk / num_experts;
     // Larger register-A buckets pay off only above these routing-density thresholds.
     const int mxfp4_rs_decode_mode = mxfp4_expected_tokens_per_expert > 26.0f ? 7 :
         (mxfp4_expected_tokens_per_expert > 20.0f ? 6 :
          (mxfp4_expected_tokens_per_expert > 12.0f ? 5 : 4));
-    const int mxfp4_decode_mode = not mxfp4_weights ? 0 :
+    const int mxfp4_decode_mode = not fp4_weights ? 0 :
         (mxfp4_tiled ? (mxfp4_swap_ab ? mxfp4_rs_decode_mode : 3) :
          (mxfp4_swap_ab ? 2 : 1));
     const int block_k = 128;
@@ -591,7 +599,7 @@ static MegaMoESM90FP8FP4Config get_mega_moe_config_sm90_fp8_fp4(
         ((2 * intermediate_hidden) / block_n) % 2 == 0 and
         (hidden / block_n) % 2 == 0 and
         (2 * intermediate_hidden) % block_n == 0 and hidden % block_n == 0;
-    const int cluster_size = (block_m == 128 and block_n == 256 and cluster_pairing_valid and not mxfp4_weights) ? 2 : 1;
+    const int cluster_size = (block_m == 128 and block_n == 256 and cluster_pairing_valid and not fp4_weights) ? 2 : 1;
     const bool multicast_on_b = cluster_size == 2;
     const int num_max_pool_tokens = get_num_max_pool_tokens_sm90_fp8_fp4(
         num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
@@ -715,9 +723,9 @@ static MegaMoESM90FP8FP4Config get_mega_moe_config_sm90_fp8_fp4(
         block_m, block_n, block_k,
         num_dispatch_threads / 32, num_epilogue_threads / 32,
         half_l2_cd, l2_cd_passes, tile_table_entries, l2_act_sf_gran_k,
-        early_combine_fits_smem, pull_publish_batch, mxfp4_weights,
-        mxfp4_expanded_buffers, mxfp4_preexpanded);
-    if (not split_m2 and split_phase_prefill and num_stages < 3 and not mxfp4_weights) {
+        early_combine_fits_smem, pull_publish_batch, fp4_weights,
+        mxfp4_expanded_buffers, mxfp4_preexpanded, nvfp4_weights);
+    if (not split_m2 and split_phase_prefill and num_stages < 3 and not fp4_weights) {
         const auto [ns_half, sz_half] = get_pipeline_config_sm90_fp8_fp4(
             SM90ArchSpec::smem_capacity,
             num_experts, hidden, intermediate_hidden,
@@ -782,21 +790,22 @@ static MegaMoESM90FP8FP4Config get_mega_moe_config_sm90_fp8_fp4(
         l2_stage_mode,
         early_combine,
         pull_publish_batch,
-        mxfp4_weights,
+        fp4_weights,
         mxfp4_expanded_buffers,
         mxfp4_decode_mode,
         mxfp4_swap_ab,
         split_k_max_tokens,
         split_k_half1_sixteenths,
-        mxfp4_preexpanded
+        mxfp4_preexpanded,
+        nvfp4_weights
     };
 
 
     if (deep_jit::get_env<int>("DG_JIT_DEBUG") or deep_jit::get_env<int>("DG_PRINT_CONFIGS")) {
         const auto key = std::format(
-            "MegaMoESM90FP8FP4Config(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, num_tokens_bound={}, num_topk={}, mxfp4={})",
+            "MegaMoESM90FP8FP4Config(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, num_tokens_bound={}, num_topk={}, fp4={}, nvfp4={})",
             num_ranks, num_experts, hidden, intermediate_hidden, num_max_tokens_per_rank, num_tokens,
-            num_tokens_bound, num_topk, mxfp4_weights);
+            num_tokens_bound, num_topk, fp4_weights, nvfp4_weights);
         static std::unordered_set<std::string> printed;
         if (printed.count(key) == 0) {
             std::cout << key << ": " << config << std::endl;

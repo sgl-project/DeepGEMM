@@ -14,6 +14,7 @@
 
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/common/sm90_mxfp4_decode.cuh>
+#include <deep_gemm/common/sm90_nvfp4_decode.cuh>
 #include <deep_gemm/common/tma_copy.cuh>
 #include <deep_gemm/common/utils.cuh>
 #include <deep_gemm/comm/barrier.cuh>
@@ -29,12 +30,47 @@
 
 namespace deep_gemm {
 
-// kFastMath SiLU with `ex2.approx.ftz.f32` instead of `__expf`'s non-ftz form: the two only differ when exp(-x) < 2^-126,
-// where `1.0f + e` is 1.0f either way, so the result is bit-identical. Same operation order: e = ex2(x * -log2e), rcp.approx.ftz(1 + e), x * sig.
-__forceinline__ __device__ float sm90_fp8_fp4_mega_moe_silu_ftz_exp(float x) {
+// Check every scale byte before indexing the shared LUT, including raw or modified weights.
+// Only nonnegative finite E4M3 codes (0..126) are valid.
+CUTLASS_DEVICE void check_nvfp4_scales(uint32_t scales) {
+    DG_TRAP_ONLY_DEVICE_ASSERT(__vsetgtu4(scales, 0x7e7e7e7eu) == 0);
+}
+
+// Decode K16 weights directly into register-A fragments.
+template <uint32_t GroupBytes, uint32_t Row, uint32_t Slot>
+CUTLASS_DEVICE void sm90_nvfp4_decode_rs_row(uint32_t word_addr, uint32_t scale_addr,
+                                             const uint2* lut, uint32_t (&frag)[4][4]) {
+    const uint32_t lo = sm90_mxfp4_ld_shared_u32<Row * 8>(scale_addr);
+    const uint32_t hi = sm90_mxfp4_ld_shared_u32<Row * 8 + 4>(scale_addr);
+    check_nvfp4_scales(lo);
+    check_nvfp4_scales(hi);
+    #pragma unroll
+    for (uint32_t g = 0; g < 4; ++g) {
+        const uint32_t pair = (g < 2 ? lo : hi) >> (16 * (g & 1u));
+        const uint32_t word = sm90_mxfp4_ld_shared_u32<Row * 16>(word_addr + g * GroupBytes);
+        const uint2 decoded = sm90_nvfp4_reordered_signs_e2m1x8_to_e4m3x8_bits(
+            word, ptx::ld_shared(lut + (pair & 255u)), ptx::ld_shared(lut + ((pair >> 8) & 255u)));
+        frag[g][Slot] = decoded.x;
+        frag[g][Slot + 2] = decoded.y;
+    }
+}
+
+// Fast sigmoid using FTZ exponential and approximate reciprocal.
+__forceinline__ __device__ float sm90_fp8_fp4_mega_moe_sigmoid_ftz_exp(float x) {
     float e;
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(__fmul_rn(-x, 1.4426950408889634f)));
-    return x * math::fast_rcp(1.0f + e);
+    return math::fast_rcp(1.0f + e);
+}
+
+// Alpha changes only the sigmoid argument. Clamp gate/up before this step.
+template <bool FastMath, float Alpha, float UpBias>
+__forceinline__ __device__ float sm90_fp8_fp4_swiglu(float gate, float up) {
+    const float z = Alpha * gate;
+    const float sigmoid = FastMath ? sm90_fp8_fp4_mega_moe_sigmoid_ftz_exp(z)
+                                   : 1.0f / (1.0f + expf(-z));
+    if constexpr (UpBias != 0.0f)
+        up += UpBias;
+    return (gate * sigmoid) * up;
 }
 
 // Continuous FP32 activation scale. SM90 WGMMA has no hardware block-scale operand (the SF
@@ -110,19 +146,17 @@ template <
     uint32_t kPullPublishBatch = 1,
     // eager pull publish (per-row publish path only): a warp's first-iteration rows are published right after the local store
     bool kPullEagerPublish = false,
-    // opt-in packed MXFP4 routed weights (PR #411 format): TMA packed E2M1 B + K32 UE8M0 SFB per stage, software decode into a
-    // per-warpgroup expanded E4M3 tile, FP8 WGMMA; the per-expert FP32 secondary scale replaces the block-(128, 128) weight SF.
-    // Only the routed split-N decode topology (BLOCK_M 64, BLOCK_N 256, 2 math warpgroups, cluster 1, no swapAB) supports it
-    bool kMXFP4Weights = false,
-    // MXFP4 expanded-B tiles (1 or 2): with 2, the decode of k-block k + 1 runs while the WGMMA of k-block k is in flight
+    // Packed FP4 routed weights: load E2M1 B plus group scales and software-decode to E4M3 for FP8 WGMMA.
+    // MXFP4 uses K32 relative UE8M0 scales; NVFP4 uses K16 E4M3 scales and the SS split-M path.
+    bool kFP4Weights = false,
+    // Packed FP4 uses one or two expanded B tiles. Two allow decode to overlap WGMMA.
     uint32_t kMXFP4ExpandedBuffers = 1,
     // MXFP4 decode lane mapping: 0 = one packed word per lane (LDS.32 / STS.64, PR #411's generic path); 1 = two adjacent words of
     // one K32 group per lane (LDS.64 / x16 decode / STS.128); 2 = one whole row per lane with its own scale word (PR #411's
     // small-M full-row pair decode: per K32 one lookup, 2 x (LDS.64 + STS.128), word pairs visited in a bank-permuted order);
-    // 3 = the preprocessed "tiled" weight layout (`transform_weights_for_fp8_mxfp4_mega_moe_sm90(..., layout='tiled')`):
-    // every (256-row n-block, k-block) stage is one contiguous 16 KiB [4 K32 groups][256 rows][16 B] chunk moved by one bulk copy,
-    // decoded one row per lane (LDS.128 per K32 group) into a no-swizzle K-major expanded tile (8 x 16 B core matrices, LBO 128,
-    // SBO 1024): both the loads and the stores of a quarter warp cover 128 contiguous bytes, no swizzle address terms;
+    // 3 = tiled weights. Each packed K128 stage is a contiguous 16 KiB [4 K32 fragments][256 rows][16 B] bulk copy.
+    // Each lane expands one row into a K-major tile without swizzling (LBO 128, SBO 1024).
+    // Split-M swap tails can also decode into registers after the first K block.
     // 4 = the tiled layout with register-A (RS) swapAB for every token bucket (N8 / N16 / N32): every lane decodes the m64k32 A
     // fragments of its own 4 weight rows straight into registers (the unit's word c is the fragment register pair of lane c), so swap
     // tiles write no expanded tile and need no async-proxy fence or warpgroup barrier per k-block; regular tiles as mode 3;
@@ -131,9 +165,8 @@ template <
     // 6 = mode 5 plus an N48 bucket (33..48 valid rows; notes §36.3 / §38), with every register-A bucket double-buffered (§39);
     // 7 = mode 6 plus an N40 bucket (33..40 valid rows; notes §41), compiled separately for the same code-size reason as N24
     uint32_t kMXFP4DecodeMode = 0,
-    // MXFP4 swapAB mainloop: the decoded weights are the WGMMA A operand (two M64 halves per warpgroup) and the tile's tokens the
-    // N operand, in a bucket of 8 / 16 / 32 / 64 chosen per tile from valid_m; the accumulator is transposed back to the regular
-    // layout through the (then idle) expanded-B tiles, so the regular epilogue runs unchanged
+    // Split-N swapAB uses weights as WGMMA A and tokens as B. Up to 32 valid rows use the direct epilogue.
+    // Wider swap buckets transpose back to the regular layout. Split-M selects its own swap tails.
     bool kMXFP4SwapAB = false,
     // MXFP4 small-B split-K (notes §52): > 0 = when every local expert has at most this many tokens and the tiles' halves fit the
     // grid, each tile runs as two K halves on two CTAs (scheduler publish_split_k); the K half 1 CTA leaves its fp32 swap accumulators
@@ -142,6 +175,9 @@ template <
     // split-K K-range of half 1 in sixteenths (scheduler kSplitKHalf1Sixteenths; 8 = even split)
     uint32_t kSplitKHalf1Sixteenths = 8,
     bool kMXFP4Preexpanded = false,
+    bool kNVFP4Weights = false,
+    float kActivationAlpha = 1.0f,
+    float kActivationUpBias = 0.0f,
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
     uint32_t L2_SHAPE_N = kHidden,
@@ -168,13 +204,13 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                        const __grid_constant__ cute::TmaDescriptor tensor_map_l2_acts_sf,
                        const __grid_constant__ cute::TmaDescriptor tensor_map_l2_weights,
                        const float* __restrict__ l2_weights_sf,
-                       // kMXFP4Weights only (nullptr otherwise): processed relative-UE8M0 SFB, physical [E, K/128, N, 4] bytes, and
-                       // the FP32 per-expert secondary scale [E] of L1 / L2
+                       // Packed FP4 only: SFB is physical [E, K/128, N, 4] for MXFP4 or [..., 8] for NVFP4.
+                       // FP32 outer scales are [E] for MXFP4; NVFP4 uses L1 [E, 2] (gate/up) and L2 [E].
                        const uint8_t* __restrict__ l1_mxfp4_sfb,
                        const float* __restrict__ l1_mxfp4_secondary,
                        const uint8_t* __restrict__ l2_mxfp4_sfb,
                        const float* __restrict__ l2_mxfp4_secondary,
-                       // kMXFP4DecodeMode 3..7 only: the tiled packed weights [E, N / 256, K / 128, 16 KiB]
+                       // Tiled weights [E, N/256, K/128, bytes]: 16 KiB packed or 32 KiB preexpanded MXFP4.
                        const uint8_t* __restrict__ l1_mxfp4_tiled_w,
                        const uint8_t* __restrict__ l2_mxfp4_tiled_w) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 900) and (__CUDA_ARCH__ < 1000)) or defined(__CLION_IDE__)
@@ -403,54 +439,56 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t kSwizzleBMode   = BLOCK_K * sizeof(b_dtype_t);   // 128
     constexpr uint32_t kSwizzleCDMode  = 128;
 
-    // MXFP4 split-M: the 128 x 256 two-warpgroup tile of the FP8 prefill path (cluster 1). Warpgroup g owns rows [64g, 64g + 64) and
-    // all 256 B columns and decodes B rows [128g, 128g + 128) of the shared expanded tile, so a B row is decoded once per 128 tokens
-    // (per 64 on the split-N tile); the accumulator is the kReuseAccumAsFinal rescale chain
-    constexpr bool kMXFP4SplitM = kMXFP4Weights and BLOCK_M == 128 and BLOCK_N == 256 and kWarpgroupSplitM == 2 and kWarpgroupSplitN == 1;
-    // MXFP4 split-M L1 publish. kMXFP4SplitMWGPublish (ring smaller than the pool): each math warpgroup publishes its own half of the
+    // FP4 split-M: on a regular 128 x 256 tile, warpgroup g computes 64 token rows against all 256 weight rows.
+    // For packed weights each warpgroup decodes half of the shared B tile.
+    constexpr bool kMXFP4SplitM = kFP4Weights and BLOCK_M == 128 and BLOCK_N == 256 and kWarpgroupSplitM == 2 and kWarpgroupSplitN == 1;
+    // FP4 split-M L1 publish. kMXFP4SplitMWGPublish (ring smaller than the pool): each math warpgroup publishes its own half of the
     // (m, n) L1 block (kRingL1Arrivals arrivals and slot releases per block, the inactive half of a partial block included, so the
     // count stays valid_m independent) instead of a CTA-wide barrier and one publish: the leading warpgroup no longer waits for the
     // other one's TMA store and release. kMXFP4SplitMDeferPublish: the TMA store drain and the release of the L1 arrival leave the
     // epilogue; the warpgroup carries them (mxfp4_pending_pub) into the next tile and issues them under that tile's first WGMMA
     // (see mxfp4_flush_pub for why that point cannot deadlock)
-    // MXFP4 split-M swap tail: tiles of at most this many valid rows run the swapped WGMMA on both warpgroups (see the split-M mainloop)
+    // Split-M stages both M64 halves together through N32. N40 stages one half per pass.
     constexpr uint32_t kMXFP4SplitMSwapN = 32;
-    DG_STATIC_ASSERT(not kMXFP4SplitM or kMXFP4SplitMSwapN * 2 <= BLOCK_M, "MXFP4 split-M swap tail: the rows of warpgroup 0 only");
-    // MXFP4 split-M dual swap tail (kMode 4): WG_BLOCK_M < valid_m <= kMXFP4SplitMSwapDualN
+    DG_STATIC_ASSERT(not kMXFP4SplitM or kMXFP4SplitMSwapN * 2 <= BLOCK_M, "FP4 split-M swap staging must fit the rows of warpgroup 0");
+    // Packed MXFP4 only, dual swap tail (kMode 4): WG_BLOCK_M < valid_m <= kMXFP4SplitMSwapDualN
     constexpr uint32_t kMXFP4SplitMSwapDualN = 96;
     DG_STATIC_ASSERT(not kMXFP4SplitM or (kMXFP4SplitMSwapDualN > WG_BLOCK_M and kMXFP4SplitMSwapDualN < BLOCK_M and kMXFP4SplitMSwapDualN % 16 == 0),
                      "MXFP4 split-M dual swap tail: past warpgroup 0's rows, whole warps of warpgroup 1");
     constexpr bool kMXFP4SplitMWGPublish = kMXFP4SplitM;
     constexpr bool kMXFP4SplitMDeferPublish = kMXFP4SplitM;
     constexpr uint32_t kRingL1Arrivals = kMXFP4SplitMWGPublish ? kNumEpilogueWarpgroups : 1u;
-    // MXFP4 split-N: each warpgroup decodes exactly the WG_BLOCK_N = 128 B rows it multiplies (one row per thread for the SFB word), so
-    // no B row is decoded twice and the expanded tile needs no cross-warpgroup sync
-    DG_STATIC_ASSERT(not kMXFP4Weights or (((kDecodeTopology and kSplitNWarpgroups and BLOCK_N == 256 and WG_BLOCK_N == 128) or kMXFP4SplitM) and
+    // FP4 split-N: each warpgroup decodes only its own 128 weight rows, so the expanded tile needs no cross-warpgroup sync.
+    DG_STATIC_ASSERT(not kFP4Weights or (((kDecodeTopology and kSplitNWarpgroups and BLOCK_N == 256 and WG_BLOCK_N == 128) or kMXFP4SplitM) and
                                            kClusterSize == 1 and not kMulticastOnB and kReuseAccumAsFinal == kMXFP4SplitM),
-                     "MXFP4 weights: routed split-N BLOCK_M 64 x BLOCK_N 256 or split-M 128 x 256, 2 math warpgroups, cluster 1, no swapAB");
-    DG_STATIC_ASSERT(kMXFP4ExpandedBuffers == 1 or kMXFP4ExpandedBuffers == 2, "MXFP4 expanded-B tiles: 1 or 2");
-    // largest swapAB token bucket; tiles with more valid rows take the regular MXFP4 mainloop
+                     "FP4 requires split-N 64 x 256 or split-M 128 x 256, two math warpgroups, cluster 1 and accumulator reuse only for split-M");
+    DG_STATIC_ASSERT(kMXFP4ExpandedBuffers == 1 or kMXFP4ExpandedBuffers == 2, "FP4 expanded-B tiles: 1 or 2");
+    // Largest split-N bucket with a direct swap epilogue.
     constexpr uint32_t kMXFP4SwapMaxBucket = 32;
     // decode modes 6 / 7: tiles of up to 48 valid rows swap (N48, mode 7 also N40; transposed back to the regular layout after the loop)
     constexpr uint32_t kMXFP4SwapMaxValidM = kMXFP4DecodeMode >= 6 ? 48u : kMXFP4SwapMaxBucket;
-    // MXFP4 swap tiles: the epilogue runs on the swap accumulator layout (weight row x token) instead of transposing the tile back to
-    // the regular 64-row layout: SwiGLU / amax / quantize / bf16 cast only for the tile's tokens, no transpose (notes §28)
-    constexpr bool kMXFP4DirectSwapEpi = kMXFP4Weights and kMXFP4SwapAB;
+    // Within that direct bucket limit, SwiGLU and the BF16 cast consume the weight-row x token layout (notes §28).
+    constexpr bool kMXFP4DirectSwapEpi = kFP4Weights and kMXFP4SwapAB;
     DG_STATIC_ASSERT(not kMXFP4Preexpanded or (kMXFP4SplitM and BLOCK_N == 256 and BLOCK_K == 128),
                      "Preexpanded MXFP4 requires the split-M tiled path");
-    constexpr bool kMXFP4Tiled = kMXFP4Weights and kMXFP4DecodeMode >= 3;
-    DG_STATIC_ASSERT(kMXFP4DecodeMode <= 7, "MXFP4 decode mode 0..7");
+    constexpr bool kMXFP4Tiled = kFP4Weights and kMXFP4DecodeMode >= 3;
+    DG_STATIC_ASSERT(kMXFP4DecodeMode <= 7, "FP4 decode mode must be in 0..7");
+    DG_STATIC_ASSERT(not kNVFP4Weights or
+                     (kFP4Weights and kMXFP4Tiled and kMXFP4SplitM and
+                      kMXFP4DecodeMode == 3 and kMXFP4ExpandedBuffers == 2 and
+                      not kMXFP4SwapAB and not kSplitK and not kMXFP4Preexpanded and kL2ActSFPerBlockK),
+                     "NVFP4 requires the tiled SS split-M path with per-K128 L2 activation scales");
     DG_STATIC_ASSERT(not kMXFP4SplitM or (kMXFP4DecodeMode == 3 and kMXFP4ExpandedBuffers == 2 and not kMXFP4SwapAB and kL2ActSFPerBlockK),
-                     "MXFP4 split-M: tiled weights with the shared-memory decode (mode 3), two expanded tiles, per-128 L2 act SF");
+                     "FP4 split-M requires mode 3, buffer count 2, split-N swapAB disabled and K128 L2 activation scales");
     // register-A swap: the decode of k-block k + 1 lands in the other of two fragment register sets, so the k-loop is unrolled by 2
     // (K is a multiple of 256 for both GEMMs: hidden % 512 == 0, 2 x intermediate_hidden % 512 == 0)
     DG_STATIC_ASSERT(kMXFP4DecodeMode < 4 or (kMXFP4SwapAB and (L1_SHAPE_K / BLOCK_K) % 2 == 0 and (L2_SHAPE_K / BLOCK_K) % 2 == 0),
-                     "MXFP4 decode modes 4..7: register-A swapAB with an even k-block count");
+                     "FP4 decode modes 4..7 require register-A swapAB and even K-block counts");
     // byte step of the expanded tile per 32 B of K: SWIZZLE_128B rows are K-contiguous, the no-swizzle tile steps 2 core matrices
     constexpr uint32_t kMXFP4ExpandedKStep = kMXFP4Tiled ? 8u : 1u;
-    DG_STATIC_ASSERT(not kMXFP4SwapAB or (kMXFP4Weights and kMXFP4ExpandedBuffers == 2 and BLOCK_M == 64),
-                     "MXFP4 swapAB: needs the double-buffered expanded tiles (transpose staging) and BLOCK_M 64 (bucket <= 64)");
-    DG_STATIC_ASSERT(not kSplitK or (kMXFP4Weights and kMXFP4SwapAB and kMXFP4DecodeMode >= 4 and kSplitKMaxTokens <= kMXFP4SwapMaxBucket and
+    DG_STATIC_ASSERT(not kMXFP4SwapAB or (kFP4Weights and kMXFP4ExpandedBuffers == 2 and BLOCK_M == 64),
+                     "FP4 split-N swapAB requires two expanded tiles and BLOCK_M 64");
+    DG_STATIC_ASSERT(not kSplitK or (kFP4Weights and kMXFP4SwapAB and kMXFP4DecodeMode >= 4 and kSplitKMaxTokens <= kMXFP4SwapMaxBucket and
                                      kL2LagUnits == 0 and kClusterSize == 1 and kSplitKMaxPoolBlocks > 0 and
                                      kSplitKMaxPoolBlocks <= kNumDataPoolBlocks and kNumEpilogueThreads == 256),
                      "split-K: register-A swap tiles of the decode topology, wave schedule, the split pool blocks in one ring generation");
@@ -462,8 +500,8 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                      (math::constexpr_min(kSplitKL1Half1, L1_SHAPE_K / BLOCK_K - kSplitKL1Half1) > kNumStages and
                       math::constexpr_min(kSplitKL2Half1, L2_SHAPE_K / BLOCK_K - kSplitKL2Half1) > kNumStages),
                      "split-K: more than kNumStages k-blocks in every K half with early combine");
-    DG_STATIC_ASSERT(not kMXFP4Weights or kHidden <= 8192,
-                     "MXFP4 weights: the SFB bulk copy needs the coalesced [E, K/128, N, 4] payload (hidden <= 8192)");
+    DG_STATIC_ASSERT(not kFP4Weights or kHidden <= 8192,
+                     "FP4 weights: the SFB bulk copy requires a coalesced payload (hidden <= 8192)");
 
     // =====================================================================
     // Shared memory layout
@@ -477,19 +515,19 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t SMEM_SEND_BUFFER_SIZE =
         math::constexpr_align(fp8_token_layout.get_num_bytes() * kNumDispatchWarps, kSharedMemoryAlignment);
     constexpr uint32_t SMEM_A_SIZE_PER_STAGE = LOAD_BLOCK_M * BLOCK_K * sizeof(a_dtype_t);
-    // MXFP4: a B stage holds the packed E2M1 bytes (K/2 per row, TMA SWIZZLE_64B); the FP8 path keeps the full E4M3 tile
-    constexpr uint32_t SMEM_B_SIZE_PER_STAGE = kMXFP4Weights and not kMXFP4Preexpanded ? LOAD_BLOCK_N * BLOCK_K / 2 : LOAD_BLOCK_N * BLOCK_K * sizeof(b_dtype_t);
-    // MXFP4 expanded E4M3 B tile (SWIZZLE_128B, the layout the FP8 TMA writes): one per CTA, each split-N warpgroup decodes and
-    // reads only its own WG_BLOCK_N rows, so the tile is warpgroup-private storage, not a pipeline stage
+    // Each B stage holds K/2 bytes per row for packed FP4 or K bytes for FP8 and preexpanded MXFP4.
+    constexpr uint32_t SMEM_B_SIZE_PER_STAGE = kFP4Weights and not kMXFP4Preexpanded ? LOAD_BLOCK_N * BLOCK_K / 2 : LOAD_BLOCK_N * BLOCK_K * sizeof(b_dtype_t);
+    // Expanded E4M3 tiles live outside the stage ring. Split-M shares each tile across warpgroups.
+    // Split-N gives each warpgroup a disjoint half.
     constexpr uint32_t SMEM_EXPANDED_B_TILE_SIZE = BLOCK_N * BLOCK_K * sizeof(b_dtype_t);
-    constexpr uint32_t SMEM_EXPANDED_B_SIZE = kMXFP4Weights and not kMXFP4Preexpanded ? kMXFP4ExpandedBuffers * SMEM_EXPANDED_B_TILE_SIZE : 0u;
+    constexpr uint32_t SMEM_EXPANDED_B_SIZE = kFP4Weights and not kMXFP4Preexpanded ? kMXFP4ExpandedBuffers * SMEM_EXPANDED_B_TILE_SIZE : 0u;
     // SFA per stage: BLOCK_M floats for L1 and for the per-128 L2 act SF (one (BLOCK_M, 1) TMA per k-block), 2*BLOCK_M
     // floats (lo/hi halves) with the per-64 L2 act SF
     constexpr uint32_t SMEM_SFA_SIZE_PER_STAGE =
         math::constexpr_align<uint32_t>((kL2ActSFPerBlockK ? 1u : 2u) * BLOCK_M * sizeof(float), 128u);
-    // MXFP4 SFB per stage: one u32 (four K32 UE8M0 bytes) per B row; a bulk copy of the contiguous [N] slice of [E, K/128, N, 4]
-    constexpr uint32_t kMXFP4GranK = 32;
-    constexpr uint32_t SMEM_SFB_SIZE_PER_STAGE = kMXFP4Weights and not kMXFP4Preexpanded ? BLOCK_N * (BLOCK_K / kMXFP4GranK) : 0u;
+    // Per-row SFB: four K32 UE8M0 bytes for MXFP4, or eight K16 E4M3 bytes for NVFP4.
+    constexpr uint32_t kFP4GranK = kNVFP4Weights ? 16 : 32;
+    constexpr uint32_t SMEM_SFB_SIZE_PER_STAGE = kFP4Weights and not kMXFP4Preexpanded ? BLOCK_N * (BLOCK_K / kFP4GranK) : 0u;
     constexpr uint32_t kNumL1WeightSFFloatsPerWG = 2 * (kHidden / 128);
     constexpr uint32_t kNumL2WeightSFFloatsPerWG = kNumSFGroupsPerWG * (kIntermediateHidden / 128);
     constexpr uint32_t kNumWeightSFFloatsPerWG =
@@ -526,8 +564,8 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     auto smem_cd_l1 = reinterpret_cast<cutlass::float_e4m3_t*>(smem_gemm_base);
     auto smem_cd_l2 = reinterpret_cast<nv_bfloat16*>(smem_gemm_base);
 
-    // [CD][expanded B (MXFP4)][A stages][B stages][SFA stages][SFB stages (MXFP4)][weight SF][barriers]: the FP8 layout has
-    // SMEM_EXPANDED_B_SIZE == SMEM_SFB_SIZE_PER_STAGE == 0, i.e. it is unchanged
+    // Layout after dispatch storage: CD, expanded B, A/B stages, SFA/SFB stages, weight SF, NVFP4 LUT, barriers.
+    // Only packed FP4 reserves separate expanded B and SFB storage.
     constexpr uint32_t SMEM_A_OFFSET = SMEM_CD_SIZE + SMEM_EXPANDED_B_SIZE;
     DG_STATIC_ASSERT(SMEM_A_OFFSET % 1024 == 0 and SMEM_B_SIZE_PER_STAGE % 1024 == 0,
                      "A / B stages must keep the 1024 B alignment of the 128 B (64 B) swizzle atoms");
@@ -552,13 +590,23 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     auto smem_weight_sf = reinterpret_cast<float*>(
         sf_start_ptr + kNumStages * (SMEM_SFA_SIZE_PER_STAGE + SMEM_SFB_SIZE_PER_STAGE));
 
-    // Barriers live after the weight-SF staging area
+    // K16 scale indices differ across the warp. Stage the table once before
+    // the CTA initialization barrier instead of serializing constant loads.
+    constexpr uint32_t SMEM_NVFP4_LUT_SIZE = kNVFP4Weights ? sizeof(kSM90NVFP4E4M3Lookup) : 0u;
+    auto nvfp4_lut = reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(smem_weight_sf) + SMEM_WEIGHT_SF_SIZE);
+    if constexpr (kNVFP4Weights) {
+        DG_STATIC_ASSERT(kNumThreads >= 128 and SMEM_NVFP4_LUT_SIZE == 1024, "NVFP4 LUT needs 128 entries");
+        if (thread_idx < 128)
+            nvfp4_lut[thread_idx] = sm90_nvfp4_e4m3_lookup(thread_idx);
+    }
+
+    // Barriers follow the weight-SF staging area and the optional NVFP4 lookup.
     // A (+ per-group SFA) is multicast only when the pairing is on m
     // (n-inner order); with B multicast the pair's A tiles differ.
     constexpr uint32_t kNumMulticastA = kMulticastOnB ? 1u : kClusterSize;
 
     auto barrier_start_ptr = reinterpret_cast<Barrier*>(
-        sf_start_ptr + kNumStages * (SMEM_SFA_SIZE_PER_STAGE + SMEM_SFB_SIZE_PER_STAGE) + SMEM_WEIGHT_SF_SIZE);
+        sf_start_ptr + kNumStages * (SMEM_SFA_SIZE_PER_STAGE + SMEM_SFB_SIZE_PER_STAGE) + SMEM_WEIGHT_SF_SIZE + SMEM_NVFP4_LUT_SIZE);
     auto dispatch_barriers = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + i; });
     auto full_barriers     = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + kNumDispatchWarps + i; });
     auto empty_barriers    = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + kNumDispatchWarps + kNumStages + i; });
@@ -589,7 +637,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t SMEM_TILE_TABLE_OFFSET = math::constexpr_align<uint32_t>(
         SMEM_SEND_BUFFER_SIZE + SMEM_CD_SIZE + SMEM_EXPANDED_B_SIZE +
         kNumStages * (SMEM_A_SIZE_PER_STAGE + SMEM_B_SIZE_PER_STAGE + SMEM_SFA_SIZE_PER_STAGE + SMEM_SFB_SIZE_PER_STAGE) +
-        SMEM_WEIGHT_SF_SIZE + kNumBarriers * static_cast<uint32_t>(sizeof(Barrier)), 16u);
+        SMEM_WEIGHT_SF_SIZE + SMEM_NVFP4_LUT_SIZE + kNumBarriers * static_cast<uint32_t>(sizeof(Barrier)), 16u);
     using TileEntry = uint2;
     constexpr uint32_t SMEM_TILE_TABLE_BYTES = kNumTileTableEntries * static_cast<uint32_t>(sizeof(TileEntry));
     constexpr uint32_t SMEM_TILE_TABLE_REGION_SIZE =
@@ -619,7 +667,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
 
     // Release a pipeline stage toward every CTA whose producer writes into it.
     auto release_empty_stage = [&](const uint32_t& stage_idx) {
-        if constexpr (kMXFP4Weights and not kMXFP4Preexpanded) {
+        if constexpr (kFP4Weights and not kMXFP4Preexpanded) {
             // the decode reads the stage's packed B and SFB through the generic proxy; the producer's next TMA write is in the
             // async proxy, which the mbarrier does not order against those reads (notes/pr411-sm90-stage-release-proxy-race.md)
             cutlass::arch::fence_view_async_shared();
@@ -729,7 +777,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t kDispatchWithLoadersBarrierIdx   = kEpilogueWGBarrierStartIdx + kNumEpilogueWarpgroups;
     constexpr uint32_t kNumDispatchWithLoadersThreads   = kNumDispatchThreads + 2 * 32;
     DG_STATIC_ASSERT(kDispatchWithLoadersBarrierIdx < 16, "Out of named barriers");
-    // MXFP4 split-M: the hand-off of the shared expanded tiles between the two math warpgroups, one barrier per (direction, warpgroup g,
+    // FP4 split-M: the hand-off of the shared expanded tiles between the two math warpgroups, one barrier per (direction, warpgroup g,
     // tile b): ready (g, b) = g decoded its half of tile b (g arrives, the peer syncs before its WGMMA on b); free (g, b) = g's WGMMA
     // on b completed (g arrives, the peer syncs before decoding into b). bar.arrive does not wait, so the warpgroups may drift by up
     // to a k-block instead of meeting on every k-block (a CTA-wide bar.sync there measured ~4350 cyc per k-block, the tensor bound ~4130)
@@ -740,10 +788,10 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t kMXFP4SplitMSwapStagedBarrierIdx = kMXFP4SplitMFreeBarrierIdx + 4;
     constexpr uint32_t kMXFP4SplitMSwapReadBarrierIdx   = kMXFP4SplitMSwapStagedBarrierIdx + 1;
     DG_STATIC_ASSERT(not kMXFP4SplitM or kMXFP4SplitMSwapReadBarrierIdx < 16, "Out of named barriers");
-    // MXFP4 shared-SF split-N (the decode topology): the joint L1 staging tile is released split-phase instead of by a CTA-wide
+    // FP4 shared-SF split-N (the decode topology): the joint L1 staging tile is released split-phase instead of by a CTA-wide
     // bar.sync after the publish: the storing warp (warpgroup 0, warp 0) arrives once its TMA store drained and published, the
     // other math warps sync only before their next write of the CD region (after the next tile's mainloop) or at TILES_DONE
-    constexpr bool kMXFP4SplitCDFree = kMXFP4Weights and kSplitNSharesSF;
+    constexpr bool kMXFP4SplitCDFree = kFP4Weights and kSplitNSharesSF;
     constexpr uint32_t kMXFP4CDFreeBarrierIdx = kDispatchWithLoadersBarrierIdx + 1;
     DG_STATIC_ASSERT(not kMXFP4SplitCDFree or (not kMXFP4SplitM and kMXFP4CDFreeBarrierIdx < 16), "Out of named barriers");
     const auto mxfp4_splitm_bar_arrive = [](const uint32_t& barrier_idx) {
@@ -756,14 +804,14 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
 
     // setmaxnreg is warpgroup-collective. When dispatch and loaders share a
     // warpgroup, both roles use the larger budget. The split-M tile keeps
-    // 128*104 + 256*200 = 64512 registers; MXFP4 split-N uses 128*48 + 256*224 = 63488.
+    // 128*104 + 256*200 = 64512 registers; FP4 split-N uses 128*48 + 256*224 = 63488.
     constexpr bool kSplitMWide = kNumEpilogueThreads == 256 and BLOCK_M == 128 and BLOCK_N == 256 and
                                  kNumDispatchThreads == 64 and kNumNonEpilogueThreads == 64;
     constexpr uint32_t kNumEpilogueRegisters    =
         kEpilogueRegisterBudget == 0 ?
             (kNumEpilogueThreads == 512 ? 112 :
                 (kSplitMWide ? 200 :
-                (kNumEpilogueThreads == 256 ? (kMXFP4Weights ? 224u : 168u) :
+                (kNumEpilogueThreads == 256 ? (kFP4Weights ? 224u : 168u) :
                     (kNumThreads <= 256u ? 256 : 208)))) :
             kEpilogueRegisterBudget;
     constexpr uint32_t kNumDispatchRegisters =
@@ -833,7 +881,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         #pragma unroll
         for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads) {
 #if defined(DG_SM90_ROUTED_HEADONLY)
-            static_assert(kMXFP4Weights and layout::SM90FP8FP4Workspace::kHeadLL);
+            static_assert(kFP4Weights and layout::SM90FP8FP4Workspace::kHeadLL);
             // Every local source row belongs to CTA0. Offsets start at zero;
             // system release of counts still follows source-index stores.
             if (num_tokens <= kNumDispatchWarps * kNumTokensPerWarp) {
@@ -844,7 +892,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 }
             } else
 #endif
-            if constexpr (kMXFP4Weights) {
+            if constexpr (kFP4Weights) {
                 // only the low word (token count) is read (SM0's publish below); an expert this CTA sends nothing to needs no slot
                 // offset, so its contended atomic is skipped (decode: ~all of the 78 x kNumExperts atomics)
                 const uint32_t count = smem_expert_count[i];
@@ -1532,12 +1580,11 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                     const uint32_t n_idx = local_expert_idx * shape_n + n_block_idx * BLOCK_N;
                     const uint32_t k_idx = (k_block_base + k_block_idx) * BLOCK_K;
 
-                    // TMA load B (weight SF is now loaded directly by math warps from global)
-                    if constexpr (kMXFP4Weights) {
-                        // packed E2M1 rows as raw bytes (K/2 = 64 B per row, SWIZZLE_64B) + the SFB slice: [N] u32 words of
-                        // k-block k of the [E, K/128, N, 4] payload, contiguous because the payload is N-inner
+                    // TMA loads B and any packed FP4 group scales. Math warps load FP8 weight scales separately.
+                    if constexpr (kFP4Weights) {
+                        // Packed K128 rows use 64 B for E2M1 and 4 B (MXFP4) or 8 B (NVFP4) for SFB.
                         if constexpr (kMXFP4Tiled) {
-                            // tiled layout: the stage is the contiguous 16 KiB chunk (n_idx / 256, k-block) of [E * N / 256, K / 128]
+                            // One contiguous tile per (n_idx / 256, K block), including preexpanded MXFP4.
                             const uint8_t* w_base = block_phase == sched::BlockPhase::Linear2 ? l2_mxfp4_tiled_w : l1_mxfp4_tiled_w;
                             const uint32_t num_k_chunks = (block_phase == sched::BlockPhase::Linear2 ? L2_SHAPE_K : L1_SHAPE_K) / BLOCK_K;
                             ptx::tma_load_1d(smem_b[stage_idx],
@@ -1550,12 +1597,12 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                         }
                         if constexpr (not kMXFP4Preexpanded) {
                             const uint8_t* sfb_base = block_phase == sched::BlockPhase::Linear2 ? l2_mxfp4_sfb : l1_mxfp4_sfb;
-                            const uint32_t sfb_k_stride = (block_phase == sched::BlockPhase::Linear2 ? L2_SHAPE_K : L1_SHAPE_K) / kMXFP4GranK;
-                            // (expert * shape_n + n) rows of sfb_k_stride bytes per expert, re-laid out as [K/128][N][4] per expert
+                            const uint32_t sfb_k_stride = (block_phase == sched::BlockPhase::Linear2 ? L2_SHAPE_K : L1_SHAPE_K) / kFP4GranK;
+                            // Coalesced [K/128][N][BLOCK_K / kFP4GranK] group-scale bytes per expert.
                             const uint8_t* sfb_src = sfb_base +
                                 static_cast<uint64_t>(local_expert_idx) * shape_n * sfb_k_stride +
-                                static_cast<uint64_t>(k_block_base + k_block_idx) * shape_n * (BLOCK_K / kMXFP4GranK) +
-                                static_cast<uint64_t>(n_block_idx) * BLOCK_N * (BLOCK_K / kMXFP4GranK);
+                                static_cast<uint64_t>(k_block_base + k_block_idx) * shape_n * (BLOCK_K / kFP4GranK) +
+                                static_cast<uint64_t>(n_block_idx) * BLOCK_N * (BLOCK_K / kFP4GranK);
                             ptx::tma_load_1d(smem_sfb[stage_idx], sfb_src, full_barriers[stage_idx], SMEM_SFB_SIZE_PER_STAGE,
                                              cute::TMA::CacheHintSm100::EVICT_NORMAL);
                         }
@@ -1584,7 +1631,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 ec_prev_l2 = block_phase == sched::BlockPhase::Linear2;
             }
         };
-        // MXFP4 split-M: the swap / half tail tiles (last m-blocks of at most 96 rows) end the dynamic tail (see the scheduler)
+        // FP4 split-M orders the dynamic tail by valid row count independently of the swap decision.
         scheduler.template for_each_block_publish_dynamic_tail<kClusterSize, kMXFP4SplitM>(
             tile_table, workspace.template get_grid_sync_count_ptr<kTailCounterGridSyncIndex>(),
             kClusterSize > 1 ? cute::block_rank_in_cluster() : 0u, kNumTileTableEntries, process_b_block);
@@ -1625,7 +1672,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         // (non-blocking; an unpublished entry falls back to the plain prologue) and loads that tile's weight SF row into
         // registers, which the next prologue stores: the same values, the same smem layout.
         constexpr bool kSFProloguePrefetch = kDecodeTopology and kHidden / 128 <= 32 and 2 * (kIntermediateHidden / 128) <= 32 and
-                                             not kMXFP4Weights;
+                                             not kFP4Weights;
         // the next tile's weight SF, loaded by math warp 0 (lanes j < 32: L1 gate / up SF of
         // k-block j, L2 lo / hi SF) under the drain of the current tile's k-block num_k - 2 and stored in the next prologue.
         // sf_pf_key identifies the tile the values belong to (1 | is_l1 << 1 | sf_n_block << 2 | expert << 10; 0 = none).
@@ -1637,9 +1684,9 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
             ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
         };
         const bool tile_lead_warp = epilogue_warp_idx == 0;
-        // MXFP4 expanded-B buffer of the next decode (kMXFP4ExpandedBuffers == 2), carried across tiles
+        // FP4 expanded-B buffer of the next decode (kMXFP4ExpandedBuffers == 2), carried across tiles
         uint32_t mxfp4_buf = 0;
-        // MXFP4 split-M: the first k-block of the next tile was already decoded (into mxfp4_buf) under the last WGMMA of this tile
+        // Packed FP4 split-M: the first k-block of the next tile was already decoded (into mxfp4_buf) under the last WGMMA of this tile
         bool mxfp4_pre_decoded = false;
         // kMXFP4SplitMDeferPublish: the L1 arrival counter this warpgroup still owes one red.release (its TMA store not yet drained);
         // warpgroup-uniform. Flushed before the warpgroup's first wait that could depend on it: at the start of the next tile's mainloop
@@ -1725,7 +1772,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
             float* smem_weight_sf_wg = smem_weight_sf + epilogue_wg_idx * kNumWeightSFFloatsPerWG;
             const uint32_t thread_idx_in_wg = warp_idx_in_wg * 32 + lane_idx;
 
-            // the two warpgroup barriers order the weight-SF staging below against the previous tile's readers. MXFP4 split-M stages
+            // the two warpgroup barriers order the weight-SF staging below against the previous tile's readers. FP4 split-M stages
             // nothing (its only writes to the slot are the L2 stmatrix junk rows, never read) and every later cross-warp hand-off of
             // the tile has its own barrier, so they only made the warpgroup wait for its slowest warp before the next mainloop
             if constexpr (not kMXFP4SplitM)
@@ -1735,7 +1782,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
             // own free_arrive (k 0) -> peer free_wait (its k 1 decode) -> peer ready_arrive -> own ready_wait (k 2). The flush itself
             // always came after these barriers, so the deferred publish relied on that chain already; it needs three k-blocks
             DG_STATIC_ASSERT(not kMXFP4SplitM or (kHidden / BLOCK_K >= 3 and kIntermediateHidden / BLOCK_K >= 3),
-                             "MXFP4 split-M: the cross-tile smem WAR relies on at least three k-blocks per tile");
+                             "FP4 split-M: the cross-tile smem WAR relies on at least three k-blocks per tile");
 
             // prologue prefetch: warp 0 holds this tile's SF in registers when its peek at the previous tile's k-block num_k - 2 saw this
             // entry published (warp-uniform: the key is lane-uniform in warp 0 and 0 in the other warps, whose staging loop
@@ -1747,8 +1794,8 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 sf_pf_hit = sf_pf_key == my_key;
                 sf_pf_key = 0;
             }
-            if constexpr (kMXFP4Weights) {
-                // no block weight SF: the K32 scale is folded into the decoded E4M3 bytes, the per-expert secondary is read below
+            if constexpr (kFP4Weights) {
+                // Group scales are folded into the decoded E4M3 bytes; format-specific outer scales are applied below.
             } else if (kSFProloguePrefetch and sf_pf_hit) {
                 if (block_phase == sched::BlockPhase::Linear1) {
                     if (thread_idx_in_wg < kL1SFKBlocks) {
@@ -1821,13 +1868,13 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 if constexpr (kMXFP4Preexpanded)
                     return mma::sm90::make_smem_desc(smem_b[0], 0, 128, 1024);
                 else
-                    return mma::sm90::make_smem_desc(kMXFP4Weights ? smem_expanded_b : smem_b[0], 1);
+                    return mma::sm90::make_smem_desc(kFP4Weights ? smem_expanded_b : smem_b[0], 1);
             }();
             auto smem_desc_a = [&](const uint32_t& stage, const uint32_t& byte_offset) {
                 return mma::sm90::advance_smem_desc(desc_a_stage0, stage * SMEM_A_SIZE_PER_STAGE + byte_offset);
             };
             auto smem_desc_b = [&](const uint32_t& stage, const uint32_t& byte_offset) {
-                if constexpr (kMXFP4Weights and not kMXFP4Preexpanded)
+                if constexpr (kFP4Weights and not kMXFP4Preexpanded)
                     return mma::sm90::advance_smem_desc(desc_b_stage0, byte_offset);
                 else
                     return mma::sm90::advance_smem_desc(desc_b_stage0, stage * SMEM_B_SIZE_PER_STAGE + byte_offset);
@@ -1839,11 +1886,11 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
             // branch is uniform per expert
             float mxfp4_weight_scale = 1.0f, mxfp4_act_scale_mul = 1.0f;
             constexpr float kMaxSecondaryBeforeX64 = 0x1p121f;
-            if constexpr (kMXFP4Weights) {
+            if constexpr (kFP4Weights and not kNVFP4Weights) {
                 const float secondary = __ldg((block_phase == sched::BlockPhase::Linear1 ? l1_mxfp4_secondary : l2_mxfp4_secondary) +
                                               local_expert_idx);
                 if constexpr (kMXFP4SplitM) {
-                    // split-M: the raw secondary, compensated after the mainloop (mxfp4_splitm_mainloop). Compensated here, its compare
+                    // split-M: the raw secondary, compensated after the mainloop (fp4_split_m_mainloop). Compensated here, its compare
                     // waited for the load in front of the first WGMMA of a pre-decoded tile (no full-barrier wait in between)
                     mxfp4_weight_scale = secondary;
                 } else {
@@ -1853,15 +1900,38 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 }
             }
 
-            // MXFP4 decode of one stage into this warpgroup's WG_BLOCK_N rows of expanded tile `buf` (the PR #411 two-lane-per-word
-            // mapping: a half warp covers 8 rows x 2 of the 4 packed words of each K32 group, the other half warp the other 2).
-            // The packed stage is TMA SWIZZLE_64B (Swizzle<2, 4, 3>), the expanded tile the SWIZZLE_128B layout an FP8 TMA writes
-            // (Swizzle<3, 4, 3>). Barriers and the async-proxy fence are the caller's (see mxfp4_mainloop)
-            const auto decode_mxfp4_stage = [&](const uint32_t& stage, const uint32_t& buf) {
-                if constexpr (kMXFP4Weights) {
+            // Expand 128 packed weight rows per warpgroup. Tiled inputs and outputs are unswizzled.
+            // Row-major MXFP4 uses SWIZZLE_64B on input and SWIZZLE_128B on output.
+            // The caller handles barriers and the async-proxy fence.
+            const auto decode_fp4_stage = [&](const uint32_t& stage, const uint32_t& buf) {
+                if constexpr (kNVFP4Weights) {
+                    const uint32_t n = mxfp4_decode_n_offset + warp_idx_in_wg * 32 + lane_idx;
+                    const auto* scale_row = reinterpret_cast<const uint2*>(smem_sfb[stage]) + n;
+                    const uint2 scales = ptx::ld_shared(scale_row);
+                    check_nvfp4_scales(scales.x);
+                    check_nvfp4_scales(scales.y);
+                    const auto* packed = reinterpret_cast<const uint8_t*>(smem_b[stage]);
+                    auto* expanded = reinterpret_cast<uint8_t*>(smem_expanded_b) + buf * SMEM_EXPANDED_B_TILE_SIZE;
+                    const uint8_t* src = packed + n * 16u;
+                    uint8_t* dst = expanded + (n / 8u) * 1024u + (n % 8u) * 16u;
+                    #pragma unroll
+                    for (uint32_t g = 0; g < 4; ++ g) {
+                        const uint32_t scale_word = g < 2 ? scales.x : scales.y;
+                        const uint32_t shift = (g % 2) * 16;
+                        const uint2 low_lookup = ptx::ld_shared(nvfp4_lut + ((scale_word >> shift) & 0xffu));
+                        const uint2 high_lookup = ptx::ld_shared(nvfp4_lut + ((scale_word >> (shift + 8)) & 0xffu));
+                        const uint4 w = ptx::ld_shared(reinterpret_cast<const uint4*>(src + g * BLOCK_N * 16u));
+                        const uint2 d0 = sm90_nvfp4_reordered_signs_e2m1x8_to_e4m3x8_bits(w.x, low_lookup, high_lookup);
+                        const uint2 d1 = sm90_nvfp4_reordered_signs_e2m1x8_to_e4m3x8_bits(w.y, low_lookup, high_lookup);
+                        const uint2 d2 = sm90_nvfp4_reordered_signs_e2m1x8_to_e4m3x8_bits(w.z, low_lookup, high_lookup);
+                        const uint2 d3 = sm90_nvfp4_reordered_signs_e2m1x8_to_e4m3x8_bits(w.w, low_lookup, high_lookup);
+                        ptx::st_shared(dst + (2u * g) * 128u, d0.x, d1.x, d2.x, d3.x);
+                        ptx::st_shared(dst + (2u * g + 1u) * 128u, d0.y, d1.y, d2.y, d3.y);
+                    }
+                } else if constexpr (kFP4Weights) {
                     constexpr uint32_t kPackedRowBytes = BLOCK_K / 2;
-                    constexpr uint32_t kPackedWordsPerK32 = kMXFP4GranK / 8;
-                    constexpr uint32_t kNumK32PerBlock = BLOCK_K / kMXFP4GranK;
+                    constexpr uint32_t kPackedWordsPerK32 = kFP4GranK / 8;
+                    constexpr uint32_t kNumK32PerBlock = BLOCK_K / kFP4GranK;
                     constexpr uint32_t kRowsPerDecodeGroup = 8;
                     DG_STATIC_ASSERT(kPackedWordsPerK32 == 4 and kNumK32PerBlock == 4 and kPackedRowBytes == 64,
                                      "MXFP4 decode mapping assumes BLOCK_K 128: 64 packed bytes = 4 K32 groups x 4 words per row");
@@ -1965,14 +2035,13 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
             // Register-A decode of one tiled stage (kMXFP4DecodeMode 4..7): lane (warp w, lane l, c = l % 4) builds the m64k32 E4M3 A
             // fragments of the 4 weight rows wg_n_offset + 64h + 16w + 8s + l / 4 (h, s = 0, 1) for the 4 K32 groups g; word c of
             // unit (g, row) decodes to (K 4c..4c+3, K 16+4c..16+4c+3) = registers (s, 2 + s) of fragment (h, g). Each quarter warp
-            // reads 8 consecutive 16 B units: one wavefront per LDS.32. The decode is ALU-bound (the swap loop keeps the ALU pipe ~60 %
-            // busy), so the lane's word / scale addresses are two 32-bit shared addresses and every (h, s, g) term is an LDS immediate,
-            // and the scale bytes are PRMT / mul.hi (microbench: N8 / N16 / N24 -11 / -7 / -4 % per k-block, ALU 136 -> 108 per lane)
+            // reads 8 consecutive 16 B units. MXFP4 uses a scale byte per K32 fragment.
+            // NVFP4 uses a pair of K16 scales, or one scale per lane across two fragments with K64 permutation.
             const uint32_t smem_b_stage0_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_b[0]));
             const uint32_t smem_sfb_stage0_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_sfb[0]));
-            const auto decode_mxfp4_stage_regs = [&](const uint32_t& stage, uint32_t (&frag)[2][4][4]) {
-                if constexpr (kMXFP4Weights) {
-                    DG_STATIC_ASSERT(BLOCK_K / kMXFP4GranK == 4, "register-A decode: 4 K32 groups per k-block");
+            const auto decode_fp4_stage_regs = [&](const uint32_t& stage, uint32_t (&frag)[2][4][4]) {
+                if constexpr (kFP4Weights and not kNVFP4Weights) {
+                    DG_STATIC_ASSERT(BLOCK_K / kFP4GranK == 4, "register-A decode: 4 K32 groups per k-block");
                     const uint32_t lane_row = wg_n_offset + warp_idx_in_wg * 16 + lane_idx / 4;
                     const uint32_t word_addr = smem_b_stage0_addr + stage * SMEM_B_SIZE_PER_STAGE + lane_row * 16u + (lane_idx % 4) * 4u;
                     const uint32_t scale_addr = smem_sfb_stage0_addr + stage * SMEM_SFB_SIZE_PER_STAGE + lane_row * 4u;
@@ -1984,7 +2053,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 }
             };
 
-            // MXFP4 mainloop of the promotion path (split-N, non-swap). Per k-block of one warpgroup, with the expanded tile(s)
+            // FP4 mainloop of the promotion path (split-N, non-swap). Per k-block of one warpgroup, with the expanded tile(s)
             // private to the warpgroup's 128 rows (`wg_bar` is the warpgroup's named barrier):
             //   1 buffer : full wait -> wg_bar (WAR: every warp's previous WGMMA waited) -> decode -> fence -> wg_bar (RAW) ->
             //              WGMMA -> wait -> release -> promote
@@ -1994,9 +2063,9 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
             // The stage of k-block k is released only after its own WGMMA, so waiting for k + 1 while holding k needs >= 2 stages.
             // `mxfp4_buf` persists across tiles: a tile's first decode targets the buffer its predecessor's last WGMMA did not
             // read (both are free anyway: the predecessor ends on wg_bar after its last wait<0>).
-            const auto mxfp4_mainloop = [&](float* accum, float* final_accum) {
-                if constexpr (kMXFP4Weights) {
-                    DG_STATIC_ASSERT(kNumStages >= 2, "MXFP4 decode lookahead holds one stage while waiting for the next");
+            const auto fp4_mainloop = [&](float* accum, float* final_accum) {
+                if constexpr (kFP4Weights) {
+                    DG_STATIC_ASSERT(kNumStages >= 2, "FP4 decode lookahead holds one stage while waiting for the next");
                     const auto wg_bar = [&]() { ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx); };
                     const auto desc_b_buf0 = kMXFP4Tiled ? mma::sm90::make_smem_desc(smem_expanded_b + smem_b_wg_offset, 0, 128, 1024)
                                                          : mma::sm90::make_smem_desc(smem_expanded_b + smem_b_wg_offset, 1);
@@ -2033,7 +2102,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                         if (num_k_blocks != 0) {
                             full_barriers[stage_idx]->wait(phase);
 
-                            decode_mxfp4_stage(stage_idx, mxfp4_buf);
+                            decode_fp4_stage(stage_idx, mxfp4_buf);
                             cutlass::arch::fence_view_async_shared();
                             wg_bar();
 
@@ -2044,7 +2113,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                             full_barriers[stage_idx]->wait(phase);
 
                             wg_bar();
-                            decode_mxfp4_stage(stage_idx, 0);
+                            decode_fp4_stage(stage_idx, 0);
                             cutlass::arch::fence_view_async_shared();
                             wg_bar();
 
@@ -2063,7 +2132,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
 
                                 full_barriers[next_stage]->wait(next_phase);
 
-                                decode_mxfp4_stage(next_stage, buf ^ 1u);
+                                decode_fp4_stage(next_stage, buf ^ 1u);
                                 cutlass::arch::fence_view_async_shared();
 
                             }
@@ -2090,19 +2159,14 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 }
             };
 
-            // MXFP4 swapAB mainloop (kMXFP4SwapAB): same stage / decode / barrier protocol as mxfp4_mainloop with 2 buffers, but per
-            // k-block the warpgroup issues WGMMA 64 x N with A = expanded weight rows [h * 64, h * 64 + 64) of its 128 (h = 0, 1)
-            // and B = the first N token rows of the A stage, N = the valid_m bucket. The activation scale is per accumulator column
-            // (token), padded tokens get scale 0. After the loop the swapped sum is staged as [token][64] fp32 in this warpgroup's
-            // 16 KiB region of expanded tile h (both tiles are idle: every warp passed the k-loop's trailing wg_bar after its
-            // last wait<0>) and read back in the regular (token-row) layout into final_accum; the next tile's prologue barriers
-            // order these generic accesses before its first decode overwrites the tiles
-            // kMXFP4DirectSwapEpi: the swap mainloop leaves its accumulators in final_accum[h * kMXFP4SwapMaxBucket / 2 + i] (weight
-            // half h, swap accumulator i) for the direct epilogue instead of transposing them into the regular layout
+            // FP4 split-N swapAB: each warpgroup multiplies two M64 weight halves by N token rows.
+            // The activation scale follows the token column. Padded tokens get scale zero.
+            // Buckets through N32 leave swap accumulators in final_accum[h * kMXFP4SwapMaxBucket / 2 + i].
+            // Wider buckets transpose through the two idle expanded tiles before the regular epilogue.
             // forced inline: with the N40 bucket (mode 7) NVVM compiled this lambda as a real function (STACK 2128, ~1000 LDL / 880 STL);
             // SASS-neutral on the mode 4 / 5 instances (notes §41)
-            const auto mxfp4_swap_mainloop = [&](float* final_accum) CUTLASS_LAMBDA_FUNC_INLINE {
-                if constexpr (kMXFP4Weights and kMXFP4SwapAB) {
+            const auto fp4_swap_mainloop = [&](float* final_accum) CUTLASS_LAMBDA_FUNC_INLINE {
+                if constexpr (kFP4Weights and kMXFP4SwapAB) {
                     const auto wg_bar = [&]() { ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx); };
                     const float w_scale = mxfp4_weight_scale * mxfp4_act_scale_mul;
                     const bool per64 = block_phase == sched::BlockPhase::Linear2 and not kL2ActSFPerBlockK;
@@ -2214,7 +2278,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
 
                                     full_barriers[next_stage]->wait(next_phase);
 
-                                    decode_mxfp4_stage_regs(next_stage, nxt);
+                                    decode_fp4_stage_regs(next_stage, nxt);
 
                                 }
                                 ptx::warpgroup_wait<0>();
@@ -2264,7 +2328,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
 
                                         full_barriers[kNext]->wait(kNext == 0 ? round_phase ^ 1u : round_phase);
 
-                                        decode_mxfp4_stage_regs(kNext, nxt);
+                                        decode_fp4_stage_regs(kNext, nxt);
 
                                     }
                                     ptx::warpgroup_wait<0>();
@@ -2283,7 +2347,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                                 };
                                 full_barriers[0]->wait(phase);
 
-                                decode_mxfp4_stage_regs(0, frag0);
+                                decode_fp4_stage_regs(0, frag0);
 
                                 uint32_t round_phase = phase;
                                 #pragma unroll 1
@@ -2301,7 +2365,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                             if (num_k_blocks != 0) {
                                 full_barriers[stage_idx]->wait(phase);
 
-                                decode_mxfp4_stage_regs(stage_idx, frag0);
+                                decode_fp4_stage_regs(stage_idx, frag0);
 
                             }
                             if constexpr (kRSDoubleBuffer) {
@@ -2317,7 +2381,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
 
                                         full_barriers[stage_idx]->wait(phase);
 
-                                        decode_mxfp4_stage_regs(stage_idx, frag0);
+                                        decode_fp4_stage_regs(stage_idx, frag0);
 
                                     }
                                     if (per64)
@@ -2343,7 +2407,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                         if (num_k_blocks != 0) {
                             full_barriers[stage_idx]->wait(phase);
 
-                            decode_mxfp4_stage(stage_idx, mxfp4_buf);
+                            decode_fp4_stage(stage_idx, mxfp4_buf);
                             cutlass::arch::fence_view_async_shared();
                             wg_bar();
 
@@ -2358,7 +2422,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
 
                                 full_barriers[next_stage]->wait(next_phase);
 
-                                decode_mxfp4_stage(next_stage, buf ^ 1u);
+                                decode_fp4_stage(next_stage, buf ^ 1u);
                                 cutlass::arch::fence_view_async_shared();
 
                             }
@@ -2422,8 +2486,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                             wg_bar();
                         }
                     };
-                    // valid_m > kMXFP4SwapMaxBucket: the caller runs the regular mainloop for this tile (an N64 swap issues the
-                    // same WGMMA work as the 64 x 128 regular tile, plus the transpose, and its 2 x 2 x 32 fp32 live set spills)
+                    // The caller uses the regular mainloop above kMXFP4SwapMaxValidM.
                     if (valid_m <= 8) {
                         run.template operator()<8>();
                     } else if (valid_m <= 16) {
@@ -2457,16 +2520,13 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 }
             };
 
-            // MXFP4 split-M mainloop (kMXFP4SplitM): the 128 x 256 tile, warpgroup g multiplies its 64 A rows with all 256 rows of the
-            // shared expanded tile and decodes rows [128g, 128g + 128) of it. Per k-block, both warpgroups:
-            //   rescale final_accum by prev / this k-block's activation SF -> WGMMA on buf -> full wait of k + 1 -> decode k + 1 into
-            //   buf ^ 1 -> fence -> wait -> release -> CTA math barrier (RAW of buf ^ 1, WAR of buf, across both warpgroups) -> buf ^= 1
-            // The weight scale is one value per expert, so the chain carries only the activation SF (the FP8 split-M chain also
-            // carries the per-k-block weight SF) and the last activation SF and the weight scale are applied after the loop
+            // Packed FP4 split-M overlaps the next shared decode with WGMMA using the ready/free barriers.
+            // Group scales are folded into E4M3. The rescale chain tracks only activation scales.
+            // After the loop, restore the final activation scale and the expert gain (separate gate/up gains for NVFP4).
             // forced inline: with the register-A kMode 2 loop NVVM outlined it (a .func per phase, final_accum in local memory: STACK 1168)
-            const auto mxfp4_splitm_mainloop = [&](float* final_accum) CUTLASS_LAMBDA_FUNC_INLINE {
+            const auto fp4_split_m_mainloop = [&](float* final_accum) CUTLASS_LAMBDA_FUNC_INLINE {
                 if constexpr (kMXFP4SplitM) {
-                    DG_STATIC_ASSERT(kNumStages >= 2, "MXFP4 decode lookahead holds one stage while waiting for the next");
+                    DG_STATIC_ASSERT(kNumStages >= 2, "FP4 decode lookahead holds one stage while waiting for the next");
                     const uint32_t peer_wg_idx = epilogue_wg_idx ^ 1u;
                     // see kMXFP4SplitMReadyBarrierIdx: arrive on this warpgroup's barrier, sync on the peer's (256 threads each)
                     const auto ready_arrive = [&](const uint32_t& b) { mxfp4_splitm_bar_arrive(kMXFP4SplitMReadyBarrierIdx + epilogue_wg_idx * 2 + b); };
@@ -2486,7 +2546,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                     // its wait<0> of that WGMMA before this sync, so the sync also orders the own warpgroup's WAR
                     const auto decode_into = [&](const uint32_t& stage, const uint32_t& b) {
                         free_wait(b);
-                        decode_mxfp4_stage(stage, b);
+                        decode_fp4_stage(stage, b);
                         cutlass::arch::fence_view_async_shared();
                         ready_arrive(b);
                     };
@@ -2503,11 +2563,11 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                     }
                     // kMode 1: the regular 64 x 256 WGMMA of this warpgroup's rows. kMode 0: this warpgroup has no valid row (the partial
                     // last m-block of an expert, warpgroup 1 only); it decodes its half and keeps the barrier protocol, but issues no WGMMA,
-                    // so the peer's WGMMA has the tensor cores alone. kMode 2 (swap tail, both warpgroups, valid_m <= kMXFP4SplitMSwapN):
+                    // so the peer's WGMMA has the tensor cores alone. kMode 2 (swap tail, both warpgroups, valid_m <= 40):
                     // each warpgroup multiplies the 128 weight rows it decodes (A, 2 x M64) with the tile's first 16 / 24 / 32 / 40 token
                     // rows (B, from the A stage; 40 for 33 .. 40 valid rows) and reads nothing of the peer's half (k-block 0 from the expanded tile, the rest with
                     // register-A fragments, see the kMode 2 loop); afterwards warpgroup 0 gathers both halves into its
-                    // regular accumulator layout and warpgroup 1 skips the epilogue. kMode 4 (dual swap tail, both warpgroups, WG_BLOCK_M <
+                    // regular accumulator layout and warpgroup 1 skips the epilogue. kMode 4 (MXFP4 only, both warpgroups, WG_BLOCK_M <
                     // valid_m <= kMXFP4SplitMSwapDualN): the same against the first kMXFP4SplitMSwapDualN token rows, and both warpgroups
                     // gather their rows, so both run the regular epilogue. The swap accumulators run the regular chain element by element
                     // (rescale by prev / this activation SF, WGMMA accumulate, the same final scale), so a token's result does not depend on
@@ -2524,7 +2584,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                         constexpr bool kSwapDual = kMode == 4;
                         constexpr bool kSwapAny = kSwap or kSwapDual;
                         constexpr uint32_t kSwapHalves = 2;
-                        // kMode 2: the token bucket kSwapN (16 / 24 / kMXFP4SplitMSwapN); the other modes pass kMXFP4SplitMSwapN
+                        // kMode 2 uses N16, N24, N32 or N40. kMode 4 uses N96.
                         using SwapWGMMA = typename mma::sm90::FP8MMASelector<kSwapDual ? kMXFP4SplitMSwapDualN : kSwapN>::type;
                         constexpr uint32_t kSwapAccum = SwapWGMMA::kNumAccum;
                         float prev_a0 = 1.0f, prev_a1 = 1.0f;
@@ -2551,22 +2611,29 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                             // k-block. The fragments of k-block k + 1 are decoded under the WGMMA of k (two register sets); the last
                             // k-block tests the next tile's first stage as the SS loop does and pre-decodes it into tile mxfp4_buf
                             using RSWGMMA = typename mma::sm90::FP8MMARSSelector<kSwapN>::type;
-                            DG_STATIC_ASSERT(RSWGMMA::kNumAccum == kSwapAccum and BLOCK_K / RSWGMMA::K == 4 and BLOCK_K / kMXFP4GranK == 4,
+                            DG_STATIC_ASSERT(RSWGMMA::kNumAccum == kSwapAccum and BLOCK_K / RSWGMMA::K == 4 and RSWGMMA::K == 32,
                                              "split-M register-A swap: the SS swap's accumulators, 4 K32 groups per k-block");
                             constexpr uint32_t kNumKBlocks = std::remove_cvref_t<decltype(block_phase)>::value == sched::BlockPhase::Linear1 ?
                                 kNumL1BlockKs : kNumL2BlockKs;
                             DG_STATIC_ASSERT(kNumKBlocks >= 3, "split-M register-A swap: k-block 0, a decode-ahead k-block, the last");
                             const uint32_t lane_row = mxfp4_decode_n_offset + warp_idx_in_wg * 16 + lane_idx / 4;
                             const uint32_t word_lane = smem_b_stage0_addr + lane_row * 16u + (lane_idx % 4) * 4u;
-                            const uint32_t scale_lane = smem_sfb_stage0_addr + lane_row * 4u;
+                            const uint32_t scale_lane = smem_sfb_stage0_addr + lane_row * (BLOCK_K / kFP4GranK);
                             const auto decode_regs = [&](const uint32_t& stage, uint32_t (&frag)[2][4][4]) CUTLASS_LAMBDA_FUNC_INLINE {
                                 const uint32_t word_addr = word_lane + stage * SMEM_B_SIZE_PER_STAGE;
                                 const uint32_t scale_addr = scale_lane + stage * SMEM_SFB_SIZE_PER_STAGE;
                                 // weight rows lane_row + 64 h + 8 s
-                                sm90_mxfp4_decode_rs_row<BLOCK_N * 16, 0, 0>(word_addr, scale_addr, frag[0]);
-                                sm90_mxfp4_decode_rs_row<BLOCK_N * 16, 8, 1>(word_addr, scale_addr, frag[0]);
-                                sm90_mxfp4_decode_rs_row<BLOCK_N * 16, 64, 0>(word_addr, scale_addr, frag[1]);
-                                sm90_mxfp4_decode_rs_row<BLOCK_N * 16, 72, 1>(word_addr, scale_addr, frag[1]);
+                                if constexpr (kNVFP4Weights) {
+                                    sm90_nvfp4_decode_rs_row<BLOCK_N * 16, 0, 0>(word_addr, scale_addr, nvfp4_lut, frag[0]);
+                                    sm90_nvfp4_decode_rs_row<BLOCK_N * 16, 8, 1>(word_addr, scale_addr, nvfp4_lut, frag[0]);
+                                    sm90_nvfp4_decode_rs_row<BLOCK_N * 16, 64, 0>(word_addr, scale_addr, nvfp4_lut, frag[1]);
+                                    sm90_nvfp4_decode_rs_row<BLOCK_N * 16, 72, 1>(word_addr, scale_addr, nvfp4_lut, frag[1]);
+                                } else {
+                                    sm90_mxfp4_decode_rs_row<BLOCK_N * 16, 0, 0>(word_addr, scale_addr, frag[0]);
+                                    sm90_mxfp4_decode_rs_row<BLOCK_N * 16, 8, 1>(word_addr, scale_addr, frag[0]);
+                                    sm90_mxfp4_decode_rs_row<BLOCK_N * 16, 64, 0>(word_addr, scale_addr, frag[1]);
+                                    sm90_mxfp4_decode_rs_row<BLOCK_N * 16, 72, 1>(word_addr, scale_addr, frag[1]);
+                                }
                             };
                             const auto fence_frag = [](uint32_t (&frag)[2][4][4]) CUTLASS_LAMBDA_FUNC_INLINE {
                                 #pragma unroll
@@ -2862,19 +2929,34 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                         }
                         if constexpr (kActive) {
                             if (num_k_blocks != 0) {
-                                // the activation side carries the x64 when the secondary could not (mxfp4_weight_scale holds the raw
-                                // secondary on this path, see its load)
-                                const bool compensate_secondary = mxfp4_weight_scale <= kMaxSecondaryBeforeX64;
-                                const float weight_scale = compensate_secondary ? mxfp4_weight_scale * 64.0f : mxfp4_weight_scale;
-                                const float act_scale_mul = compensate_secondary ? 1.0f : 64.0f;
-                                const float s0 = (prev_a0 * act_scale_mul) * weight_scale;
-                                const float s1 = (prev_a1 * act_scale_mul) * weight_scale;
-                                #pragma unroll
-                                for (uint32_t i = 0; i < kAccumPerThread / 4; ++ i) {
-                                    final_accum[i*4+0] *= s0;
-                                    final_accum[i*4+1] *= s0;
-                                    final_accum[i*4+2] *= s1;
-                                    final_accum[i*4+3] *= s1;
+                                if constexpr (kNVFP4Weights) {
+                                    // Restore activation/global scales together, before either L1's nonlinearity or L2's BF16 cast.
+                                    const bool is_l1 = block_phase == sched::BlockPhase::Linear1;
+                                    const float gate_global = is_l1 ? __ldg(l1_mxfp4_secondary + 2 * local_expert_idx) :
+                                                                     __ldg(l2_mxfp4_secondary + local_expert_idx);
+                                    const float up_global = is_l1 ? __ldg(l1_mxfp4_secondary + 2 * local_expert_idx + 1) : gate_global;
+                                    #pragma unroll
+                                    for (uint32_t i = 0; i < kAccumPerThread / 4; ++ i) {
+                                        const float global_scale = is_l1 and (i & 1u) ? up_global : gate_global;
+                                        final_accum[i * 4 + 0] = sm90_nvfp4_restore_scale(final_accum[i * 4 + 0], prev_a0, global_scale);
+                                        final_accum[i * 4 + 1] = sm90_nvfp4_restore_scale(final_accum[i * 4 + 1], prev_a0, global_scale);
+                                        final_accum[i * 4 + 2] = sm90_nvfp4_restore_scale(final_accum[i * 4 + 2], prev_a1, global_scale);
+                                        final_accum[i * 4 + 3] = sm90_nvfp4_restore_scale(final_accum[i * 4 + 3], prev_a1, global_scale);
+                                    }
+                                } else {
+                                    // Use the same secondary-scale threshold as split-N.
+                                    const bool compensate_secondary = mxfp4_weight_scale <= kMaxSecondaryBeforeX64;
+                                    const float weight_scale = compensate_secondary ? mxfp4_weight_scale * 64.0f : mxfp4_weight_scale;
+                                    const float act_scale_mul = compensate_secondary ? 1.0f : 64.0f;
+                                    const float s0 = (prev_a0 * act_scale_mul) * weight_scale;
+                                    const float s1 = (prev_a1 * act_scale_mul) * weight_scale;
+                                    #pragma unroll
+                                    for (uint32_t i = 0; i < kAccumPerThread / 4; ++ i) {
+                                        final_accum[i*4+0] *= s0;
+                                        final_accum[i*4+1] *= s0;
+                                        final_accum[i*4+2] *= s1;
+                                        final_accum[i*4+3] *= s1;
+                                    }
                                 }
                             }
                         }
@@ -2882,19 +2964,36 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                             // the regular final scale (s0 / s1 of the regular path), per token column; accumulator (weight row r, token t):
                             // [4 i] (r, t0) [4 i + 1] (r, t0 + 1) [4 i + 2] (r + 8, t0) [4 i + 3] (r + 8, t0 + 1)
                             if (num_k_blocks != 0) {
-                                const bool compensate_secondary = mxfp4_weight_scale <= kMaxSecondaryBeforeX64;
-                                const float weight_scale = compensate_secondary ? mxfp4_weight_scale * 64.0f : mxfp4_weight_scale;
-                                const float act_scale_mul = compensate_secondary ? 1.0f : 64.0f;
-                                #pragma unroll
-                                for (uint32_t i = 0; i < kSwapAccum / 4; ++ i) {
-                                    const float s0 = (swap_prev[i * 2 + 0] * act_scale_mul) * weight_scale;
-                                    const float s1 = (swap_prev[i * 2 + 1] * act_scale_mul) * weight_scale;
+                                if constexpr (kNVFP4Weights) {
+                                    // Swapping puts the weight rows on M. Registers 0/1
+                                    // are gate, 2/3 are up (+8 rows) in each L1 group.
+                                    const bool l1 = block_phase == sched::BlockPhase::Linear1;
+                                    const float g = l1 ? __ldg(l1_mxfp4_secondary + 2 * local_expert_idx)
+                                                       : __ldg(l2_mxfp4_secondary + local_expert_idx);
+                                    const float u = l1 ? __ldg(l1_mxfp4_secondary + 2 * local_expert_idx + 1) : g;
                                     #pragma unroll
-                                    for (uint32_t h = 0; h < kSwapHalves; ++ h) {
-                                        swap_fin[h][i * 4 + 0] *= s0;
-                                        swap_fin[h][i * 4 + 1] *= s1;
-                                        swap_fin[h][i * 4 + 2] *= s0;
-                                        swap_fin[h][i * 4 + 3] *= s1;
+                                    for (uint32_t h = 0; h < kSwapHalves; ++h) {
+                                        #pragma unroll
+                                        for (uint32_t j = 0; j < kSwapAccum; ++j) {
+                                            const float act = swap_prev[(j / 4) * 2 + (j & 1u)];
+                                            swap_fin[h][j] = sm90_nvfp4_restore_scale(swap_fin[h][j], act, (j & 2u) ? u : g);
+                                        }
+                                    }
+                                } else {
+                                    const bool compensate_secondary = mxfp4_weight_scale <= kMaxSecondaryBeforeX64;
+                                    const float weight_scale = compensate_secondary ? mxfp4_weight_scale * 64.0f : mxfp4_weight_scale;
+                                    const float act_scale_mul = compensate_secondary ? 1.0f : 64.0f;
+                                    #pragma unroll
+                                    for (uint32_t i = 0; i < kSwapAccum / 4; ++ i) {
+                                        const float s0 = (swap_prev[i * 2 + 0] * act_scale_mul) * weight_scale;
+                                        const float s1 = (swap_prev[i * 2 + 1] * act_scale_mul) * weight_scale;
+                                        #pragma unroll
+                                        for (uint32_t h = 0; h < kSwapHalves; ++ h) {
+                                            swap_fin[h][i * 4 + 0] *= s0;
+                                            swap_fin[h][i * 4 + 1] *= s1;
+                                            swap_fin[h][i * 4 + 2] *= s0;
+                                            swap_fin[h][i * 4 + 3] *= s1;
+                                        }
                                     }
                                 }
                             }
@@ -3014,7 +3113,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                         }
                     };
                     // the swap tails run on both warpgroups (after kMode 2 warpgroup 1 takes the no-valid-row epilogue path)
-                    // kMode 2 buckets N16 / N24 / N32 (register-A, the split-N swap's measured per-k-block cost 0.55 / 0.60 / 0.79 us vs
+                    // kMode 2 through N32 (register-A, the split-N swap's measured per-k-block cost 0.55 / 0.60 / 0.79 us vs
                     // 0.98 us of the SS N32 swap here, Flash / Pro trace)
                     if (valid_m <= 16)
                         run.template operator()<2, 16>();
@@ -3028,7 +3127,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                     // (STACK 64..160); notes pr440-mxfp4-port.md, Phase 24e
                     else if (valid_m <= 40)
                         run.template operator()<2, 40>();
-                    else if (valid_m > WG_BLOCK_M and valid_m <= kMXFP4SplitMSwapDualN)
+                    else if (not kNVFP4Weights and valid_m > WG_BLOCK_M and valid_m <= kMXFP4SplitMSwapDualN)
                         run.template operator()<4, kMXFP4SplitMSwapN>();
                     else if (row_base < valid_m)
                         run.template operator()<1, kMXFP4SplitMSwapN>();
@@ -3092,7 +3191,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                     if constexpr (kMXFP4Preexpanded)
                         preexpanded_mainloop(final_accum);
                     else
-                        mxfp4_splitm_mainloop(final_accum);
+                        fp4_split_m_mainloop(final_accum);
                 } else {
                 auto prescale_l1_final = [&](const float& scale_a_0, const float& scale_a_1,
                                              const float& gate_sf, const float& up_sf) {
@@ -3628,15 +3727,15 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 float accum[kAccumPerThread];
                 // (WGMMA issue + wait + stage release + promotion), emitted as events 46 / 47 after the loop
 
-                if constexpr (kMXFP4Weights and kMXFP4SwapAB) {
+                if constexpr (kFP4Weights and kMXFP4SwapAB) {
                     // per-tile hybrid: swapAB while the tile's tokens fit the largest swap bucket, else the regular mainloop (both
                     // keep the same stage / expanded-buffer / barrier protocol, so tiles of either kind may follow each other)
                     if (valid_m <= kMXFP4SwapMaxValidM)
-                        mxfp4_swap_mainloop(final_accum);
+                        fp4_swap_mainloop(final_accum);
                     else
-                        mxfp4_mainloop(accum, final_accum);
-                } else if constexpr (kMXFP4Weights) {
-                    mxfp4_mainloop(accum, final_accum);
+                        fp4_mainloop(accum, final_accum);
+                } else if constexpr (kFP4Weights) {
+                    fp4_mainloop(accum, final_accum);
                 } else {
                 for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
 
@@ -3825,7 +3924,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 }
             }
             mxfp4_cd_free_sync();
-            // MXFP4 swap tile with the direct epilogue (final_accum holds the swap accumulators, see the swap mainloop)
+            // FP4 swap tile with the direct epilogue (final_accum holds the swap accumulators, see the swap mainloop)
             bool mxfp4_direct_swap = false;
             if constexpr (kMXFP4DirectSwapEpi)
                 mxfp4_direct_swap = valid_m <= kMXFP4SwapMaxBucket;
@@ -3877,14 +3976,14 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 {
 
                 if (mxfp4_direct_swap) {
-                    // MXFP4 swap tile, direct epilogue on the swap accumulator layout. Thread (warp w, lane l) holds, per weight half h, the
+                    // FP4 swap tile, direct epilogue on the swap accumulator layout. Thread (warp w, lane l) holds, per weight half h, the
                     // gate (weight row 16 (4 h + w) + l / 4) and up (+ 8) rows of post-SwiGLU column oc_h = 8 (4 h + w) + l / 4 (the
                     // gran-8 gate / up interleave), for the tokens 8 i + 2 (l % 4) + {0, 1}. The per-element operations and their order are
                     // the regular epilogue's (amax over a token's columns is a max: order-free), so the output is bitwise unchanged
                     DG_STATIC_ASSERT(not kMXFP4DirectSwapEpi or kNumL1OutSFGroups == 1 and not kL1OutSwizzled and WG_L1_OUT_BLOCK_N == 64 and kMXFP4SwapMaxBucket == 32,
-                                     "MXFP4 direct swap epilogue: one act-SF group per warpgroup tile, linear staging, 32-token buckets");
+                                     "FP4 direct swap epilogue: one act-SF group per warpgroup tile, linear staging, 32-token buckets");
                     DG_STATIC_ASSERT(not kMXFP4DirectSwapEpi or SMEM_CD_SIZE / 2 >= SMEM_CD_L1_SIZE and SMEM_CD_SIZE / 2 + 2 * kMXFP4SwapMaxBucket * sizeof(float) <= SMEM_CD_SIZE,
-                                     "MXFP4 direct swap epilogue: the amax scratch lives in the upper half of the CD region");
+                                     "FP4 direct swap epilogue: the amax scratch lives in the upper half of the CD region");
                     constexpr uint32_t kChunks = kMXFP4SwapMaxBucket / 8;
                     const uint32_t num_chunks = (valid_m + 7u) / 8u;
                     auto clamp_gate = [](float& x) {
@@ -3894,11 +3993,6 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                     auto clamp_up = [](float& x) {
                         if constexpr (kActivationClamp != cute::numeric_limits<float>::infinity())
                             x = cute::min(cute::max(x, -kActivationClamp), kActivationClamp);
-                    };
-                    auto silu = [](float x) -> float {
-                        if constexpr (kFastMath)
-                            return sm90_fp8_fp4_mega_moe_silu_ftz_exp(x);
-                        return x * (1.0f / (1.0f + expf(-x)));
                     };
                     // across the warps (and, sharing one act-SF group, both warpgroups): one scratch float per token in the upper half of
                     // the CD region (the staging tile occupies the lower half; the other warpgroup is in this tile's mainloop or epilogue)
@@ -3942,7 +4036,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                                     float u = final_accum[h * (kMXFP4SwapMaxBucket / 2) + i * 4 + 2 + j];
                                     clamp_gate(g);
                                     clamp_up(u);
-                                    const float v = silu(g) * u;
+                                    const float v = sm90_fp8_fp4_swiglu<kFastMath, kActivationAlpha, kActivationUpBias>(g, u);
                                     amax = fmaxf(amax, fabsf(v));
                                     final_accum[h * (kMXFP4SwapMaxBucket / 2) + i * 4 + j] = v * w;
                                 }
@@ -3964,7 +4058,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                         if (i < num_chunks) {
                             const uint32_t t0 = i * 8 + col_idx * 2;
                             float2 sf_pair, sf_inv_pair;
-                            sm90_fp8_fp4_mega_moe_get_e4m3_sf_and_sf_inv<kMXFP4Weights>(make_float2(amax_scratch[t0], amax_scratch[t0 + 1]), sf_pair, sf_inv_pair);
+                            sm90_fp8_fp4_mega_moe_get_e4m3_sf_and_sf_inv<kFP4Weights>(make_float2(amax_scratch[t0], amax_scratch[t0 + 1]), sf_pair, sf_inv_pair);
                             #pragma unroll
                             for (uint32_t j = 0; j < 2; ++ j) {
                                 const uint32_t t = t0 + j;
@@ -4013,11 +4107,6 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                     if constexpr (kActivationClamp != cute::numeric_limits<float>::infinity())
                         x = cute::min(cute::max(x, -kActivationClamp), kActivationClamp);
                 };
-                auto silu = [](float x) -> float {
-                    if constexpr (kFastMath)
-                        return sm90_fp8_fp4_mega_moe_silu_ftz_exp(x);
-                    return x * (1.0f / (1.0f + expf(-x)));
-                };
 
                 // Rows at or beyond `valid_m` are computed like the others; nothing of theirs is observable (the staging and SF stores
                 // stay predicated on the row's validity). fmaxf/fabsf agree bit-for-bit with cute::max/abs for non-NaN values (amax
@@ -4044,11 +4133,11 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                     clamp_up(u_r1_c1);
 
                     const uint32_t g = p / kPairsPerSFGroup;
-                    swiglu_r0[p][0] = silu(g_r0_c0) * u_r0_c0;
-                    swiglu_r0[p][1] = silu(g_r0_c1) * u_r0_c1;
+                    swiglu_r0[p][0] = sm90_fp8_fp4_swiglu<kFastMath, kActivationAlpha, kActivationUpBias>(g_r0_c0, u_r0_c0);
+                    swiglu_r0[p][1] = sm90_fp8_fp4_swiglu<kFastMath, kActivationAlpha, kActivationUpBias>(g_r0_c1, u_r0_c1);
                     amax_r0[g] = fmaxf(amax_r0[g], fmaxf(fabsf(swiglu_r0[p][0]), fabsf(swiglu_r0[p][1])));
-                    swiglu_r1[p][0] = silu(g_r1_c0) * u_r1_c0;
-                    swiglu_r1[p][1] = silu(g_r1_c1) * u_r1_c1;
+                    swiglu_r1[p][0] = sm90_fp8_fp4_swiglu<kFastMath, kActivationAlpha, kActivationUpBias>(g_r1_c0, u_r1_c0);
+                    swiglu_r1[p][1] = sm90_fp8_fp4_swiglu<kFastMath, kActivationAlpha, kActivationUpBias>(g_r1_c1, u_r1_c1);
                     amax_r1[g] = fmaxf(amax_r1[g], fmaxf(fabsf(swiglu_r1[p][0]), fabsf(swiglu_r1[p][1])));
                 }
 
@@ -4102,7 +4191,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 // Compute SF and inverse SF for each row
                 float2 amax_pair = {amax_r0[g], amax_r1[g]};
                 float2 sf_pair, sf_inv_pair;
-                sm90_fp8_fp4_mega_moe_get_e4m3_sf_and_sf_inv<kMXFP4Weights>(amax_pair, sf_pair, sf_inv_pair);
+                sm90_fp8_fp4_mega_moe_get_e4m3_sf_and_sf_inv<kFP4Weights>(amax_pair, sf_pair, sf_inv_pair);
                 sf_r0[g] = sf_pair.x; sf_inv_r0[g] = sf_inv_pair.x;
                 sf_r1[g] = sf_pair.y; sf_inv_r1[g] = sf_inv_pair.y;
                 }
@@ -4194,7 +4283,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 __syncwarp();
                 if constexpr (kMXFP4SplitMDeferPublish) {
                     DG_STATIC_ASSERT(not kMXFP4SplitMDeferPublish or (not kSplitNSharesSF and (kL2ArrivalCounter or not kRingCoversFullPool)),
-                                     "deferred MXFP4 split-M publish: per-warpgroup counter arrivals");
+                                     "deferred FP4 split-M publish: per-warpgroup counter arrivals");
                     if constexpr (not kRingCoversFullPool) {
                         // the A slot's loads all landed before the mainloop ended: release it now (relaxed, as before)
                         if (warp_idx_in_wg == 0 and cute::elect_one_sync())
@@ -4300,10 +4389,10 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 };
 
                 if (mxfp4_direct_swap) {
-                    // MXFP4 swap tile: the tile's tokens are staged as bf16 rows [token][WG_BLOCK_N] straight from the swap accumulators
+                    // FP4 swap tile: the tile's tokens are staged as bf16 rows [token][WG_BLOCK_N] straight from the swap accumulators
                     // (weight row n = 64 h + 16 w + l / 4 (+ 8), token 8 i + 2 (l % 4) + {0, 1}), then every half-warp scatters whole rows
                     DG_STATIC_ASSERT(not kMXFP4DirectSwapEpi or WG_BLOCK_N == 128 and kNumL2CDPasses == 1 and kL2StageMode == 0 and kMXFP4SwapMaxBucket == 32,
-                                     "MXFP4 direct swap L2 epilogue: one full-width staging pass");
+                                     "FP4 direct swap L2 epilogue: one full-width staging pass");
                     constexpr uint32_t kChunks = kMXFP4SwapMaxBucket / 8;
                     constexpr uint32_t kRowsPerHalfWarp = kMXFP4SwapMaxBucket / 8;   // 8 half-warps per warpgroup
                     const uint32_t num_chunks = (valid_m + 7u) / 8u;
@@ -4580,9 +4669,9 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         // The outlining is a code-size heuristic: check new instances for CALL.ABS (cuobjdump -sass)
         // split-M: the register-A kMode 2 loop tips the full-pool instances over as well (STACK 992, final_accum in local memory)
         // decode modes 6 / 7 (the N48 bucket): NVVM outlined the tile callback even with the ring covering the pool (CALL.ABS x 37, STACK 1728)
-        constexpr bool kForceInlineMathTiles = kMXFP4Weights and (not kRingCoversFullPool or kMXFP4SplitM or kMXFP4DecodeMode >= 6);
+        constexpr bool kForceInlineMathTiles = kFP4Weights and (not kRingCoversFullPool or kMXFP4SplitM or kMXFP4DecodeMode >= 6);
 
-        // MXFP4 split-M: both expanded tiles start free (one free arrival per tile ahead of the first decode into it)
+        // FP4 split-M: both expanded tiles start free (one free arrival per tile ahead of the first decode into it)
         if constexpr (kMXFP4SplitM) {
             mxfp4_splitm_bar_arrive(kMXFP4SplitMFreeBarrierIdx + epilogue_wg_idx * 2 + 0);
             mxfp4_splitm_bar_arrive(kMXFP4SplitMFreeBarrierIdx + epilogue_wg_idx * 2 + 1);
@@ -4622,7 +4711,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         }
         // the last tile's deferred L1 release (nothing waits on this warpgroup any more)
         mxfp4_flush_pub();
-        // MXFP4 split-M: consume the peer's one free arrival per tile that no decode took (the initial ones, shifted to the end)
+        // FP4 split-M: consume the peer's one free arrival per tile that no decode took (the initial ones, shifted to the end)
         if constexpr (kMXFP4SplitM) {
             ptx::sync_aligned(kNumEpilogueThreads, kMXFP4SplitMFreeBarrierIdx + (epilogue_wg_idx ^ 1u) * 2 + 0);
             ptx::sync_aligned(kNumEpilogueThreads, kMXFP4SplitMFreeBarrierIdx + (epilogue_wg_idx ^ 1u) * 2 + 1);
@@ -4651,10 +4740,10 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         // warp's whole-row stage-0 buffer, the static form kNumTopk + 1 slices per warp in the two whole-row stages
         constexpr bool kCombineSlicedFits = kCombineSlicedForm == 2 ? (kNumTopk <= kNumCombineWarps)
                                                                     : (kNumTopk + 1 <= 2 * kNumCombineWarps);
-        // MXFP4 decode topology: the dynamic sliced form for every hidden (Pro 7168 too, whose rows the per-warp loop combined in chunks:
+        // FP4 decode topology: the dynamic sliced form for every hidden (Pro 7168 too, whose rows the per-warp loop combined in chunks:
         // one warp per token, Pro M8 9 us on SM 0 after the barrier while the other SMs idled) with 1 KiB slices (512 B when the
         // warp's stage-0 buffer cannot stage kNumTopk of those), and SM-major token ownership (see combine_token_of)
-        constexpr bool kCombineMXFP4 = kMXFP4Weights and kDecodeTopology;
+        constexpr bool kCombineMXFP4 = kFP4Weights and kDecodeTopology;
         constexpr uint32_t kMXFP4CombineSliceBytes = layout::get_sm90_mxfp4_combine_slice_bytes(
             kHidden, kNumTopk, kNumCombineWarps, kNumChunkBytes);
         constexpr uint32_t kCombineWorkListBytes =
@@ -4665,8 +4754,8 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
             ((kNumHiddenBytes % kMXFP4CombineSliceBytes == 0 and kNumTopk * kMXFP4CombineSliceBytes <= kNumChunkBytes) ? 2u : 0u) :
             ((kDecodeTopology and kNumChunks == 1 and kHidden % (kNumCombineWarps * 256) == 0 and kCombineSlicedFits and
               kCombineWorkListFits) ? kCombineSlicedForm : 0u);
-        DG_STATIC_ASSERT(not kCombineMXFP4 or kCombineSliced == 2, "MXFP4 SM-major token ownership needs the dynamic sliced combine");
-        // stripe j of (this SM, math warp w): FP8 SM-minor (a CTA owns kNumCombineWarps consecutive tokens per stripe); MXFP4 SM-major
+        DG_STATIC_ASSERT(not kCombineMXFP4 or kCombineSliced == 2, "FP4 SM-major token ownership needs the dynamic sliced combine");
+        // stripe j of (this SM, math warp w): FP8 SM-minor (a CTA owns kNumCombineWarps consecutive tokens per stripe); FP4 SM-major
         // (token = (j * kNumCombineWarps + w) * kNumSMs + sm), so a small batch lands one token per SM instead of all on SM 0. Every
         // token still has exactly one owner, and the per-token sum order is unchanged (bitwise)
         const auto combine_token_of = [&](const uint32_t& j, const uint32_t& w) {
@@ -4955,13 +5044,13 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
             const auto sl_load_buffer = [&](const uint32_t& s) { return math::advance_ptr<uint4>(combine_load_buffer[0], s * kSliceBytes); };
             const auto sl_store_buffer = combine_store_buffer;
             constexpr uint32_t kNumWLItems = kNumWLEntries * kNumSlices;   // (warp, stripe) x slice
-            // MXFP4: walk only the stripes this call's tokens reach, stripe-major (item = (stripe * warps + warp) * warps + slice), instead
+            // FP4: walk only the stripes this call's tokens reach, stripe-major (item = (stripe * warps + warp) * warps + slice), instead
             // of the capacity's kNumECTokenStripes: on a cap-8192 buffer the capacity walk is 14 x 64 contended shared-memory atomics
             // per CTA for a handful of tokens (Flash M8: combine 14.5 vs 1.5 us, notes §29). Items are independent (token, slice)
             // reductions, so the order does not change the output. FP8 keeps the capacity walk (default path unchanged)
             // SM-major ownership: this CTA's tokens are sm + kNumSMs * k for k = stripe * warps + warp, so its valid entries are exactly the
             // first ceil((num_tokens - sm) / kNumSMs) in item order (a CTA without tokens takes no item)
-            constexpr bool kWLBounded = kMXFP4Weights;
+            constexpr bool kWLBounded = kFP4Weights;
             const uint32_t num_wl_items = kCombineMXFP4 ?
                 (sm_idx < num_tokens ? math::ceil_div(num_tokens - sm_idx, kNumSMs) : 0u) * kNumSlices :
                 (kWLBounded ? math::ceil_div(num_tokens, kNumSMs * kNumCombineWarps) * (kNumCombineWarps * kNumCombineWarps) : kNumWLItems);

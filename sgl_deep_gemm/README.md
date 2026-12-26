@@ -31,9 +31,15 @@ To release a new set of wheels, please contact SGLang team and run the [release 
 
 For each major version release (0.X.Y -> 0.(X+1).0), a new branch should be created (release/v0.(X+1).0) for stability purpose.
 
-SM90 FP8/FP4 MegaMoE uses FP8 activations with FP8 or MXFP4 routed weights. SM90 has no native FP4 matrix multiplication; MXFP4 weights are software-decoded to FP8 operands for WGMMA.
+SM90 FP8/FP4 MegaMoE uses FP8 activations with FP8, MXFP4, or NVFP4 routed weights. SM90 has no native FP4 matrix multiplication; FP4 weights are software-decoded to FP8 operands for WGMMA.
 
 Create the buffer with `get_symm_buffer_for_sm90_mega_moe(..., use_fp8_fp4=True)`, then call `fp8_mega_moe` for FP8 weights or `fp8_mxfp4_mega_moe` for MXFP4 weights. The default FP8 path and buffer remain unchanged. See the docstrings in [`mega/sm90_fp8_fp4.py`](../deep_gemm/mega/sm90_fp8_fp4.py) and [`mega/mxfp4.py`](../deep_gemm/mega/mxfp4.py) for weight preparation, buffer lifetime, and API contracts.
+
+For NVFP4, create the buffer with `get_symm_buffer_for_sm90_mega_moe(..., use_fp8_fp4=True, l2_act_sf_gran_k=128)`. Prepare weights with `transform_weights_for_fp8_nvfp4_mega_moe_sm90` and run `fp8_nvfp4_mega_moe`. K16 E4M3 group scales and independent gate/up global scales remain distinct from MXFP4 scales. The decoder rounds `FP4 * group_scale / 8` to FP8 and restores `8 * global_scale` before activation/output, so additional rounding and small-scale underflow are possible. Weight codes stay packed; no persistent FP8 weight copy is required. See [`mega/nvfp4.py`](../deep_gemm/mega/nvfp4.py) for the load-time contract. The decoder is adapted from [DeepGEMM #454](https://github.com/deepseek-ai/DeepGEMM/pull/454).
+
+When loading prepacked tensors, call `validate_nvfp4_mega_moe_weights(l1, l2)` once before graph capture. Keep the validated tensors immutable.
+
+Split-M rescales its FP32 accumulator between K128 groups. Activation scale ratios and rescaled partial sums must fit FP32 in both projections. The final scale restoration cannot recover an overflow in this loop.
 
 For any incoming pull requests, it should be rebased upon `dev` branch. Any newly added or modified tests should be put under `sgl_deep_gemm/tests`
 

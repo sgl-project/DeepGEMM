@@ -833,12 +833,29 @@ void dg_sm90_mxfp4_mega_moe(
     int64_t rank, int64_t capacity, int64_t experts, int64_t topk,
     at::IntArrayRef recipe, const std::string& activation, std::optional<double> clamp,
     bool fast_math, int64_t ring, int64_t bound, int64_t lag, int64_t l2_gran, bool split_k) {
-    sm90_fp8_fp4_mega::sm90_fp8_mxfp4_mega_moe(
+    sm90_fp8_fp4_mega::sm90_fp8_fp4_quantized_mega_moe(
         y, std::make_tuple(l1, l1_sf, l1_secondary), std::make_tuple(l2, l2_sf, l2_secondary),
         stats, buffer, pointers.vec(), static_cast<int>(rank), static_cast<int>(capacity),
         static_cast<int>(experts), static_cast<int>(topk), to_tuple3(recipe),
         activation, to_optional_float(clamp), fast_math, static_cast<int>(ring),
         static_cast<int>(bound), static_cast<int>(lag), static_cast<int>(l2_gran), split_k);
+}
+
+void dg_sm90_nvfp4_mega_moe(
+    const Tensor& y, const Tensor& l1, const Tensor& l1_sf, const Tensor& l1_global,
+    const Tensor& l2, const Tensor& l2_sf, const Tensor& l2_global,
+    const OptTensor& stats, const Tensor& buffer, at::IntArrayRef pointers,
+    int64_t rank, int64_t capacity, int64_t experts, int64_t topk,
+    const std::string& activation, std::optional<double> clamp,
+    bool fast_math, int64_t ring, int64_t bound, int64_t lag, int64_t l2_gran,
+    double activation_alpha, double activation_up_bias) {
+    sm90_fp8_fp4_mega::sm90_fp8_fp4_quantized_mega_moe(
+        y, std::make_tuple(l1, l1_sf, l1_global), std::make_tuple(l2, l2_sf, l2_global),
+        stats, buffer, pointers.vec(), static_cast<int>(rank), static_cast<int>(capacity),
+        static_cast<int>(experts), static_cast<int>(topk), std::make_tuple(1, 1, 16),
+        activation, to_optional_float(clamp), fast_math, static_cast<int>(ring),
+        static_cast<int>(bound), static_cast<int>(lag), static_cast<int>(l2_gran), false, true,
+        static_cast<float>(activation_alpha), static_cast<float>(activation_up_bias));
 }
 
 #define DG_SM90_SYMM_BUFFER_ARGS "int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, bool use_fp8_dispatch, str activation"
@@ -1014,6 +1031,12 @@ TORCH_LIBRARY(deep_gemm, m) {
           "int rank, int capacity, int experts, int topk, int[] recipe, str activation, float? clamp, "
           "bool fast_math, int ring, int bound, int lag, int l2_gran, bool split_k) -> ()");
 
+    m.def("sm90_fp8_nvfp4_mega_moe(Tensor(a!) y, Tensor l1, Tensor l1_sf, Tensor l1_global, "
+          "Tensor l2, Tensor l2_sf, Tensor l2_global, Tensor(b!)? stats, Tensor(c!) buffer, int[] pointers, "
+          "int rank, int capacity, int experts, int topk, str activation, float? clamp, "
+          "bool fast_math, int ring, int bound, int lag, int l2_gran, "
+          "float activation_alpha=1.0, float activation_up_bias=0.0) -> ()");
+
     m.def("build_mxfp4_mega_moe_expert_mask(Tensor ids, Tensor(a!) mask) -> ()");
     m.def("expand_mxfp4_mega_moe_weight(Tensor packed, Tensor sf, Tensor(a!) output, Tensor? mask=None, int expert_offset=0) -> ()");
 
@@ -1036,6 +1059,7 @@ TORCH_LIBRARY_IMPL(deep_gemm, CUDA, m) {
     m.impl("slice_symm_buffer_for_sm90_fp8_fp4_mega_moe", &dg_slice_sm90_fp8_fp4_buffer);
     m.impl("sm90_fp8_fp4_mega_moe", &dg_sm90_fp8_fp4_mega_moe);
     m.impl("sm90_fp8_mxfp4_mega_moe", &dg_sm90_mxfp4_mega_moe);
+    m.impl("sm90_fp8_nvfp4_mega_moe", &dg_sm90_nvfp4_mega_moe);
     m.impl("expand_mxfp4_mega_moe_weight", &sm90_fp8_fp4_mega::expand_mxfp4_mega_moe_weight);
     m.impl("build_mxfp4_mega_moe_expert_mask", &sm90_fp8_fp4_mega::build_mxfp4_mega_moe_expert_mask);
     m.impl("is_localized", &dg_is_localized);
