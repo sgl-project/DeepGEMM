@@ -3,7 +3,7 @@ import torch
 import types
 import warnings
 from dataclasses import dataclass
-from typing import Tuple, Optional, Union
+from typing import List, Tuple, Optional, Union
 from ..utils.math import align
 
 # noinspection PyBroadException
@@ -84,8 +84,8 @@ class SymmBuffer:
                 '`powlu_3p5` requires routed FP8 x FP4 experts'
         assert activation != 'situ' or mma_type in ('fp8xfp4', 'fp8xfp8', 'nvfp4xnvfp4'), \
             '`situ` activation is supported only for `fp8xfp4`, `fp8xfp8` and `nvfp4xnvfp4` MegaMoE'
-        assert activation != 'relu2' or (mma_type in ('fp8xfp4', 'fp8xfp8') and num_shared_experts == 0), \
-            '`relu2` activation is supported only for `fp8xfp4` and `fp8xfp8` MegaMoE without shared experts'
+        assert activation != 'relu2' or (mma_type in ('fp8xfp4', 'fp8xfp8', 'nvfp4xnvfp4') and num_shared_experts == 0), \
+            '`relu2` activation is supported only for `fp8xfp4`, `fp8xfp8` and `nvfp4xnvfp4` MegaMoE without shared experts'
         _check_legacy_fp4_acts_env()
         self.group = group
         self.num_experts = num_experts
@@ -249,11 +249,45 @@ def _transpose_sf_for_utccp(sf: torch.Tensor) -> torch.Tensor:
     return result.squeeze(0) if squeeze_group_dim else result
 
 
+# Non-gated NVFP4 ReLU2: one epilogue warp holds 32 hidden units (TMEM lanes) of one 128-unit tile and quantizes them as two
+# 16-unit blocks per token. The epilogue packs FP4 bytes straight from its registers, so the W1 rows (and W1 SF rows) of every
+# group of 32 are permuted such that lane `L` computes natural unit `_relu2_lane_to_unit()[L]`. The one mechanism, 'B'
+# (`kRelu2ScaleMech == 2`), has lane `r + 8 * s` hold unit `4 * r + s`
+_RELU2_SCALE_MECHS = {'B': 2}
+
+
+def _relu2_lane_to_unit(mech: str) -> List[int]:
+    assert mech in _RELU2_SCALE_MECHS, f'`relu2_row_perm` must be one of {tuple(_RELU2_SCALE_MECHS)}, got {mech!r}'
+    lane_to_unit = [0] * 32
+    for r in range(8):
+        for s in range(4):
+            lane_to_unit[r + 8 * s] = 4 * r + s
+    return lane_to_unit
+
+
+def _relu2_permute_rows(t: torch.Tensor, mech: str) -> torch.Tensor:
+    # Permute dim 1 (rows: weights `[E, N, K / 2]` or SFs `[E, N, K / 64]`) within groups of 32: new row L <- old row lane_to_unit[L]
+    assert t.dim() in (2, 3)
+    squeeze_group_dim = t.dim() == 2
+    if squeeze_group_dim:
+        t = t.unsqueeze(0)
+    n = t.size(1)
+    assert n % 32 == 0
+    lane_to_unit = torch.tensor(_relu2_lane_to_unit(mech), dtype=torch.long, device=t.device)
+    index = (torch.arange(0, n, 32, device=t.device)[:, None] + lane_to_unit[None, :]).reshape(-1)
+    # Move bytes, not FP4 values: packed FP4 dtypes do not all support indexing
+    raw = t.view(torch.uint8) if t.element_size() == 1 and t.dtype != torch.uint8 else t
+    result = torch.empty_like(t)
+    (result.view(torch.uint8) if raw is not t else result).copy_(raw.index_select(1, index))
+    return result.squeeze(0) if squeeze_group_dim else result
+
+
 def transform_weights_for_mega_moe(
     l1_weights: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
     l2_weights: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
     activation: str = 'swiglu',
-    mma_type: str = 'fp8xfp4'
+    mma_type: str = 'fp8xfp4',
+    relu2_row_perm: Optional[str] = None
 ) -> Tuple[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
            Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]]:
     assert activation in _MEGA_MOE_ACTIVATIONS, f'Unsupported activation `{activation}`'
@@ -263,9 +297,20 @@ def transform_weights_for_mega_moe(
     assert activation != 'situ' or (
         isinstance(l1_weights, tuple) and isinstance(l2_weights, tuple)
     ), '`situ` activation needs quantized (weight, sf) MegaMoE weights'
+    assert relu2_row_perm is None or (activation == 'relu2' and mma_type == 'nvfp4xnvfp4'), \
+        '`relu2_row_perm` applies only to `relu2` with `nvfp4xnvfp4`'
+    if activation == 'relu2' and mma_type == 'nvfp4xnvfp4':
+        assert isinstance(l1_weights, tuple) and isinstance(l2_weights, tuple), \
+            '`relu2` activation needs quantized (weight, sf) MegaMoE weights'
+        assert relu2_row_perm in _RELU2_SCALE_MECHS, \
+            f'NVFP4 `relu2` needs `relu2_row_perm` in {tuple(_RELU2_SCALE_MECHS)} matching the kernel call\'s `relu2_scale_mech`'
+        # L1: permute weight and SF rows in groups of 32, then transpose SF for UTCCP; L2 only transposes its SF
+        return ((_relu2_permute_rows(l1_weights[0], relu2_row_perm),
+                 _transpose_sf_for_utccp(_relu2_permute_rows(l1_weights[1], relu2_row_perm))),
+                (l2_weights[0], _transpose_sf_for_utccp(l2_weights[1])))
     if activation == 'relu2':
         assert isinstance(l1_weights, tuple) and isinstance(l2_weights, tuple) and mma_type in ('fp8xfp4', 'fp8xfp8'), \
-            '`relu2` activation needs quantized (weight, sf) `fp8xfp4` or `fp8xfp8` MegaMoE weights'
+            '`relu2` activation needs quantized (weight, sf) `fp8xfp4`, `fp8xfp8` or `nvfp4xnvfp4` MegaMoE weights'
         return ((l1_weights[0], _transpose_sf_for_utccp(l1_weights[1])),
                 (l2_weights[0], _transpose_sf_for_utccp(l2_weights[1])))
     if isinstance(l1_weights, tuple):
@@ -383,7 +428,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      broadcast_y: bool = False,
                      rms_weights: Optional[torch.Tensor] = None,
                      rms_eps: Optional[float] = None,
-                     combine_epilogue: Optional[MegaMoECombineEpilogue] = None):
+                     combine_epilogue: Optional[MegaMoECombineEpilogue] = None,
+                     relu2_scale_mech: Optional[str] = None):
     """Launch MegaMoE with the buffer's activation and activation-specific math by default.
 
     2D FP32 post-norm gains fuse before transport, with RMS computed from pre-gain values.
@@ -419,6 +465,13 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     _validate_global_num_tokens(global_num_tokens, sym_buffer.group.size(), sym_buffer.num_max_tokens_per_rank)
     if activation == 'relu2' and weight_layout != 'gate_up_block8':
         raise ValueError('ReLU2 requires gate_up_block8 weight layout')
+    # Non-gated NVFP4 quantizes the L1 output to FP4; `relu2_scale_mech` ('B') must equal the `relu2_row_perm` the weights
+    # were transformed with. Every other combination takes no mechanism
+    is_relu2_nvfp4 = activation == 'relu2' and sym_buffer.mma_type == 'nvfp4xnvfp4'
+    if is_relu2_nvfp4 != (relu2_scale_mech is not None):
+        raise ValueError("`relu2_scale_mech` ('B') is required for, and only for, `relu2` with `nvfp4xnvfp4`")
+    if relu2_scale_mech is not None and relu2_scale_mech not in _RELU2_SCALE_MECHS:
+        raise ValueError(f'`relu2_scale_mech` must be one of {tuple(_RELU2_SCALE_MECHS)}; got {relu2_scale_mech!r}')
     if weight_layout == 'row_shuffled' and sym_buffer.mma_type != 'nvfp4xnvfp4':
         raise ValueError('Row-shuffled (TRT-LLM) weights require NVFP4 MMA')
     if weight_layout in ('gate_up_interleaved', 'up_gate_block16') and sym_buffer.mma_type not in ('nvfp4xnvfp4', 'fp8xfp8'):
@@ -486,7 +539,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         post_expert_norm_eps, post_expert_norm_weight_first,
         weight_layout, global_num_tokens, broadcast_y,
         rms_weights, rms_eps, rms_weight_offset,
-        residual, extra_residual, residual_out, y_sf
+        residual, extra_residual, residual_out, y_sf,
+        _RELU2_SCALE_MECHS.get(relu2_scale_mech, 0)
     )
 
 def nvfp4_mega_moe(y: torch.Tensor,
@@ -511,7 +565,8 @@ def nvfp4_mega_moe(y: torch.Tensor,
                    post_expert_norm_weight_first: bool = False,
                    rms_weights: Optional[torch.Tensor] = None,
                    rms_eps: Optional[float] = None,
-                   combine_epilogue: Optional[MegaMoECombineEpilogue] = None):
+                   combine_epilogue: Optional[MegaMoECombineEpilogue] = None,
+                   relu2_scale_mech: Optional[str] = None):
     fp8_fp4_mega_moe(
         y, l1_weights, l2_weights, sym_buffer,
         shared_l1_weights, shared_l2_weights,
@@ -526,7 +581,8 @@ def nvfp4_mega_moe(y: torch.Tensor,
         post_expert_norm_weight_first=post_expert_norm_weight_first,
         weight_layout=weight_layout, global_num_tokens=global_num_tokens,
         rms_weights=rms_weights, rms_eps=rms_eps,
-        combine_epilogue=combine_epilogue
+        combine_epilogue=combine_epilogue,
+        relu2_scale_mech=relu2_scale_mech
     )
 
 

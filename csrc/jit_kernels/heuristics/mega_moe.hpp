@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <format>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -127,6 +128,8 @@ struct MegaMoEArchPolicy {
     int store_block_m_l1, store_block_m_l2;
     bool use_simt_pull;
     int smem_capacity;
+    // Upper bound on the pipeline stages (the default leaves the smem capacity to decide)
+    int max_num_stages = std::numeric_limits<int>::max();
 };
 
 struct MegaMoETileParams {
@@ -171,9 +174,23 @@ static MegaMoEArchPolicy get_mega_moe_arch_policy(
             // Smaller store tiles recover pipeline stages without a `DG_MEGA_MOE_TILES` override:
             // K=96 BM=192 -> 32/8 (6 stages), NVFP4 BM=240 -> 24/8, MXFP8FP4 BM=64 -> 8/8,
             // and non-gated MXFP8FP4 BM=192 with wide pulls (>= 6 KiB) -> 32/16 (6 stages at H=8192).
+            // Non-gated NVFP4 splits the smem between stages and the L2 (BF16 combine) store tile: time is flat in the stage
+            // count once the ring holds one L1 K sweep (6 stages at hidden 1536), and what moves it is the L2 store tile.
+            //  - BM=16, or BM=64 with at most 16 expected tokens per expert: 6 stages; BM=64 also takes an 8-row L2 tile
+            //  - BM=192: a 16-row L2 store tile (the 8-row tile costs 3.5%) pays for the sixth stage, so 5 stages
             int eff_store_l1 = tile.store_block_m_l1, eff_store_l2 = tile.store_block_m_l2;
+            int max_num_stages = std::numeric_limits<int>::max();
+            const bool is_non_gated_nvfp4 = cfg.mma_kind == MmaKind::NVFP4 and not cfg.is_gated;
+            const int64_t num_total_tokens = cfg.global_num_tokens.value_or(static_cast<int64_t>(cfg.num_tokens) * cfg.num_ranks);
+            const bool few_tokens_per_expert = num_total_tokens * cfg.num_topk <= int64_t{16} * cfg.num_experts;
             if (not tile.has_tile_override) {
-                if (use_k96 and tile.block_m == 192) {
+                if (is_non_gated_nvfp4 and tile.block_m <= 16) {
+                    max_num_stages = 6;
+                } else if (is_non_gated_nvfp4 and tile.block_m == 64 and few_tokens_per_expert) {
+                    eff_store_l2 = 8, max_num_stages = 6;
+                } else if (is_non_gated_nvfp4 and tile.block_m == 192) {
+                    eff_store_l2 = 16, max_num_stages = 5;
+                } else if (use_k96 and tile.block_m == 192) {
                     eff_store_l1 = 32, eff_store_l2 = 8;
                 } else if (cfg.mma_kind == MmaKind::NVFP4 and tile.block_m == 240) {
                     eff_store_l1 = 24, eff_store_l2 = 8;
@@ -196,7 +213,7 @@ static MegaMoEArchPolicy get_mega_moe_arch_policy(
                 (cfg.mma_kind == MmaKind::MXFP8FP4 and tile.block_m <= 64 and can_mxfp8fp4_simt_pull);
             return {use_k96 ? MegaMoEMainloop::SM103UltraK96 : MegaMoEMainloop::Default,
                     eff_store_l1, eff_store_l2,
-                    simt_pull(default_simt_pull), SM100ArchSpec::smem_capacity};
+                    simt_pull(default_simt_pull), SM100ArchSpec::smem_capacity, max_num_stages};
         }
         case SM10xArch::SM100:
             return {MegaMoEMainloop::Default, tile.store_block_m_l1, tile.store_block_m_l2,
@@ -406,7 +423,8 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const MmaKind& mma_kind,
     const bool& use_packed_fp4_k64 = false, const bool& use_simt_pull = false,
     const int& num_pull_tokens = 1, int* capped_pull_tokens = nullptr,
-    const int& min_stages = 2, const bool& is_gated = true) {
+    const int& min_stages = 2, const bool& is_gated = true,
+    const int& max_num_stages = std::numeric_limits<int>::max()) {
     constexpr int kSmemAlignment = 1024;
     constexpr int kNumEpilogueStages = 2;
     constexpr int kNumTMAStoreStages = 2;
@@ -486,7 +504,7 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const int smem_fixed = smem_dispatch_size + smem_non_dispatch_fixed;
 
     // Select maximum number of stages
-    const int num_stages = (smem_capacity - smem_fixed) / smem_size_per_stage;
+    const int num_stages = std::min((smem_capacity - smem_fixed) / smem_size_per_stage, max_num_stages);
     DG_HOST_ASSERT(num_stages >= 2);
 
     return {num_stages, smem_fixed + num_stages * smem_size_per_stage};
@@ -573,7 +591,7 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         sf_block_m, sf_block_n, gran_k,
         num_dispatch_threads / 32, num_epilogue_threads / 32,
         mma_kind, uses_packed_fp4_weights(policy.mainloop), policy.use_simt_pull,
-        num_pull_tokens, &num_pull_tokens, min_stages, is_gated);
+        num_pull_tokens, &num_pull_tokens, min_stages, is_gated, policy.max_num_stages);
 
     // Fall back to `Default` if the pipeline has too few stages for the selected mainloop (e.g. `DG_MEGA_MOE_TILES`
     // with large store tiles on SM103 K=96, which groups 3 stages at a time)
