@@ -87,6 +87,9 @@ struct MegaMoEConfig {
     bool allow_atomic_peers;
     bool use_in_kernel_combine;
 
+    // An expert's rows spread evenly over its M blocks, and a block's rows evenly over the epilogue warpgroups
+    bool balance_expert_blocks;
+
     friend std::ostream& operator << (std::ostream& os, const MegaMoEConfig& config) {
         os << "MegaMoEConfig("
            << "block_m=" << config.block_m << ", block_n=" << config.block_n << ", block_k=" << config.block_k
@@ -108,7 +111,8 @@ struct MegaMoEConfig {
            << ", use_async_l2_release=" << config.use_async_l2_release
            << ", dispatch_mode=" << to_dispatch_mode_name(config.dispatch_mode)
            << ", allow_atomic_peers=" << config.allow_atomic_peers
-           << ", use_in_kernel_combine=" << config.use_in_kernel_combine << ")";
+           << ", use_in_kernel_combine=" << config.use_in_kernel_combine
+           << ", balance_expert_blocks=" << config.balance_expert_blocks << ")";
         return os;
     }
 };
@@ -384,6 +388,13 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
             num_tokens <= layout::kMaxExtendedDispatchTokens and block_m == 128 and
             num_covered_tokens <= 96 and get_sm10x_arch() == SM10xArch::SM107)
             block_m = 96;
+        // SM103 FP8 x FP4: once an expert needs several M blocks, 240-row tiles measured faster than the smallest
+        // covering tile (128 or 192 rows) at uniform and skewed routing, short and power-capped runs
+        // (EP2/EP4/EP8 on B300, 2048-8192 tokens per rank: up to 9% faster). A short last block is cheap, and
+        // `balance_expert_blocks` below removes the full-block penalty.
+        // NOTES: keyed on the covered tokens, not `num_blocks`, to keep the few-experts split above
+        if (mma_kind == MmaKind::MXFP8FP4 and get_sm10x_arch() == SM10xArch::SM103 and num_covered_tokens > 240)
+            block_m = 240;
         // NVFP4: 192-row tiles measured faster than 240-row tiles at uniform and skewed routing,
         // including loads where they need more M blocks
         if (mma_kind == MmaKind::NVFP4)
@@ -669,6 +680,13 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         (num_tokens * num_topk <= num_dispatch_threads) ? MegaMoEDispatchMode::SingleRound :
                                                           MegaMoEDispatchMode::MultiRound;
 
+    // SM103 FP8 x FP4 prefill tiles: a short last M block still reloads every weight tile, so its rows are nearly free,
+    // while a full block is bound by its own MMA and epilogue. Keep the block count and spread the rows evenly
+    // NOTES: general dispatch only, the low-latency pulls place rows on their own
+    const bool balance_expert_blocks = mma_kind == MmaKind::MXFP8FP4 and sm10x_arch == SM10xArch::SM103 and
+        block_m >= 192 and block_m <= 240 and dispatch_mode == MegaMoEDispatchMode::General and
+        deep_jit::get_env<int>("DG_MEGA_MOE_BALANCE_BLOCKS", 1) != 0;
+
     const auto config = MegaMoEConfig {
         block_m, block_n, block_k,
         load_block_m, load_block_n, store_block_m_l1, store_block_m_l2,
@@ -679,16 +697,17 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads,
         num_bytes_per_pull, num_pull_tokens,
         policy.mainloop, policy.use_simt_pull, use_l1_lead,
-        use_async_l2_release, dispatch_mode, allow_atomic_peers, use_in_kernel_combine
+        use_async_l2_release, dispatch_mode, allow_atomic_peers, use_in_kernel_combine,
+        balance_expert_blocks
     };
 
     // Print configs for the first time
     if (deep_jit::get_env<int>("DG_PRINT_CONFIGS")) {
         const auto key = std::format(
-            "MegaMoEConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, global_num_tokens={}, num_topk={}, mma_kind={}, fp4_weights={}, gran_k={}, is_gated={}, use_fp8_combine={}, mainloop={}, use_simt_pull={})",
+            "MegaMoEConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, global_num_tokens={}, num_topk={}, mma_kind={}, fp4_weights={}, gran_k={}, is_gated={}, use_fp8_combine={}, balance_expert_blocks={}, mainloop={}, use_simt_pull={})",
             num_ranks, num_experts, hidden, intermediate_hidden, num_max_tokens_per_rank, num_tokens,
             global_num_tokens.value_or(-1), num_topk, static_cast<int>(mma_kind), fp4_weights, gran_k,
-            is_gated, use_fp8_combine,
+            is_gated, use_fp8_combine, config.balance_expert_blocks,
             to_mainloop_name(config.mainloop), config.use_simt_pull);
         static std::unordered_set<std::string> printed;
         if (printed.count(key) == 0) {

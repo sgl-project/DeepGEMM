@@ -260,6 +260,9 @@ template <
     // Support atomic replies independently of this rank's receive protocol.
     bool kAllowAtomicPeers = false,
     bool kUseInKernelCombine = false,
+    // Spread an expert's rows evenly over its M blocks and a block's rows evenly over the epilogue warpgroups
+    // (`get_mega_moe_config`)
+    bool kBalanceExpertBlocks = false,
     // 2-parity workspace metadata eliminates the trailing cross-rank nvlink_barrier
     bool kDropTrailingBarrier = (kNumRanks > 1) and (not kBroadcastY),
     bool kHasShared = (kNumSharedExperts > 0),
@@ -438,6 +441,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                kCanDirectLeading   ? MegaMoEPullMode::DirectLeading :
                                                      MegaMoEPullMode::Shared;
     constexpr uint32_t kLeadExperts = kCanDirectLeading ? kCandLeadExperts : 0u;
+    DG_STATIC_ASSERT(not kBalanceExpertBlocks or kPullMode == MegaMoEPullMode::Shared,
+                     "Balanced M blocks need the shared row loop");
     constexpr uint32_t kGroups = (kPullMode == MegaMoEPullMode::DirectLeading) ? kCandLeadGroups :
                                  (kPullMode == MegaMoEPullMode::Shared) ? 1u : (kNumPullGroups / kNumExpertsPerRank);
     // FC1 prefetch on packed-weight low-latency tiles.
@@ -964,7 +969,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         /*kEnableLPTSwizzle=*/not kUseLowLatencyPath and not kHasShared and not kUseL1Lead,
         /*kL1Lead=*/kUseL1Lead,
         /*kUseLowLatencyPath=*/kUseLowLatencyPath,
-        /*kArrivalsPerRank=*/1>(
+        /*kArrivalsPerRank=*/1,
+        /*kBalanceExpertBlocks=*/kBalanceExpertBlocks>(
             workspace,
             shared_storage.task_info_full_barriers,
             shared_storage.task_info_empty_barriers,
@@ -1543,6 +1549,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         uint32_t stored_rank_count[kNumRanksPerLane] = {};
         uint32_t expert_start_idx = 0, expert_end_idx = 0;
         uint32_t expert_pool_block_offset = 0;
+        uint32_t stepped_num_expert_tokens = 0, expert_block_step = BLOCK_M;
 
         // Rejoin the shared row loop only if the first tile of every
         // leading expert fits in the first ring wave. Otherwise a group
@@ -1779,13 +1786,30 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             DG_STATIC_ASSERT(kNumChunks * kNumBytesPerPull == kNumHiddenTokenBytes, "kNumBytesPerPull must divide the token bytes");
             uint32_t token_idx_in_block = 0, pool_token_idx = 0, pool_block_idx = 0, num_l1_full_arrivals = 0;
             const auto locate_row = [&]() {
-                token_idx_in_block = token_idx_in_expert % BLOCK_M;
-                pool_token_idx = expert_pool_block_offset * BLOCK_M + token_idx_in_expert;
-                pool_block_idx = pool_token_idx / BLOCK_M;
-                // A block's last token also accounts for its padding rows
-                const bool last = direct ? token_idx_in_expert + 1 == scheduler.get_num_tokens(current_expert_idx) :
-                                           token_idx + 1 == expert_end_idx;
-                num_l1_full_arrivals = last ? BLOCK_M - token_idx_in_block : 1u;
+                if constexpr (kBalanceExpertBlocks) {
+                    // Blocks of one expert hold `expert_block_step` rows each (see `get_expert_block_step`),
+                    // recomputed only when the expert changes; full-size steps keep the constant divisions
+                    if (expert_end_idx - expert_start_idx != stepped_num_expert_tokens) {
+                        stepped_num_expert_tokens = expert_end_idx - expert_start_idx;
+                        expert_block_step = sched::get_expert_block_step<BLOCK_M>(stepped_num_expert_tokens);
+                    }
+                    const bool is_full_step = expert_block_step == BLOCK_M;
+                    token_idx_in_block = is_full_step ? token_idx_in_expert % BLOCK_M : token_idx_in_expert % expert_block_step;
+                    pool_block_idx = expert_pool_block_offset +
+                        (is_full_step ? token_idx_in_expert / BLOCK_M : token_idx_in_expert / expert_block_step);
+                    pool_token_idx = pool_block_idx * BLOCK_M + token_idx_in_block;
+                    // A block's last token also accounts for its padding rows
+                    const bool last = token_idx + 1 == expert_end_idx or token_idx_in_block + 1 == expert_block_step;
+                    num_l1_full_arrivals = last ? BLOCK_M - token_idx_in_block : 1u;
+                } else {
+                    token_idx_in_block = token_idx_in_expert % BLOCK_M;
+                    pool_token_idx = expert_pool_block_offset * BLOCK_M + token_idx_in_expert;
+                    pool_block_idx = pool_token_idx / BLOCK_M;
+                    // A block's last token also accounts for its padding rows
+                    const bool last = direct ? token_idx_in_expert + 1 == scheduler.get_num_tokens(current_expert_idx) :
+                                               token_idx + 1 == expert_end_idx;
+                    num_l1_full_arrivals = last ? BLOCK_M - token_idx_in_block : 1u;
+                }
             };
             if (not direct)
                 locate_row();
@@ -3014,8 +3038,21 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             // Compute offsets
             // NOTES: use shuffle here to let NVCC know warp divergence won't happen
             const uint32_t valid_m = ptx::exchange(task_info.valid_m, 0);
-            const uint32_t wg_start_m = epilogue_wg_idx * WG_BLOCK_M;
-            const uint32_t num_valid_wg_rows = valid_m <= wg_start_m ? 0u : cute::min(valid_m - wg_start_m, WG_BLOCK_M);
+            // Balanced blocks split the valid rows evenly between the two warpgroups (in whole store blocks),
+            // not at `WG_BLOCK_M`
+            DG_STATIC_ASSERT(STORE_BLOCK_M_L1 % STORE_BLOCK_M_L2 == 0, "Invalid store blocks");
+            uint32_t wg_split_m = WG_BLOCK_M;
+            if constexpr (kBalanceExpertBlocks and kNumEpilogueWarpgroups == 2)
+                wg_split_m = cute::min(WG_BLOCK_M, math::align(math::ceil_div(valid_m, 2u), STORE_BLOCK_M_L1));
+            const uint32_t wg_start_m = epilogue_wg_idx * wg_split_m;
+            const uint32_t num_valid_wg_rows = valid_m <= wg_start_m ? 0u : cute::min(valid_m - wg_start_m, wg_split_m);
+            // Row offset of this warpgroup inside the block; the fixed split keeps the constant product
+            const auto get_wg_row_base = [&]() -> uint32_t {
+                if constexpr (kBalanceExpertBlocks)
+                    return wg_start_m;
+                else
+                    return epilogue_wg_idx * WG_BLOCK_M;
+            };
             const uint32_t pool_block_idx = task_info.pool_block_idx;
             const uint32_t ring_block_idx = get_ring_block_idx(pool_block_idx);
             const uint32_t block_idx = task_info.is_shared() ? pool_block_idx : ring_block_idx;
@@ -3035,7 +3072,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 #pragma unroll
                 for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
                     auto& values = raw_values[s % kNumBuffers][i];
-                    const uint32_t tmem_addr = tmem_base + accum_stage_idx * UMMA_N + epilogue_wg_idx * WG_BLOCK_M + (s * kNumAtomsPerStore + i) * ATOM_M;
+                    const uint32_t tmem_addr = tmem_base + accum_stage_idx * UMMA_N + get_wg_row_base() + (s * kNumAtomsPerStore + i) * ATOM_M;
                     cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr,
                                                            values[0], values[1], values[2], values[3]);
                     cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr | 0x00100000,
@@ -3120,7 +3157,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 for (uint32_t w = 0; w < kNumRowSlices; ++ w) {
                     prefetched_weights[w] = 1.0f, prefetched_x_scales[w] = 1.0f;
                     if (w * 32 + lane_idx < num_valid_wg_rows) {
-                        const uint32_t row = epilogue_wg_idx * WG_BLOCK_M + w * 32 + lane_idx;
+                        const uint32_t row = get_wg_row_base() + w * 32 + lane_idx;
                         if (not kWithPostExpertNorm and not task_info.is_shared())
                             prefetched_weights[w] = *buffer.l1_topk_weights_buffer.get_data_buffer(ring_m_idx + row)
                                 .template get_base_ptr<float>();
@@ -3432,7 +3469,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 task_info.is_shared() ? kNumSharedSFTokens : kNumSFRingTokens) * sizeof(uint32_t);
                             const auto sf_base_ptr = task_info.is_shared() ?
                                 buffer.shared_l2_sf_buffer.get_base_ptr<uint8_t>() : buffer.l2_sf_buffer.get_base_ptr<uint8_t>();
-                            const uint32_t token_base_idx = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M_L1 + i * ATOM_M;
+                            const uint32_t token_base_idx = get_wg_row_base() + s * STORE_BLOCK_M_L1 + i * ATOM_M;
                             __builtin_assume(token_base_idx < BLOCK_M);
                             const auto sf_token_idx = block_idx * SF_BLOCK_M
                                 + transform_sf_token_idx(token_base_idx) + (lane_idx * 2) * 4;
@@ -3453,7 +3490,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             const uint64_t mn_stride_u32 = task_info.is_shared() ? kNumSharedSFTokens : kNumSFRingTokens;
                             auto* sf_u32_ptr = task_info.is_shared() ?
                                 buffer.shared_l2_sf_buffer.get_base_ptr<uint32_t>() : buffer.l2_sf_buffer.get_base_ptr<uint32_t>();
-                            const uint32_t row_base = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M_L1;
+                            const uint32_t row_base = get_wg_row_base() + s * STORE_BLOCK_M_L1;
                             #pragma unroll
                             for (uint32_t r = lane_idx; r < STORE_BLOCK_M_L1; r += 32u) {
                                 const uint32_t sf_token_idx = block_idx * SF_BLOCK_M + transform_sf_token_idx(row_base + r);
@@ -3471,7 +3508,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             tensor_map_l1_output_ptr,
                             shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx],
                             out_n_idx,
-                            m_idx + epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M_L1);
+                            m_idx + get_wg_row_base() + s * STORE_BLOCK_M_L1);
                         cute::tma_store_arrive();
                     }
                     __syncwarp();
@@ -3543,7 +3580,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 const auto load_src_metadata = [&](const uint32_t& s, layout::TokenSrcMetadata (&metadata)[kNumAtomsPerStore]) {
                     #pragma unroll
                     for (uint32_t j = 0; j < kNumAtomsPerStore; ++ j) {
-                        const uint32_t m_idx_in_block = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M_L2 + j * ATOM_M + warp_idx_in_wg * 2 + lane_idx / 16;
+                        const uint32_t m_idx_in_block = get_wg_row_base() + s * STORE_BLOCK_M_L2 + j * ATOM_M + warp_idx_in_wg * 2 + lane_idx / 16;
                         if (m_idx_in_block < valid_m)
                             metadata[j] = task_info.is_shared() ?
                                 layout::TokenSrcMetadata(sym_buffer.rank_idx, pool_m_idx + m_idx_in_block, kNumTopk) :
@@ -3625,7 +3662,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     #pragma unroll
                     for (uint32_t j = 0; j < kNumAtomsPerStore; ++ j) {
                         const uint32_t row_in_store = j * ATOM_M + warp_idx_in_wg * 2 + lane_idx / 16;
-                        const uint32_t m_idx_in_block = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M_L2 + row_in_store;
+                        const uint32_t m_idx_in_block = get_wg_row_base() + s * STORE_BLOCK_M_L2 + row_in_store;
 
                         // Skip padding rows beyond the actual token count for this expert
                         if (m_idx_in_block >= valid_m)
