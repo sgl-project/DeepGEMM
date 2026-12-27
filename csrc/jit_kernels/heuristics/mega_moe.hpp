@@ -332,7 +332,8 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
     const int& num_tokens,
     const MmaKind& mma_kind,
     const std::optional<int64_t>& global_num_tokens,
-    const bool& allow_large_block_m = false) {
+    const bool& allow_large_block_m = false,
+    const bool& allow_small_decode_block_m = false) {
     // Experts receive tokens from every rank, so an idle or lightly loaded rank still computes remote load.
     // Without a caller hint, assume all ranks match the local count.
     DG_HOST_ASSERT(not global_num_tokens.has_value() or
@@ -355,11 +356,12 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
     // Start with 64 rows for decode to avoid splitting hot experts over
     // several M blocks. At most two expected tokens use 16 rows.
     int block_m = num_expected_tokens <= 2 ? 16 : 64;
-    // FP8 x FP4 decode benefits from smaller activation tiles. Allow
-    // extra rows for routing skew before an expert needs a second weight load.
-    // Use the same choice for shared scale layout queries.
+    // FP8 x FP4 decode benefits from smaller activation tiles without shared
+    // experts (or on SM107). Keep 64-row tiles for SM100/SM103 shared-expert
+    // launches and shared scale layout queries.
     if (mma_kind == MmaKind::MXFP8FP4 and num_ranks > 1 and num_ranks <= layout::kMaxSentinelRanks and num_topk <= 16 and
-        num_tokens <= layout::kMaxFastDispatchTokens and num_expected_tokens > 2 and num_expected_tokens <= 16)
+        num_tokens <= layout::kMaxFastDispatchTokens and num_expected_tokens > 2 and num_expected_tokens <= 16 and
+        (allow_small_decode_block_m or get_sm10x_arch() == SM10xArch::SM107))
         block_m = num_expected_tokens <= 4 ? 16 : 32;
     if (num_expected_tokens > 24) {
         int num_blocks = static_cast<int>(std::ceil(num_covered_tokens / 240));
@@ -532,9 +534,10 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
     // Block config: SM103 240-row and SM107 256-row NVFP4 tiles only with intermediates of 4096 or more (narrower ones
     // measured flat or slower on SM107), and without shared experts
     const bool allow_large_block_m = intermediate_hidden >= 4096 and not has_shared;
+    const bool allow_small_decode_block_m = not has_shared;
     auto [cluster_size, block_m, store_block_m_l1, store_block_m_l2, block_k, num_epilogue_threads] =
         get_block_config_for_mega_moe(num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_tokens,
-                                      mma_kind, global_num_tokens, allow_large_block_m);
+                                      mma_kind, global_num_tokens, allow_large_block_m, allow_small_decode_block_m);
     DG_HOST_ASSERT(num_ring_tokens % block_m == 0);
     const int block_n = 128;
     const int load_block_m = block_m / 2;
