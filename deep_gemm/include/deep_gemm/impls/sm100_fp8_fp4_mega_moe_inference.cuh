@@ -171,6 +171,189 @@ CUTLASS_HOST_DEVICE constexpr MegaMoEMainloopPlan make_mega_moe_mainloop_plan() 
     return plan;
 }
 
+// Cohesive compile-time policy for sentinel combine, tail-SM dispatch, and decode optimizations.
+// Derived solely from structural geometry and workspace invariants (no model-fingerprinted constants).
+struct MegaMoEDecodePlan {
+    bool can_use_sentinel;
+    bool inline_routes;
+    bool use_sentinel;
+    bool compact_histogram;
+    bool group_peers;
+    bool split_sender;
+    uint32_t send_sms;
+    bool decode;
+    bool sender_first;
+    uint32_t num_pull_sms;
+
+    bool split_pull;
+    bool early_pull;
+    uint32_t warps_per_pull;
+    bool wide_pull;
+    uint32_t num_pull_groups;
+    uint32_t pull_span;
+    bool expert_pull;
+    uint32_t groups_per_expert;
+
+    uint32_t lead_experts;
+    uint32_t lead_groups;
+    bool lead_pull;
+    bool two_rows;
+    uint32_t direct_rows;
+    uint32_t direct_slots;
+    uint32_t reserved;
+
+    uint32_t clean_ctas;
+    bool share_combine;
+    uint32_t helper_ctas;
+
+    bool prefetch_fc1;
+    bool prefetch_pair;
+    bool prefetch_ahead;
+    bool stage_both_scales;
+};
+
+template <
+    uint32_t kHidden, uint32_t kNumHiddenTokenBytes, uint32_t kNumExperts, uint32_t kNumTopk,
+    uint32_t BLOCK_M, uint32_t BLOCK_K, uint32_t L1_SHAPE_K,
+    uint32_t kNumRingTokens, uint32_t kNumDispatchThreads,
+    uint32_t kNumSMs, uint32_t kNumRanks, uint32_t kGranK,
+    bool kEligibleForSentinel, bool kUseSimtPull, bool kPackedFP4Weights,
+    bool kUseShuffledWeights, bool kUseInterleavedWeights,
+    int kFastDispatchMode, bool kUseInKernelCombine, bool kDropTrailingBarrier,
+    bool kHasDualScaleTmem
+>
+CUTLASS_HOST_DEVICE constexpr MegaMoEDecodePlan make_mega_moe_decode_plan() {
+    constexpr uint32_t kNumDispatchWarps = kNumDispatchThreads / 32u;
+    constexpr uint32_t kNumExpertsPerRank = kNumExperts / kNumRanks;
+    constexpr uint32_t kSFChunkK = kGranK * 4u;
+    constexpr uint32_t kNumSFWordsPerStage = math::constexpr_ceil_div(BLOCK_K, kSFChunkK);
+    constexpr uint32_t kNumSFStagesPerLoad = math::constexpr_ceil_div(kSFChunkK, BLOCK_K);
+    constexpr uint32_t kNumL1KBlocks = L1_SHAPE_K / BLOCK_K;
+
+    MegaMoEDecodePlan p{};
+    p.can_use_sentinel = kEligibleForSentinel and
+        layout::can_use_sentinel_combine(kNumRanks, kNumTopk, kHidden, kNumRingTokens);
+    p.inline_routes = p.can_use_sentinel and layout::can_use_extended_sentinel(kNumRanks, kNumTopk);
+    p.use_sentinel = p.can_use_sentinel and kFastDispatchMode != 0 and not kUseInKernelCombine;
+
+    // Histogram partitioning across sender CTAs.
+    p.compact_histogram = kNumExperts <= 2u * kNumDispatchThreads;
+    p.group_peers = kNumRanks > 16u and kNumRanks % 4u == 0u and 4u * kNumExpertsPerRank <= kNumDispatchThreads;
+    p.split_sender = p.use_sentinel and kDropTrailingBarrier and
+                     kFastDispatchMode == 1 and BLOCK_M <= 32u and kNumExperts % 2u == 0u and
+                     kNumExperts > 4u * kNumDispatchThreads and (kNumSMs - 2u) * kNumDispatchWarps >= kNumExperts;
+    p.send_sms = p.split_sender ? 2u :
+                 (kFastDispatchMode == 1 or p.compact_histogram) ? 1u :
+                 p.group_peers ? (kNumRanks / 4u) : kNumRanks;
+    p.decode = p.use_sentinel and kDropTrailingBarrier and kNumSMs > p.send_sms + 1u;
+    p.sender_first = p.decode;
+    p.num_pull_sms = p.decode ? (kNumSMs - p.send_sms) : kNumSMs;
+
+    // Pull warp layout.
+    p.split_pull = p.decode or (p.can_use_sentinel and kNumRanks > 16u and BLOCK_M == 128u);
+    p.early_pull = p.decode and kUseSimtPull and p.inline_routes and BLOCK_M <= 32u and
+                   kNumExpertsPerRank <= 32u and kNumHiddenTokenBytes >= 7168u and
+                   p.num_pull_sms * kNumDispatchWarps >= kNumExperts;
+    p.warps_per_pull = (kUseSimtPull and p.split_pull and not p.early_pull and
+                        kNumHiddenTokenBytes >= 7168u and kNumHiddenTokenBytes % 1024u == 0u and
+                        kHidden % (2u * kSFChunkK) == 0u and kNumDispatchWarps % 2u == 0u) ? 2u : 1u;
+    p.wide_pull = p.inline_routes and p.warps_per_pull == 2u;
+    p.num_pull_groups = p.num_pull_sms * kNumDispatchWarps / p.warps_per_pull;
+    p.pull_span = (p.wide_pull and BLOCK_M >= 64u and kNumDispatchWarps == 4u and p.num_pull_groups % 8u == 0u) ? 8u : 1u;
+
+    p.expert_pull = p.early_pull or (p.decode and kFastDispatchMode == 1 and p.num_pull_groups >= kNumExpertsPerRank);
+    p.groups_per_expert = p.expert_pull ? (p.num_pull_groups / kNumExpertsPerRank) : 1u;
+
+    // Leading-expert early pulls on large wide decode tiles.
+    p.lead_experts = (BLOCK_M == 96u) ? 2u : 3u;
+    p.lead_groups = (BLOCK_M == 96u) ? 80u : 56u;
+    const uint32_t lead_workers = p.lead_experts * p.lead_groups;
+    const bool want_two_rows = (BLOCK_M == 96u);
+    const uint32_t candidate_direct_slots = kNumRanks * (want_two_rows ? 2u : 1u);
+    p.lead_pull = p.decode and p.wide_pull and not p.expert_pull and
+                  (BLOCK_M == 64u or BLOCK_M == 96u) and
+                  kNumExpertsPerRank >= p.lead_experts and
+                  candidate_direct_slots <= BLOCK_M and candidate_direct_slots <= p.lead_groups and
+                  p.num_pull_groups >= 2u * lead_workers and kNumDispatchWarps == 4u;
+    p.two_rows = p.lead_pull and want_two_rows;
+    p.direct_rows = p.two_rows ? 2u : 1u;
+    p.direct_slots = kNumRanks * p.direct_rows;
+    p.reserved = p.lead_pull ? lead_workers : 0u;
+
+    // Workspace cleanup and shared combine striping.
+    constexpr uint32_t kPairsPerCTA = kNumDispatchThreads / 4u;
+    p.clean_ctas = math::constexpr_min(kNumSMs - 1u, math::constexpr_ceil_div(kNumExperts, kPairsPerCTA));
+    p.share_combine = p.decode and BLOCK_M >= 64u and kNumSMs > 1u + p.clean_ctas;
+    p.helper_ctas = p.share_combine ? (kNumSMs - 1u - p.clean_ctas) : 0u;
+
+    // Weight prefetch and dual-slot scale staging on packed-weight decode tiles.
+    p.prefetch_fc1 = p.decode and BLOCK_K == 256u and kPackedFP4Weights and
+                     not kUseShuffledWeights and not kUseInterleavedWeights and kNumL1KBlocks >= 24u;
+    p.prefetch_pair = p.prefetch_fc1 and BLOCK_M == 32u;
+    p.prefetch_ahead = p.prefetch_fc1 and (BLOCK_M == 64u or BLOCK_M == 96u);
+    p.stage_both_scales = p.decode and kPackedFP4Weights and
+                          not kUseShuffledWeights and not kUseInterleavedWeights and
+                          BLOCK_M <= 32u and kNumSFWordsPerStage == 2u and kNumSFStagesPerLoad == 1u and
+                          kHasDualScaleTmem;
+    return p;
+}
+
+// Locate (rank, index_in_rank) for a row in rank-major prefix order across a 32-lane warp.
+__forceinline__ __device__ void select_rank_prefix_scan(
+    uint32_t rank_end, uint32_t rank_count, uint32_t row,
+    uint32_t& out_rank, uint32_t& out_in_rank) {
+    out_rank = __popc(__ballot_sync(0xffffffff, rank_end <= row));
+    out_in_rank = row - ptx::exchange(rank_end - rank_count, out_rank);
+}
+
+// Locate (rank, index_in_rank) via round-robin iterative min-peeling across all ranks.
+template <uint32_t kNumRanksPerLane>
+__forceinline__ __device__ void select_rank_round_robin(
+    const uint32_t (&stored_rank_count)[kNumRanksPerLane], uint32_t slot_idx,
+    uint32_t& out_rank, uint32_t& out_in_rank) {
+    uint32_t remaining[kNumRanksPerLane];
+    #pragma unroll
+    for (uint32_t i = 0; i < kNumRanksPerLane; ++ i)
+        remaining[i] = stored_rank_count[i];
+    uint32_t offset = 0;
+    while (true) {
+        // Compute active count and min across all ranks (reduce per lane first, then warp-reduce once).
+        uint32_t num_actives_in_lane = 0;
+        uint32_t min_in_lane = 0xffffffff;
+        #pragma unroll
+        for (uint32_t i = 0; i < kNumRanksPerLane; ++ i) {
+            num_actives_in_lane += remaining[i] > 0;
+            if (remaining[i] > 0)
+                min_in_lane = cute::min(min_in_lane, remaining[i]);
+        }
+        const uint32_t num_active_ranks = __reduce_add_sync(0xffffffff, num_actives_in_lane);
+        const uint32_t length = __reduce_min_sync(0xffffffff, min_in_lane);
+
+        const uint32_t num_round_tokens = length * num_active_ranks;
+        if (slot_idx < num_round_tokens) {
+            const uint32_t slot_idx_in_round = slot_idx % num_active_ranks;
+            uint32_t num_seen_ranks = 0;
+            out_rank = 0;
+            #pragma unroll
+            for (uint32_t i = 0; i < kNumRanksPerLane; ++ i) {
+                const uint32_t mask = __ballot_sync(0xffffffff, remaining[i] > 0);
+                const uint32_t num_active_lanes = __popc(mask);
+                if (slot_idx_in_round >= num_seen_ranks and slot_idx_in_round < num_seen_ranks + num_active_lanes)
+                    out_rank = i * 32 + __fns(mask, 0, slot_idx_in_round - num_seen_ranks + 1);
+                num_seen_ranks += num_active_lanes;
+            }
+            out_in_rank = offset + (slot_idx / num_active_ranks);
+            return;
+        }
+
+        slot_idx -= num_round_tokens;
+        offset += length;
+        #pragma unroll
+        for (uint32_t i = 0; i < kNumRanksPerLane; ++ i)
+            remaining[i] -= cute::min(remaining[i], length);
+    }
+}
+
 template <
     uint32_t kNumMaxTokensPerRank,
     uint32_t kHidden, uint32_t kIntermediateHidden,
@@ -351,6 +534,29 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     );
     const auto workspace = buffer.workspace;
 
+    // Central compile-time plan for sentinel combine, tail-SM dispatch, and decode optimizations.
+    constexpr bool kPackedFP4Weights = uses_packed_fp4_weights(kMainloop);
+    constexpr uint32_t kNumAccumTmemCols = BLOCK_M * 2u;
+    constexpr uint32_t kNumSFATmemCols = SF_BLOCK_M / 32u;
+    constexpr uint32_t kNumSFBTmemCols = SF_BLOCK_N / 32u;
+    constexpr uint32_t kNumSFColsPerSlot = kNumSFATmemCols + kNumSFBTmemCols;
+    constexpr auto kMainloopPlan = make_mega_moe_mainloop_plan<
+        kMainloop, kMmaKind,
+        kNumAccumTmemCols, kNumSFATmemCols, kNumSFBTmemCols,
+        kNumStages, 128u, 128u>();
+    constexpr uint32_t kNumTmemCols = kMainloopPlan.alloc_tmem_cols;
+    constexpr bool kEligibleForSentinel =
+        not kHasShared and not kUsePowLU and not kBroadcastY and
+        not kWithPostExpertNorm and not kUseFp8Combine and not kIsOutputFP32 and
+        not kIsOutputMXFP8 and not kWithResidual and not kWithRMSNorm and not kAllowAtomicPeers;
+    constexpr auto kPlan = make_mega_moe_decode_plan<
+        kHidden, kHidden * (kIsFP4Acts ? 4u : 8u) / 8u, kNumExperts, kNumTopk, BLOCK_M, BLOCK_K, L1_SHAPE_K,
+        kNumRingTokens, kNumDispatchThreads, kNumSMs, kNumRanks, kGranK,
+        kEligibleForSentinel, kUseSimtPull, kPackedFP4Weights,
+        kUseShuffledWeights, kUseInterleavedWeights,
+        kFastDispatchMode, kUseInKernelCombine, kDropTrailingBarrier,
+        (kNumAccumTmemCols + 2u * kNumSFColsPerSlot <= kNumTmemCols)>();
+
     // A decode rank can poll the returned BF16 words directly. Use the unused tails of the ring signals,
     // reserving enough space at the front for the smallest tile on any rank sharing this workspace.
     // The source advertises its choice in the high word of each count, including zero counts. Peers
@@ -358,31 +564,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t kMaxRingBlocks = layout::MegaMoESignals::kNumMaxRingBlocks;
     constexpr uint32_t kCombineRows = layout::kMaxFastDispatchTokens * kNumTopk;
     constexpr uint64_t kCombineBlocks = layout::combine_mask_words(kCombineRows, kHidden);
-    constexpr bool kCanUseSentinel =
-        kNumRanks > 1 and kNumRanks <= layout::kMaxSentinelRanks and kNumTopk <= 16 and kHidden % 256 == 0 and
-        not kHasShared and not kUsePowLU and not kBroadcastY and not kWithPostExpertNorm and
-        not kUseFp8Combine and not kIsOutputFP32 and not kIsOutputMXFP8 and not kWithResidual and not kWithRMSNorm and
-        not kAllowAtomicPeers and layout::has_combine_space(kNumRingTokens, kCombineRows, kHidden);
-    constexpr bool kInlineRoutes = kCanUseSentinel and kNumRanks > 16 and kNumTopk <= 8;
-    constexpr bool kUseSentinel = kCanUseSentinel and kFastDispatchMode != 0 and not kUseInKernelCombine;
-    // Keep the tail CTAs dedicated to sending. The remaining dispatch warps stride over
-    // all received tokens, including when a peer has a much larger batch.
-    // One CTA can publish a compact histogram in two rounds. Avoid having
-    // every rank's sender reread the same routes for these larger batches.
-    constexpr bool kCompactHistogram = kNumExperts <= 2 * kNumDispatchThreads;
-    // Share a histogram across four peers when their counts fit in one CTA.
-    constexpr bool kGroupPeers = kNumRanks > 16 and kNumRanks % 4 == 0 and 4 * kNumExpertsPerRank <= kNumDispatchThreads;
-    // Split a wide single-sender histogram across two CTAs to shorten
-    // the chain of peer updates on small decode batches.
-    constexpr bool kSplitSender = kUseSentinel and kDropTrailingBarrier and kInlineRoutes and
-        kFastDispatchMode == 1 and kHidden == 7168 and BLOCK_M <= 32 and kNumExperts % 2 == 0 and
-        kNumExperts > 4 * kNumDispatchThreads and (kNumSMs - 2) * kNumDispatchWarps >= kNumExperts;
-    constexpr uint32_t kSendSMs = kSplitSender ? 2 : kFastDispatchMode == 1 or kCompactHistogram ? 1 :
-                                  kGroupPeers ? kNumRanks / 4 : kNumRanks;
-    constexpr bool kDecode = kUseSentinel and kDropTrailingBarrier and kNumSMs > kSendSMs + 1;
-    // On wide SM107 launches, let the TMA warps fetch descriptors on
-    // demand so the first dispatch warp can start on routes immediately.
-    if (warp_idx == 0 and not (kInlineRoutes and kHidden == 7168)) {
+    constexpr bool kCanUseSentinel = kPlan.can_use_sentinel;
+    constexpr bool kInlineRoutes = kPlan.inline_routes;
+    constexpr bool kUseSentinel = kPlan.use_sentinel;
+    constexpr uint32_t kSendSMs = kPlan.send_sms;
+    constexpr bool kDecode = kPlan.decode;
+    constexpr uint32_t kNumPullSMs = kPlan.num_pull_sms;
+    // On inline-routing launches, let TMA warps fetch descriptors on demand so dispatch starts immediately.
+    if (warp_idx == 0 and not kInlineRoutes) {
         cute::prefetch_tma_descriptor(&tensor_map_l1_acts);
         cute::prefetch_tma_descriptor(&tensor_map_l1_acts_sf);
         cute::prefetch_tma_descriptor(&tensor_map_l1_weights);
@@ -392,23 +581,21 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         cute::prefetch_tma_descriptor(&tensor_map_l2_acts_sf);
         cute::prefetch_tma_descriptor(&tensor_map_l2_weights);
         cute::prefetch_tma_descriptor(&tensor_map_l2_weights_sf);
-        cute::prefetch_tma_descriptor(&tensor_map_shared_l1_acts);
-        cute::prefetch_tma_descriptor(&tensor_map_shared_l1_acts_sf);
-        cute::prefetch_tma_descriptor(&tensor_map_shared_l1_weights);
-        cute::prefetch_tma_descriptor(&tensor_map_shared_l1_weights_sf);
-        cute::prefetch_tma_descriptor(&tensor_map_shared_l1_output);
-        cute::prefetch_tma_descriptor(&tensor_map_shared_l2_acts);
-        cute::prefetch_tma_descriptor(&tensor_map_shared_l2_acts_sf);
-        cute::prefetch_tma_descriptor(&tensor_map_shared_l2_weights);
-        cute::prefetch_tma_descriptor(&tensor_map_shared_l2_weights_sf);
+        if constexpr (kHasShared) {
+            cute::prefetch_tma_descriptor(&tensor_map_shared_l1_acts);
+            cute::prefetch_tma_descriptor(&tensor_map_shared_l1_acts_sf);
+            cute::prefetch_tma_descriptor(&tensor_map_shared_l1_weights);
+            cute::prefetch_tma_descriptor(&tensor_map_shared_l1_weights_sf);
+            cute::prefetch_tma_descriptor(&tensor_map_shared_l1_output);
+            cute::prefetch_tma_descriptor(&tensor_map_shared_l2_acts);
+            cute::prefetch_tma_descriptor(&tensor_map_shared_l2_acts_sf);
+            cute::prefetch_tma_descriptor(&tensor_map_shared_l2_weights);
+            cute::prefetch_tma_descriptor(&tensor_map_shared_l2_weights_sf);
+        }
     }
 
-    // Start the single sender at block zero for small batches and compact
-    // 64-row decode tiles. Cluster ranks still use the physical block index.
-    constexpr bool kCompactDecodeTile = kDecode and kSendSMs == 1 and BLOCK_M == 64 and kNumExpertsPerRank <= 16;
-    constexpr bool kSenderFirst = (kDecode and (kFastDispatchMode == 1 or kGroupPeers)) or kCompactDecodeTile;
-    const uint32_t sm_idx = kSenderFirst ? kNumSMs - 1 - blockIdx.x : blockIdx.x;
-    constexpr uint32_t kNumPullSMs = kDecode ? kNumSMs - kSendSMs : kNumSMs;
+    // Cluster ranks still use the physical block index.
+    const uint32_t sm_idx = kPlan.sender_first ? kNumSMs - 1 - blockIdx.x : blockIdx.x;
     // Every dispatch mode publishes each expert sum once per rank. Count
     // those arrivals independently of the grid size chosen by each peer.
     constexpr uint64_t kRankArrival = 1ull << 32;
@@ -424,7 +611,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         // The destination's batch can differ from ours. Use the same mapping
         // on every sender, including general-path senders. Each L1 array has
         // half the bytes of the L2 array at the same ring block offset.
-        if constexpr (kCanUseSentinel and kNumRanks > 16 and kNumTopk <= 8) {
+        if constexpr (kCanUseSentinel and layout::can_use_extended_sentinel(kNumRanks, kNumTopk)) {
             constexpr auto rows = layout::kMaxFastDispatchTokens / 2;
             constexpr auto start = kMaxRingBlocks - kCombineBlocks;
             if (token >= layout::kMaxFastDispatchTokens) {
@@ -502,17 +689,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
     // SF and its buffer configs
     constexpr uint32_t kSFChunkK = kGranK * 4;
-    // A 7168-byte row needs 56 data registers per lane in a single warp. Split
-    // wide rows and their scales between two warps to keep loads in flight.
-    // Large groups also benefit on the 128-row tile used beyond fast dispatch.
-    constexpr bool kSplitPull = kDecode or (kCanUseSentinel and kNumRanks > 16 and BLOCK_M == 128);
-    // With a warp for every (expert, source) pair, start each first row
-    // independently. A second pass across all warps covers any excess.
-    constexpr bool kEarlyPull = kDecode and kUseSimtPull and kInlineRoutes and BLOCK_M <= 32 and
-        kNumExpertsPerRank <= 32 and kNumHiddenTokenBytes == 7168 and kNumPullSMs * kNumDispatchWarps >= kNumExperts;
-    constexpr uint32_t kWarpsPerPull = kUseSimtPull and kSplitPull and not kEarlyPull and kNumHiddenTokenBytes >= 7168 and
-        kNumHiddenTokenBytes % 1024 == 0 and kHidden % (2 * kSFChunkK) == 0 and kNumDispatchWarps % 2 == 0 ? 2 : 1;
-    constexpr bool kWidePull = kInlineRoutes and kWarpsPerPull == 2;
+    constexpr bool kEarlyPull = kPlan.early_pull;
+    constexpr uint32_t kWarpsPerPull = kPlan.warps_per_pull;
+    constexpr bool kWidePull = kPlan.wide_pull;
     constexpr uint32_t kNumUTCCPAlignedElems = 128;
     // SF words held by one stage, and how many K blocks one TMA load feeds.
     constexpr uint32_t kNumSFWordsPerStage = math::constexpr_ceil_div(BLOCK_K, kSFChunkK);
@@ -566,12 +745,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     // (2 per byte), so the routed FP4 weights are loaded packed (`16U4_ALIGN8B`) and a weight
     // stage holds half the bytes. The FP8 shared expert then splits each 128-wide K block into two 64-wide
     // halves of the same 64-byte rows: its SF words still cover 128-wide K, and each half picks its two SFs by ID
-    constexpr bool kPackedFP4Weights = uses_packed_fp4_weights(kMainloop);
-#if defined(__CUDA_ARCH__)
-    DG_STATIC_ASSERT(is_mega_moe_mainloop_valid(kMainloop, get_compiled_sm10x_arch(), kMmaKind, not kIsWeightFP8,
-                                                BLOCK_M, BLOCK_K, kGranK, kNumStages),
-                     "The MegaMoE mainloop does not apply to this arch, MMA kind, tiling or pipeline");
-#endif
     constexpr uint32_t UMMA_K = kPackedFP4Weights ? 64 : UMMA_K_BYTES * 8 / kNumElemBits;
     constexpr uint32_t UMMA_A_K_BYTES = UMMA_K * kNumElemBits / 8;
     constexpr uint32_t UMMA_B_K_BYTES = kPackedFP4Weights ? UMMA_K / 2 : UMMA_A_K_BYTES;
@@ -665,26 +838,13 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         pull_layout, kNumDispatchWarps, kUseSimtPull ? 1 : kNumPullTokens,
         static_cast<void*>(shared_storage.dispatch_send_buffer));
 
-    // Tensor memory plan of the host-selected mainloop:
-    // - SM103UltraK96: 3-chunk SF slots (36 cols/slot for BM=192 -> 3 slots = 108 cols)
-    // - SM107K128: 2 MMAs per BLOCK_K=256 stage (no cross-stage grouping, no `Default` tail),
-    //   up to 4 SF ring slots (using up to 576-col exclusive TMEM at BM >= 240)
-    constexpr uint32_t kNumAccumTmemCols = UMMA_N * kNumEpilogueStages;
-    constexpr uint32_t kNumSFATmemCols = SF_BLOCK_M / 32;
-    constexpr uint32_t kNumSFBTmemCols = SF_BLOCK_N / 32;
-    constexpr uint32_t kNumSFColsPerSlot = kNumSFATmemCols + kNumSFBTmemCols;
-    constexpr auto kMainloopPlan = make_mega_moe_mainloop_plan<
-        kMainloop, kMmaKind,
-        kNumAccumTmemCols, kNumSFATmemCols, kNumSFBTmemCols,
-        kNumStages, kSwizzleAMode, kSwizzleBMode>();
-    constexpr uint32_t kNumTmemCols = kMainloopPlan.alloc_tmem_cols;
-    // Small decode tiles leave room for both scale words in the existing TMEM
-    // allocation. Issue both copies before the first MMA to avoid reusing its slot.
-    constexpr bool kStageBothScales = kDecode and kPackedFP4Weights and not kUseShuffledWeights and
-        not kUseInterleavedWeights and BLOCK_K == 256 and kNumRanks == 32 and
-        kNumExpertsPerRank == 18 and kHidden == 7168 and BLOCK_M <= 32 and
-        kNumSFWordsPerStage == 2 and kNumSFStagesPerLoad == 1 and
-        kNumAccumTmemCols + 2 * kNumSFColsPerSlot <= kNumTmemCols;
+    // Validate mainloop plan and tensor memory columns (already computed with `kPlan` above).
+#if defined(__CUDA_ARCH__)
+    DG_STATIC_ASSERT(is_mega_moe_mainloop_valid(kMainloop, get_compiled_sm10x_arch(), kMmaKind, not kIsWeightFP8,
+                                                BLOCK_M, BLOCK_K, kGranK, kNumStages),
+                     "The MegaMoE mainloop does not apply to this arch, MMA kind, tiling or pipeline");
+#endif
+    constexpr bool kStageBothScales = kPlan.stage_both_scales;
     using Allocator = cute::conditional_t<kMainloopPlan.use_exclusive_tmem, ptx::Allocator2SmExclusive, ptx::Allocator2Sm>;
     constexpr uint32_t kTmemStartColOfSFA = kNumAccumTmemCols;
     constexpr uint32_t kTmemStartColOfSFB = kNumAccumTmemCols + kNumSFATmemCols;
@@ -830,13 +990,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     // Issue FC1 prefetches after cluster arrival so the other warps can
     // initialize barriers and allocate tensor memory concurrently. Warm
     // the last K slices of the first experts in physical queue order.
-    constexpr bool kPrefetchFC1 = kDecode and kInlineRoutes and BLOCK_K == 256 and kPackedFP4Weights and
-        not kUseShuffledWeights and not kUseInterleavedWeights and kHidden >= 7168;
+    constexpr bool kPrefetchFC1 = kPlan.prefetch_fc1;
     // For 32-row tiles, cover both FC1 column tiles in each CTA pair.
     // The weight loader warms the tail. Its partner fills the middle
     // slices while the activation loader and scheduler wait for rows.
-    constexpr bool kPrefetchPair = kPrefetchFC1 and kHidden == 7168 and kNumRanks == 32 and
-        kNumExpertsPerRank == 18 and BLOCK_M == 32;
+    constexpr bool kPrefetchPair = kPlan.prefetch_pair;
+    constexpr bool kPrefetchAhead = kPlan.prefetch_ahead;
     constexpr uint32_t kPrefetchSlices = kPrefetchPair ? 10 : 12;
     const auto prefetch_fc1 = [&](uint32_t id, uint32_t first, uint32_t slices) {
         constexpr uint32_t kTilesN = L1_SHAPE_N / BLOCK_N;
@@ -935,20 +1094,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     );
 
     // MMA pipeline and TMA phases
-    uint32_t stage_idx = 0, phase = 0, sequence = 0;
+    uint32_t stage_idx = 0, phase = 0;
     auto advance_pipeline = [&](uint32_t& k_block_idx) {
         ++ k_block_idx;
-
-        if constexpr (kDecode and kFastDispatchMode == 2 and kNumExpertsPerRank <= 16) {
-            // Derive both indices from one counter so the phase update
-            // does not depend on the previous stage comparison.
-            ++ sequence;
-            stage_idx = sequence % kNumStages;
-            phase = sequence / kNumStages & 1u;
-        } else {
-            stage_idx = stage_idx == kNumStages - 1 ? 0 : stage_idx + 1;
-            phase ^= stage_idx == 0;
-        }
+        stage_idx = stage_idx == kNumStages - 1 ? 0 : stage_idx + 1;
+        phase ^= stage_idx == 0;
     };
 
     // Epilogue barrier indices
@@ -1069,13 +1219,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
     constexpr uint32_t kLanesPerPair = 4;
     constexpr uint32_t kPairsPerCTA = kNumDispatchThreads / kLanesPerPair;
-    constexpr uint32_t kCleanCTAs = math::constexpr_min(
-        kNumSMs - 1u, math::constexpr_ceil_div(kNumExperts, kPairsPerCTA));
+    constexpr uint32_t kCleanCTAs = kPlan.clean_ctas;
     // CTA 0 and the following kCleanCTAs own workspace cleanup. After the
     // local FC2 handoff the other dispatch warps can reduce disjoint stripes
     // of the output without waiting for those CTAs or for another grid sync.
-    constexpr bool kShareCombine = kDecode and kWidePull and BLOCK_M >= 64;
-    constexpr uint32_t kHelperCTAs = kShareCombine ? kNumSMs - 1 - kCleanCTAs : 0;
+    constexpr bool kShareCombine = kPlan.share_combine;
+    constexpr uint32_t kHelperCTAs = kPlan.helper_ctas;
     constexpr uint32_t kEpilogueWorkers = kNumSMs * kNumEpilogueWarps;
     constexpr uint32_t kNumCombineWarps = kEpilogueWorkers + kHelperCTAs * kNumDispatchWarps;
     const auto combine_stripes = [&](const uint32_t worker) {
@@ -1188,96 +1337,53 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 ptx::red_add(workspace.get_sched_cluster_count_ptr() + sm_locality_domains[ptx::get_sm_idx()], 1u);
         }
 
-        if constexpr (not kDecode and kFastDispatchMode == 1) {
-            // Single-SM tail dispatch (zero global atomics, 1 sys-fence, 4-warp parallel publish):
+        if constexpr (not kDecode and (kFastDispatchMode == 1 or kFastDispatchMode == 2)) {
+            // Partitioned tail dispatch (zero global atomics, zero inter-SM sync):
+            // mode 1 assigns all experts to the last SM; mode 2 assigns one rank per SM.
             // Issue `src_token_topk_idx` stores FIRST (after fence) so they land before counts arrive.
-            if (sm_idx == kNumSMs - 1u) {
-                const auto topk_ptr = buffer.input_topk_idx_buffer.get_base_ptr<int64_t>();
-                const uint32_t total_topk = num_tokens * kNumTopk;
+            constexpr uint32_t kNumSlices = (kFastDispatchMode == 1) ? 1u : kNumRanks;
+            constexpr uint32_t kSliceExperts = kNumExperts / kNumSlices;
+            constexpr uint32_t kCountsPerThread = math::constexpr_ceil_div(kSliceExperts, kNumDispatchThreads);
+            const uint32_t rev_sm_idx = kNumSMs - 1u - sm_idx;
+            const auto topk_ptr = buffer.input_topk_idx_buffer.get_base_ptr<int64_t>();
+            const uint32_t total_topk = num_tokens * kNumTopk;
+            for (uint32_t slice = rev_sm_idx; slice < kNumSlices; slice += kNumSMs) {
+                const uint32_t e_begin = slice * kSliceExperts;
                 for (uint32_t idx = thread_idx; idx < total_topk; idx += kNumDispatchThreads) {
-                    const int e = static_cast<int>(topk_ptr[idx]);
-                    if (e >= 0)
-                        atomicAdd_block(shared_storage.expert_token_count + e, 1);
+                    const uint32_t e_rel = static_cast<uint32_t>(static_cast<int>(topk_ptr[idx])) - e_begin;
+                    if (e_rel < kSliceExperts)
+                        atomicAdd_block(shared_storage.expert_token_count + e_rel, 1);
                 }
                 ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
                 if (thread_idx == 0)
                     ptx::fence_acq_rel_sys();
-                constexpr uint32_t kNumExpertsPerDispatchThread = math::constexpr_ceil_div(kNumExperts, kNumDispatchThreads);
-                uint32_t send_counts[kNumExpertsPerDispatchThread] = {};
+                uint32_t local_counts[kCountsPerThread] = {};
                 #pragma unroll
-                for (uint32_t j = 0; j < kNumExpertsPerDispatchThread; ++ j) {
-                    if (const uint32_t i = j * kNumDispatchThreads + thread_idx; i < kNumExperts) {
-                        send_counts[j] = shared_storage.expert_token_count[i];
+                for (uint32_t j = 0; j < kCountsPerThread; ++ j) {
+                    if (const uint32_t i = j * kNumDispatchThreads + thread_idx; i < kSliceExperts) {
+                        local_counts[j] = shared_storage.expert_token_count[i];
                         shared_storage.expert_token_count[i] = 0;
                     }
                 }
                 ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
                 for (uint32_t idx = thread_idx; idx < total_topk; idx += kNumDispatchThreads) {
-                    const int e = static_cast<int>(topk_ptr[idx]);
-                    if (e >= 0) {
-                        const uint32_t dst_rank = static_cast<uint32_t>(e) / kNumExpertsPerRank;
-                        const uint32_t local_e = static_cast<uint32_t>(e) % kNumExpertsPerRank;
-                        const uint32_t dst_slot_idx = atomicAdd_block(shared_storage.expert_token_count + e, 1);
+                    const uint32_t e_rel = static_cast<uint32_t>(static_cast<int>(topk_ptr[idx])) - e_begin;
+                    if (e_rel < kSliceExperts) {
+                        const uint32_t e = e_begin + e_rel;
+                        const uint32_t dst_rank = e / kNumExpertsPerRank;
+                        const uint32_t local_e = e % kNumExpertsPerRank;
+                        const uint32_t dst_slot_idx = atomicAdd_block(shared_storage.expert_token_count + e_rel, 1);
                         const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
                             local_e, sym_buffer.rank_idx, dst_slot_idx);
                         ptx::st_relaxed_sys(sym_buffer.map(dst_ptr, dst_rank), idx + 1);
                     }
                 }
                 #pragma unroll
-                for (uint32_t j = 0; j < kNumExpertsPerDispatchThread; ++ j) {
-                    if (const uint32_t i = j * kNumDispatchThreads + thread_idx; i < kNumExperts) {
-                        const uint32_t dst_rank = i / kNumExpertsPerRank;
-                        const uint32_t local_e = i % kNumExpertsPerRank;
-                        const uint32_t count = send_counts[j];
-                        ptx::st_relaxed_sys(sym_buffer.map(
-                            workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, local_e), dst_rank),
-                            kCountTag | count);
-                        ptx::red_add_relaxed_sys(
-                            sym_buffer.map(workspace.get_expert_recv_count_sum_ptr(local_e), dst_rank),
-                            kRankArrival | count);
-                    }
-                }
-            }
-        } else if constexpr (not kDecode and kFastDispatchMode == 2) {
-            // Per-rank parallel tail dispatch (zero global atomics, zero inter-SM sync):
-            // Issue `src_token_topk_idx` stores FIRST (after fence) so they land before counts arrive.
-            const uint32_t rev_sm_idx = kNumSMs - 1u - sm_idx;
-            constexpr uint32_t kNumLocalExpertsPerThread = math::constexpr_ceil_div(kNumExpertsPerRank, kNumDispatchThreads);
-            for (uint32_t dst_rank = rev_sm_idx; dst_rank < kNumRanks; dst_rank += kNumSMs) {
-                const int e_begin = static_cast<int>(dst_rank * kNumExpertsPerRank);
-                const int e_end = e_begin + static_cast<int>(kNumExpertsPerRank);
-                const auto topk_ptr = buffer.input_topk_idx_buffer.get_base_ptr<int64_t>();
-                const uint32_t total_topk = num_tokens * kNumTopk;
-                for (uint32_t idx = thread_idx; idx < total_topk; idx += kNumDispatchThreads) {
-                    const int e = static_cast<int>(topk_ptr[idx]);
-                    if (e >= e_begin and e < e_end)
-                        atomicAdd_block(shared_storage.expert_token_count + static_cast<uint32_t>(e - e_begin), 1);
-                }
-                ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
-                if (thread_idx == 0)
-                    ptx::fence_acq_rel_sys();
-                uint32_t local_counts[kNumLocalExpertsPerThread] = {};
-                #pragma unroll
-                for (uint32_t j = 0; j < kNumLocalExpertsPerThread; ++ j) {
-                    if (const uint32_t local_e = j * kNumDispatchThreads + thread_idx; local_e < kNumExpertsPerRank) {
-                        local_counts[j] = shared_storage.expert_token_count[local_e];
-                        shared_storage.expert_token_count[local_e] = 0;
-                    }
-                }
-                ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
-                for (uint32_t idx = thread_idx; idx < total_topk; idx += kNumDispatchThreads) {
-                    const int e = static_cast<int>(topk_ptr[idx]);
-                    if (e >= e_begin and e < e_end) {
-                        const uint32_t local_e = static_cast<uint32_t>(e - e_begin);
-                        const uint32_t dst_slot_idx = atomicAdd_block(shared_storage.expert_token_count + local_e, 1);
-                        const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
-                            local_e, sym_buffer.rank_idx, dst_slot_idx);
-                        ptx::st_relaxed_sys(sym_buffer.map(dst_ptr, dst_rank), idx + 1);
-                    }
-                }
-                #pragma unroll
-                for (uint32_t j = 0; j < kNumLocalExpertsPerThread; ++ j) {
-                    if (const uint32_t local_e = j * kNumDispatchThreads + thread_idx; local_e < kNumExpertsPerRank) {
+                for (uint32_t j = 0; j < kCountsPerThread; ++ j) {
+                    if (const uint32_t i = j * kNumDispatchThreads + thread_idx; i < kSliceExperts) {
+                        const uint32_t e = e_begin + i;
+                        const uint32_t dst_rank = e / kNumExpertsPerRank;
+                        const uint32_t local_e = e % kNumExpertsPerRank;
                         const uint32_t count = local_counts[j];
                         ptx::st_relaxed_sys(sym_buffer.map(
                             workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, local_e), dst_rank),
@@ -1287,10 +1393,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             kRankArrival | count);
                     }
                 }
-                if constexpr (kNumRanks > kNumSMs) {
+                if constexpr (kNumSlices > kNumSMs) {
                     ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
-                    for (uint32_t local_e = thread_idx; local_e < kNumExpertsPerRank; local_e += kNumDispatchThreads)
-                        shared_storage.expert_token_count[local_e] = 0;
+                    for (uint32_t i = thread_idx; i < kSliceExperts; i += kNumDispatchThreads)
+                        shared_storage.expert_token_count[i] = 0;
                     ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
                 }
             }
@@ -1404,41 +1510,24 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             send_indices();
         }
 
-        constexpr uint32_t kNumPullGroups = kNumPullSMs * kNumDispatchWarps / kWarpsPerPull;
-        // For eight consecutive rows, load the first halves in two CTAs
-        // and the second halves in the next two. Each warp still publishes
-        // its own arrival. Keep pairs adjacent for incomplete groups.
-        constexpr uint32_t kPullSpan = kWidePull and kHidden == 7168 and BLOCK_M >= 64 and
-            kNumDispatchWarps == 4 and kNumPullGroups % 8 == 0 ? 8 : 1;
+        constexpr uint32_t kNumPullGroups = kPlan.num_pull_groups;
+        constexpr uint32_t kPullSpan = kPlan.pull_span;
         const uint32_t worker = sm_idx * kNumDispatchWarps + warp_idx;
         const uint32_t pull_part = (worker / kPullSpan) % kWarpsPerPull;
         const uint32_t pull_group = worker / (kWarpsPerPull * kPullSpan) * kPullSpan + worker % kPullSpan;
 
-        // For small batches assign groups to experts up front. This lets each
-        // warp acquire its source counts while the aggregate counts are in flight.
-        // Excess groups (including senders) have no rows. Stride within each
-        // expert so an arbitrarily skewed or larger peer batch is still covered.
-        constexpr bool kExpertPull = kEarlyPull or
-            (kDecode and kFastDispatchMode == 1 and kNumPullGroups >= kNumExpertsPerRank);
-        constexpr uint32_t kGroupsPerExpert = kExpertPull ? kNumPullGroups / kNumExpertsPerRank : 1;
-
-        // Pull the first tile of the leading experts as individual counts
-        // arrive. The larger tile can fit two rows from each source.
-        // Reserve whole CTAs because their dispatch warps share a barrier.
-        // Leave at least half of the pull groups for the remaining rows.
-        constexpr uint32_t kLeadExperts = BLOCK_M == 96 ? 2 : 3;
-        constexpr uint32_t kLeadGroups = BLOCK_M == 96 ? 80 : 56;
-        constexpr uint32_t kLeadWorkers = kLeadExperts * kLeadGroups;
-        constexpr bool kLeadPull = kDecode and kWidePull and not kExpertPull and (BLOCK_M == 64 or BLOCK_M == 96) and
-            kHidden == 7168 and kNumRanks == 32 and kNumExpertsPerRank == 18 and
-            kNumPullGroups >= 2 * kLeadWorkers and kNumDispatchWarps == 4;
+        constexpr bool kExpertPull = kPlan.expert_pull;
+        constexpr uint32_t kGroupsPerExpert = kPlan.groups_per_expert;
+        constexpr uint32_t kLeadExperts = kPlan.lead_experts;
+        constexpr uint32_t kLeadGroups = kPlan.lead_groups;
+        constexpr bool kLeadPull = kPlan.lead_pull;
         DG_STATIC_ASSERT(kLeadGroups % 8 == 0 and kLeadGroups >= 32, "Incomplete leading pull group");
-        constexpr bool kTwoRows = kLeadPull and BLOCK_M == 96;
-        constexpr uint32_t kDirectRows = kTwoRows ? 2 : 1;
-        constexpr uint32_t kDirectSlots = kNumRanks * kDirectRows;
-        DG_STATIC_ASSERT(not kLeadPull or kDirectSlots <= BLOCK_M and kDirectSlots <= kLeadGroups,
+        constexpr bool kTwoRows = kPlan.two_rows;
+        constexpr uint32_t kDirectRows = kPlan.direct_rows;
+        constexpr uint32_t kDirectSlots = kPlan.direct_slots;
+        DG_STATIC_ASSERT(not kLeadPull or (kDirectSlots <= BLOCK_M and kDirectSlots <= kLeadGroups),
                          "Direct slots must fit in one tile and pull round");
-        constexpr uint32_t kReserved = kLeadPull ? kLeadWorkers : 0;
+        constexpr uint32_t kReserved = kPlan.reserved;
         bool lead = kLeadPull and pull_group < kReserved;
         uint64_t source_count = 0;
         if constexpr (kExpertPull and not kEarlyPull) {
@@ -1730,14 +1819,13 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     current_rank_in_expert_idx = source;
                     token_idx_in_rank = direct_row;
                 } else {
-                    const uint32_t row = token_idx - kDirectSlots;
-                    current_rank_in_expert_idx = __popc(__ballot_sync(0xffffffff, rank_end <= row));
-                    token_idx_in_rank = kDirectRows + row - ptx::exchange(rank_end - rank_count, current_rank_in_expert_idx);
+                    select_rank_prefix_scan(rank_end, rank_count, token_idx - kDirectSlots,
+                                            current_rank_in_expert_idx, token_idx_in_rank);
+                    token_idx_in_rank += kDirectRows;
                 }
             } else if constexpr (kExpertPull) {
-                // Rank-major rows use a single prefix scan for every iteration.
-                current_rank_in_expert_idx = __popc(__ballot_sync(0xffffffff, rank_end <= token_idx));
-                token_idx_in_rank = token_idx - ptx::exchange(rank_end - rank_count, current_rank_in_expert_idx);
+                select_rank_prefix_scan(rank_end, rank_count, token_idx,
+                                        current_rank_in_expert_idx, token_idx_in_rank);
             } else if constexpr (kInlineRoutes) {
                 // With one lane per source, a prefix scan locates the row
                 // directly even if source counts are highly skewed.
@@ -1747,57 +1835,13 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 const bool spill = kLeadPull and current_expert_idx < kLeadExperts;
                 const auto prefix = spill ? count_direct_rows(count) : 0u;
                 const auto rows = count - (spill ? direct_count(count) : 0u);
-                const auto row = token_idx_in_expert - prefix;
                 const auto end = math::warp_inclusive_sum(rows, lane_idx);
-                current_rank_in_expert_idx = __popc(__ballot_sync(0xffffffff, end <= row));
-                token_idx_in_rank = row - ptx::exchange(end - rows, current_rank_in_expert_idx) + kDirectRows * spill;
+                select_rank_prefix_scan(end, rows, token_idx_in_expert - prefix,
+                                        current_rank_in_expert_idx, token_idx_in_rank);
+                token_idx_in_rank += kDirectRows * spill;
             } else {
-                // Round-robin rank selection via iterative min-peeling
-                uint32_t remaining[kNumRanksPerLane];
-                #pragma unroll
-                for (uint32_t i = 0; i < kNumRanksPerLane; ++ i)
-                    remaining[i] = stored_rank_count[i];
-                uint32_t offset = 0;
-                uint32_t slot_idx = token_idx_in_expert;
-                while (true) {
-                    // Compute active count and min across all ranks
-                    // NOTES: reduce within each lane first, then warp-reduce once
-                    uint32_t num_actives_in_lane = 0;
-                    uint32_t min_in_lane = 0xffffffff;
-                    #pragma unroll
-                    for (uint32_t i = 0; i < kNumRanksPerLane; ++ i) {
-                        num_actives_in_lane += remaining[i] > 0;
-                        if (remaining[i] > 0)
-                            min_in_lane = cute::min(min_in_lane, remaining[i]);
-                    }
-                    const uint32_t num_active_ranks = __reduce_add_sync(0xffffffff, num_actives_in_lane);
-                    const uint32_t length = __reduce_min_sync(0xffffffff, min_in_lane);
-
-                    // Hit in the current round
-                    const uint32_t num_round_tokens = length * num_active_ranks;
-                    if (slot_idx < num_round_tokens) {
-                        const uint32_t slot_idx_in_round = slot_idx % num_active_ranks;
-                        uint32_t num_seen_ranks = 0;
-                        current_rank_in_expert_idx = 0;
-                        #pragma unroll
-                        for (uint32_t i = 0; i < kNumRanksPerLane; ++ i) {
-                            const uint32_t mask = __ballot_sync(0xffffffff, remaining[i] > 0);
-                            const uint32_t num_active_lanes = __popc(mask);
-                            if (slot_idx_in_round >= num_seen_ranks and slot_idx_in_round < num_seen_ranks + num_active_lanes)
-                                current_rank_in_expert_idx = i * 32 + __fns(mask, 0, slot_idx_in_round - num_seen_ranks + 1);
-                            num_seen_ranks += num_active_lanes;
-                        }
-                        token_idx_in_rank = offset + (slot_idx / num_active_ranks);
-                        break;
-                    }
-
-                    // Move into the next round
-                    slot_idx -= num_round_tokens;
-                    offset += length;
-                    #pragma unroll
-                    for (uint32_t i = 0; i < kNumRanksPerLane; ++ i)
-                        remaining[i] -= cute::min(remaining[i], length);
-                }
+                select_rank_round_robin(stored_rank_count, token_idx_in_expert,
+                                        current_rank_in_expert_idx, token_idx_in_rank);
             }
 
             // Read source token-topk index (written by remote dispatch via NVLink, possibly after the counts)
@@ -2286,8 +2330,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             if (block_phase == sched::BlockPhase::Linear1) {
                 // The first activation tile waits on remote rows. Use that
                 // time to warm the same columns of a later FC1 weight tile.
-                if constexpr (kPrefetchFC1 and kHidden == 7168 and kNumRanks == 32 and
-                              kNumExpertsPerRank == 18 and kSFChunkK == 128 and (BLOCK_M == 64 or BLOCK_M == 96)) {
+                if constexpr (kPrefetchAhead) {
                     if (first_task and cute::elect_one_sync()) {
                         constexpr uint32_t kTilesN = L1_SHAPE_N / BLOCK_N;
                         const auto tile = task_info.n_cluster_idx * 2 + (is_leader_cta ? 0u : 1u);
@@ -2996,7 +3039,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
         if (is_leader_cta) {
             scheduler.mainloop(num_tokens, sm_locality_domains);
-        } else if constexpr (kPrefetchFC1 and kHidden == 7168) {
+        } else if constexpr (kPrefetchFC1) {
             // The partner can issue prefetches while the leader schedules.
             if (cute::elect_one_sync()) {
                 if constexpr (kPrefetchPair) {
