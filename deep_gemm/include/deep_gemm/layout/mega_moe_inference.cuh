@@ -305,6 +305,13 @@ struct Workspace {
         return base + pool_token_idx;
     }
 
+    CUTLASS_DEVICE
+    float4** get_combine_row_table() const {
+        static_assert(sizeof(TokenSrcMetadata) >= sizeof(float4*) + alignof(float4*) - alignof(TokenSrcMetadata));
+        const auto base = reinterpret_cast<uintptr_t>(get_token_src_metadata_ptr());
+        return reinterpret_cast<float4**>(math::align(base, uintptr_t{alignof(float4*)}));
+    }
+
     // Each L2 N tile accumulates its partial sum of squares here for the combine.
     CUTLASS_DEVICE
     float* get_post_norm_sum_sq_ptr(const uint32_t& token_idx = 0, const uint32_t& topk_idx = 0) const {
