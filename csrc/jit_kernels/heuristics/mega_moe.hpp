@@ -33,6 +33,15 @@ static std::string to_mainloop_name(const MegaMoEMainloop& mainloop) {
     DG_HOST_UNREACHABLE("Unknown mainloop");
 }
 
+static std::string to_dispatch_mode_name(const MegaMoEDispatchMode& mode) {
+    switch (mode) {
+        case MegaMoEDispatchMode::General:      return "MegaMoEDispatchMode::General";
+        case MegaMoEDispatchMode::SingleRound:  return "MegaMoEDispatchMode::SingleRound";
+        case MegaMoEDispatchMode::MultiRound:   return "MegaMoEDispatchMode::MultiRound";
+    }
+    DG_HOST_UNREACHABLE("Unknown dispatch mode");
+}
+
 struct MegaMoEConfig {
     // Block tiling
     int block_m, block_n, block_k;
@@ -71,8 +80,8 @@ struct MegaMoEConfig {
     // Non-blocking L1 -> L2 readiness release
     bool use_async_l2_release;
 
-    // Small-B tail-SM fast dispatch (0 = default, 1 = 1-SM tail, 2 = per-rank parallel tail)
-    int fast_dispatch_mode;
+    // Small-B tail-SM fast dispatch
+    MegaMoEDispatchMode dispatch_mode;
 
     // Opt-in small-B in-kernel v4.bf16x2 combine (`DG_MEGA_MOE_IN_KERNEL_COMBINE=1`)
     bool allow_atomic_peers;
@@ -97,7 +106,7 @@ struct MegaMoEConfig {
            << ", use_simt_pull=" << config.use_simt_pull
            << ", use_l1_lead=" << config.use_l1_lead
            << ", use_async_l2_release=" << config.use_async_l2_release
-           << ", fast_dispatch_mode=" << config.fast_dispatch_mode
+           << ", dispatch_mode=" << to_dispatch_mode_name(config.dispatch_mode)
            << ", allow_atomic_peers=" << config.allow_atomic_peers
            << ", use_in_kernel_combine=" << config.use_in_kernel_combine << ")";
         return os;
@@ -357,7 +366,7 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
     // FP8 x FP4 decode benefits from smaller activation tiles without shared
     // experts (or on SM107). Keep 64-row tiles for SM100/SM103 shared-expert
     // launches and shared scale layout queries.
-    if (mma_kind == MmaKind::MXFP8FP4 and num_ranks > 1 and num_ranks <= layout::kMaxSentinelRanks and num_topk <= 16 and
+    if (mma_kind == MmaKind::MXFP8FP4 and layout::is_sentinel_shape(num_ranks, num_topk) and
         num_tokens <= layout::kMaxFastDispatchTokens and num_expected_tokens > 2 and num_expected_tokens <= 16 and
         (allow_small_decode_block_m or get_sm10x_arch() == SM10xArch::SM107))
         block_m = num_expected_tokens <= 4 ? 16 : 32;
@@ -574,19 +583,19 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
 
     // The opt-in is collective. Even a prefill rank must be able to return
     // BF16 atomics to a small peer. Only the receiver applies the batch limit.
+    const bool can_custom_combine =
+        allow_in_kernel_combine and num_ranks > 1 and
+        not has_shared and not use_fp8_combine and not with_post_expert_norm;
     const bool allow_atomic_peers =
-        allow_in_kernel_combine and num_ranks > 1 and num_topk >= 2 and
-        not has_shared and not use_fp8_combine and not with_post_expert_norm and
+        can_custom_combine and num_topk >= 2 and
         layout::has_combine_space(num_ring_tokens, 2 * layout::kMaxAtomicCombineTokens, hidden) and
         deep_jit::get_env<int>("DG_MEGA_MOE_IN_KERNEL_COMBINE", 0) != 0;
     const bool use_in_kernel_combine = allow_atomic_peers and num_tokens <= layout::kMaxAtomicCombineTokens;
 
-    const bool extended_dispatch =
-        layout::can_use_extended_sentinel(num_ranks, num_topk) and
-        num_tokens > layout::kMaxFastDispatchTokens and num_tokens <= layout::kMaxExtendedDispatchTokens;
+    const int max_sentinel_tokens = layout::can_use_extended_sentinel(num_ranks, num_topk)
+        ? layout::kMaxExtendedDispatchTokens : layout::kMaxFastDispatchTokens;
     const bool sentinel_decode =
-        allow_in_kernel_combine and not use_in_kernel_combine and not has_shared and not use_fp8_combine and
-        not with_post_expert_norm and (num_tokens <= layout::kMaxFastDispatchTokens or extended_dispatch) and
+        can_custom_combine and not allow_atomic_peers and num_tokens <= max_sentinel_tokens and
         layout::can_use_sentinel_combine(num_ranks, num_topk, hidden, num_ring_tokens);
 
     // Load two packed weight slices per stage for wide decode and dense tiles.
@@ -653,12 +662,12 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
     const bool use_async_l2_release = async_l2_release_env >= 0 ? async_l2_release_env != 0 :
         sentinel_decode or hidden < 2 * intermediate_hidden or (hidden == 2 * intermediate_hidden and sm10x_arch != SM10xArch::SM107);
 
-    // Mode 3 uses the second half of the sentinel slots and a larger route array.
-    const int fast_dispatch_mode =
-        sentinel_decode and extended_dispatch ? 3 :
-        ((num_ranks > 1) and (num_tokens <= layout::kMaxFastDispatchTokens) and (not with_post_expert_norm))
-            ? ((num_tokens * num_topk <= num_dispatch_threads) ? 1 : 2)
-            : 0;
+    const bool use_fast_dispatch =
+        sentinel_decode or
+        (num_ranks > 1 and num_tokens <= layout::kMaxFastDispatchTokens and not with_post_expert_norm);
+    const auto dispatch_mode = not use_fast_dispatch ? MegaMoEDispatchMode::General :
+        (num_tokens * num_topk <= num_dispatch_threads) ? MegaMoEDispatchMode::SingleRound :
+                                                          MegaMoEDispatchMode::MultiRound;
 
     const auto config = MegaMoEConfig {
         block_m, block_n, block_k,
@@ -670,7 +679,7 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads,
         num_bytes_per_pull, num_pull_tokens,
         policy.mainloop, policy.use_simt_pull, use_l1_lead,
-        use_async_l2_release, fast_dispatch_mode, allow_atomic_peers, use_in_kernel_combine
+        use_async_l2_release, dispatch_mode, allow_atomic_peers, use_in_kernel_combine
     };
 
     // Print configs for the first time

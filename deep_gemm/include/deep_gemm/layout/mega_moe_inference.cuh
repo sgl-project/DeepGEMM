@@ -139,10 +139,13 @@ CUTLASS_HOST_DEVICE constexpr bool has_combine_space(uint32_t ring_tokens, uint3
     return ring_tokens / kMinCandidateBlockM + combine_mask_words(rows, hidden) <= MegaMoESignals::kNumMaxRingBlocks;
 }
 
+CUTLASS_HOST_DEVICE constexpr bool is_sentinel_shape(uint32_t num_ranks, uint32_t num_topk) {
+    return num_ranks > 1 and num_ranks <= static_cast<uint32_t>(kMaxSentinelRanks) and num_topk <= 16;
+}
+
 CUTLASS_HOST_DEVICE constexpr bool can_use_sentinel_combine(
     uint32_t num_ranks, uint32_t num_topk, uint32_t hidden, uint32_t num_ring_tokens) {
-    return num_ranks > 1 and num_ranks <= static_cast<uint32_t>(kMaxSentinelRanks) and
-           num_topk <= 16 and hidden % 256 == 0 and
+    return is_sentinel_shape(num_ranks, num_topk) and hidden % 256 == 0 and
            has_combine_space(num_ring_tokens, static_cast<uint32_t>(kMaxFastDispatchTokens) * num_topk, hidden);
 }
 

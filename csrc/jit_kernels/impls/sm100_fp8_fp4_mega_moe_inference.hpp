@@ -424,7 +424,7 @@ static void __instantiate_kernel() {{
     combine_epilogue.residual_out != nullptr ? "true" : "false",
     y.scalar_type() == torch::kFloat8_e4m3fn ? "true" : "false",
     config.use_async_l2_release ? "true" : "false",
-    config.fast_dispatch_mode,
+    to_dispatch_mode_name(config.dispatch_mode),
     config.allow_atomic_peers ? "true" : "false",
     config.use_in_kernel_combine ? "true" : "false"));
     // Launch

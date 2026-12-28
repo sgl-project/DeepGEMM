@@ -72,6 +72,13 @@ enum class MegaMoEMainloop {
     SM107K128       = 3,  // NVFP4/MXFP4 K=128, 2 MMAs per stage
 };
 
+// Small-batch tail-SM dispatch mode for MegaMoE
+enum class MegaMoEDispatchMode {
+    General     = 0,  // All SMs count into global counters; last SM publishes
+    SingleRound = 1,  // All routes fit in one dispatch thread round (`num_tokens * num_topk <= num_dispatch_threads`)
+    MultiRound  = 2,  // Tail SMs loop over routes without global atomics (up to 64 tokens, or 128 with extended sentinel)
+};
+
 constexpr CUTLASS_HOST_DEVICE int get_element_size(const MmaKind& mma_kind) {
     switch (mma_kind) {
         case MmaKind::BF16:     return 2;

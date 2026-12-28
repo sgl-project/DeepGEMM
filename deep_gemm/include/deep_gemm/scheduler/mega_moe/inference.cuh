@@ -224,7 +224,7 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t kNumSharedExperts = 0,
           bool kEnableLPTSwizzle = false,
           bool kL1Lead = false,
-          bool kDecode = false,
+          bool kUseLowLatencyPath = false,
           // BF16 contributes once per SM. FP8 dispatch aggregates on the sender.
           uint32_t kArrivalsPerRank = kNumSMs,
           uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExpertsPerRank, 32u),
@@ -362,7 +362,7 @@ struct MegaMoEScheduler {
 
     CUTLASS_DEVICE void fetch_expert_recv_count() {
         const uint32_t lane_idx = ptx::get_lane_idx();
-        if constexpr (kDecode) {
+        if constexpr (kUseLowLatencyPath) {
             // Issue independent groups of 32 loads before retrying any pending count.
             bool waiting;
             do {
@@ -767,11 +767,11 @@ struct MegaMoEScheduler {
         }
 
         // Wait dispatch's results
-        const auto clusters = kDecode ? get_num_domain_clusters() : 0u;
+        const auto clusters = kUseLowLatencyPath ? get_num_domain_clusters() : 0u;
         fetch_expert_recv_count();
-        const bool use_decode_queue = kDecode and num_total_m_blocks <= kNumRingBlocks;
+        const bool use_decode_queue = kUseLowLatencyPath and num_total_m_blocks <= kNumRingBlocks;
         if (not use_decode_queue)
-            init_l1_schedule(kDecode ? clusters : get_num_domain_clusters());
+            init_l1_schedule(kUseLowLatencyPath ? clusters : get_num_domain_clusters());
 
         // Generate routed tasks. Keep the original wait -> claim -> publish ordering:
         // `get_next_task()` advances global task counters and must not run before the
