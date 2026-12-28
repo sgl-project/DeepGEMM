@@ -156,13 +156,16 @@ struct MegaMoEEnvOverrides {
     bool print_configs = false;
 };
 
-static MegaMoEEnvOverrides read_mega_moe_env_overrides() {
+static MegaMoEEnvOverrides read_mega_moe_env_overrides(const SM10xArch& arch) {
     return {
         .tiles_override = deep_jit::get_env<std::string>("DG_MEGA_MOE_TILES"),
         .simt_pull = deep_jit::get_env<int>("DG_MEGA_MOE_SIMT_PULL", -1),
-        .enable_sm107_k64 = deep_jit::get_env<int>("DG_MEGA_MOE_SM107_K64", 1) != 0,
-        .enable_sm107_k128 = deep_jit::get_env<int>("DG_MEGA_MOE_SM107_K128", 1) != 0,
-        .enable_sm103_k96 = deep_jit::get_env<int>("DG_MEGA_MOE_SM103_K96", 1) != 0,
+        .enable_sm107_k64 = arch != SM10xArch::SM107 or
+                            deep_jit::get_env<int>("DG_MEGA_MOE_SM107_K64", 1) != 0,
+        .enable_sm107_k128 = arch != SM10xArch::SM107 or
+                             deep_jit::get_env<int>("DG_MEGA_MOE_SM107_K128", 1) != 0,
+        .enable_sm103_k96 = arch != SM10xArch::SM103 or
+                            deep_jit::get_env<int>("DG_MEGA_MOE_SM103_K96", 1) != 0,
         .enable_in_kernel_combine = deep_jit::get_env<int>("DG_MEGA_MOE_IN_KERNEL_COMBINE", 0) != 0,
         .pull_tokens = deep_jit::get_env<int>("DG_MEGA_MOE_PULL_TOKENS", 1),
         .l1_lead = deep_jit::get_env<int>("DG_MEGA_MOE_L1_LEAD", -1),
@@ -181,7 +184,7 @@ static bool can_use_block_m_256(const SM10xArch& arch, const MmaKind& mma_kind) 
 }
 
 static bool can_use_block_m_256(const MmaKind& mma_kind) {
-    return can_use_block_m_256(get_sm10x_arch(), mma_kind);
+    return mma_kind == MmaKind::NVFP4 and can_use_block_m_256(get_sm10x_arch(), mma_kind);
 }
 
 static int get_smem_capacity_for_mega_moe(const SM10xArch& arch, const int& block_m, const bool& use_simt_pull) {
@@ -289,6 +292,10 @@ static bool is_mega_moe_config_legal(
     const int min_stages = config.mainloop == MegaMoEMainloop::SM103UltraK96 ? 3 : 2;
     const int smem_capacity = get_smem_capacity_for_mega_moe(arch, config.block_m, config.use_simt_pull);
     return valid_block_m and
+           config.block_m % 16 == 0 and
+           config.block_k > 0 and
+           cfg.hidden % config.block_k == 0 and
+           cfg.intermediate_hidden % config.block_k == 0 and
            config.num_ring_tokens % config.block_m == 0 and
            (config.block_m != 256 or legal.can_use_block_m_256) and
            config.block_n == 128 and
@@ -398,7 +405,7 @@ static MegaMoEArchPolicy select_mega_moe_arch_policy(
 static MegaMoEArchPolicy get_mega_moe_arch_policy(
     const SM10xArch& arch, const MegaMoEConfigParams& cfg, const MegaMoETileParams& tile) {
     return select_mega_moe_arch_policy(
-        arch, cfg, tile, get_mega_moe_legality(arch, cfg), read_mega_moe_env_overrides());
+        arch, cfg, tile, get_mega_moe_legality(arch, cfg), read_mega_moe_env_overrides(arch));
 }
 
 static std::optional<int> get_smem_mode_for_mega_moe(const int& smem_size) {
@@ -502,7 +509,7 @@ static bool is_nvfp4_mma_kind(const MmaKind& mma_kind) {
 }
 
 static std::tuple<int, int, int, int, int, int> select_mega_moe_block_config(
-    const SM10xArch& arch,
+    const std::optional<SM10xArch>& arch,
     const int& num_ranks, const int& num_experts,
     const int& num_max_tokens_per_rank, const int& num_topk,
     const int& num_tokens,
@@ -511,6 +518,13 @@ static std::tuple<int, int, int, int, int, int> select_mega_moe_block_config(
     const bool& allow_large_block_m = false,
     const bool& allow_small_decode_block_m = false,
     const std::string& tiles_override = "") {
+    std::optional<SM10xArch> resolved_arch = arch;
+    const auto get_arch = [&]() -> SM10xArch {
+        if (not resolved_arch.has_value())
+            resolved_arch = get_sm10x_arch();
+        return *resolved_arch;
+    };
+
     // Experts receive tokens from every rank, so an idle or lightly loaded rank still computes remote load.
     // Without a caller hint, assume all ranks match the local count.
     DG_HOST_ASSERT(not global_num_tokens.has_value() or
@@ -538,7 +552,7 @@ static std::tuple<int, int, int, int, int, int> select_mega_moe_block_config(
     // launches and shared scale layout queries.
     if (mma_kind == MmaKind::MXFP8FP4 and layout::is_sentinel_shape(num_ranks, num_topk) and
         num_tokens <= layout::kMaxFastDispatchTokens and num_expected_tokens > 2 and num_expected_tokens <= 16 and
-        (allow_small_decode_block_m or arch == SM10xArch::SM107))
+        (allow_small_decode_block_m or get_arch() == SM10xArch::SM107))
         block_m = num_expected_tokens <= 4 ? 16 : 32;
     if (num_expected_tokens > 24) {
         int num_blocks = static_cast<int>(std::ceil(num_covered_tokens / 240));
@@ -552,18 +566,19 @@ static std::tuple<int, int, int, int, int, int> select_mega_moe_block_config(
         // Fit moderate skew in a single tile without paying for 128 rows.
         if (mma_kind == MmaKind::MXFP8FP4 and layout::can_use_extended_sentinel(num_ranks, num_topk) and
             num_tokens <= layout::kMaxExtendedDispatchTokens and block_m == 128 and
-            num_covered_tokens <= 96 and arch == SM10xArch::SM107)
+            num_covered_tokens <= 96 and get_arch() == SM10xArch::SM107)
             block_m = 96;
         // NVFP4: 192-row tiles measured faster than 240-row tiles at uniform and skewed routing,
         // including loads where they need more M blocks
         if (mma_kind == MmaKind::NVFP4)
             block_m = std::min(block_m, 192);
         // SM103 NVFP4: 240-row tiles (fewer weight reloads) win once experts average 640 rows
-        if (allow_large_block_m and mma_kind == MmaKind::NVFP4 and arch == SM10xArch::SM103 and
-                num_expected_tokens >= 640)
+        if (allow_large_block_m and mma_kind == MmaKind::NVFP4 and num_expected_tokens >= 640 and
+                get_arch() == SM10xArch::SM103)
             block_m = 240;
         // SM107 NVFP4: 256-row tiles (more MMA work per stage handshake) win once experts average 256 rows
-        if (allow_large_block_m and can_use_block_m_256(arch, mma_kind) and num_expected_tokens >= 256)
+        if (allow_large_block_m and mma_kind == MmaKind::NVFP4 and num_expected_tokens >= 256 and
+                can_use_block_m_256(get_arch(), mma_kind))
             block_m = 256;
     }
 
@@ -611,7 +626,7 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
     const bool& allow_large_block_m = false,
     const bool& allow_small_decode_block_m = false) {
     return select_mega_moe_block_config(
-        get_sm10x_arch(), num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_tokens,
+        std::nullopt, num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_tokens,
         mma_kind, global_num_tokens, allow_large_block_m, allow_small_decode_block_m,
         deep_jit::get_env<std::string>("DG_MEGA_MOE_TILES"));
 }
@@ -845,8 +860,9 @@ static MegaMoEConfig select_mega_moe_config(
 }
 
 static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
-    const auto env = read_mega_moe_env_overrides();
-    const auto config = select_mega_moe_config(get_sm10x_arch(), cfg, env);
+    const auto arch = get_sm10x_arch();
+    const auto env = read_mega_moe_env_overrides(arch);
+    const auto config = select_mega_moe_config(arch, cfg, env);
 
     // Print configs for the first time
     if (env.print_configs) {

@@ -13,6 +13,7 @@ from torch.utils.cpp_extension import CUDA_HOME
 
 
 _PROBE_SOURCE = r'''
+#include <cstdlib>
 #include <iostream>
 #include <csrc/jit_kernels/heuristics/mega_moe.hpp>
 
@@ -224,18 +225,26 @@ static void check_arch_policies_and_fallbacks() {
     }
     // Env overrides: pull_tokens, l1_lead, l2_async_release, simt_pull.
     {
-        const auto p = make_params(8, 64, 2048, 512, 8, 4096, 4096, MmaKind::NVFP4, true, 16,
-                                   false, true, false, false, true, true, 0, std::nullopt, SM10xArch::SM100);
+        // One-shot full-pool pull (4096 / 256 = 16 <= 32) stays at num_pull_tokens == 1.
+        const auto p_full = make_params(8, 64, 2048, 512, 8, 4096, 4096, MmaKind::NVFP4, true, 16,
+                                        false, true, false, false, true, true, 0, std::nullopt, SM10xArch::SM100);
         MegaMoEEnvOverrides ov{};
         ov.simt_pull = 0;
         ov.pull_tokens = 64;  // clamped to <= 32 and SMEM budget
         ov.l1_lead = 1;
         ov.l2_async_release = 0;
-        const auto c = select_mega_moe_config(SM10xArch::SM100, p, ov);
-        DG_HOST_ASSERT(not c.use_simt_pull);
-        DG_HOST_ASSERT(c.num_pull_tokens >= 1 and c.num_pull_tokens <= 32);
-        DG_HOST_ASSERT(c.use_l1_lead);
-        DG_HOST_ASSERT(not c.use_async_l2_release);
+        const auto c_full = select_mega_moe_config(SM10xArch::SM100, p_full, ov);
+        DG_HOST_ASSERT(not c_full.use_simt_pull);
+        DG_HOST_ASSERT(c_full.num_pull_tokens == 1);
+        DG_HOST_ASSERT(c_full.use_l1_lead);
+        DG_HOST_ASSERT(not c_full.use_async_l2_release);
+
+        // Larger intermediate (9216 / 256 = 36 > 32) exercises batched TMA pull.
+        auto p_batched = p_full;
+        p_batched.intermediate_hidden = 9216;
+        const auto c_batched = select_mega_moe_config(SM10xArch::SM100, p_batched, ov);
+        DG_HOST_ASSERT(not c_batched.use_simt_pull);
+        DG_HOST_ASSERT(c_batched.num_pull_tokens > 1 and c_batched.num_pull_tokens <= 32);
     }
     // All 4 MMA kinds across all 3 archs pass `is_mega_moe_config_legal`.
     for (const auto& arch : {SM10xArch::SM100, SM10xArch::SM103, SM10xArch::SM107}) {
@@ -293,10 +302,49 @@ static void check_illegal_configs_rejected() {
         bad.block_m = 256;
         DG_HOST_ASSERT(not is_mega_moe_config_legal(SM10xArch::SM103, p_sm103, bad));
     }
+    // Kernel requires BLOCK_M % 16 == 0 (reject DG_MEGA_MOE_TILES=2,8,8,256,1).
+    {
+        auto bad = good;
+        bad.mainloop = MegaMoEMainloop::Default;
+        bad.block_m = 8;
+        bad.load_block_m = 4;
+        bad.store_block_m_l1 = bad.store_block_m_l2 = 8;
+        bad.num_epilogue_threads = 128;
+        DG_HOST_ASSERT(not is_mega_moe_config_legal(SM10xArch::SM107, p, bad));
+    }
+    // Scheduler requires hidden % block_k == 0 and intermediate_hidden % block_k == 0
+    // (reject DG_MEGA_MOE_TILES=2,64,16,256,2 when intermediate_hidden=2176).
+    {
+        auto p_bad_inter = p;
+        p_bad_inter.intermediate_hidden = 2176;
+        auto bad = good;
+        bad.mainloop = MegaMoEMainloop::Default;
+        bad.block_k = 256;
+        DG_HOST_ASSERT(not is_mega_moe_config_legal(SM10xArch::SM107, p_bad_inter, bad));
+
+        auto p_bad_hidden = p;
+        p_bad_hidden.hidden = 7040;
+        DG_HOST_ASSERT(not is_mega_moe_config_legal(SM10xArch::SM107, p_bad_hidden, bad));
+    }
+}
+
+static void check_lazy_arch_and_env_parsing() {
+    // Public queries that do not need the architecture must not initialize CUDA/JIT.
+    DG_HOST_ASSERT(std::get<1>(get_block_config_for_mega_moe(
+        8, 256, 512, 8, 1, MmaKind::MXFP8FP4, std::nullopt)) == 16);
+    DG_HOST_ASSERT(not can_use_block_m_256(MmaKind::BF16));
+    DG_HOST_ASSERT(not can_use_block_m_256(MmaKind::MXFP8FP4));
+
+    // Arch-specific env vars must not be parsed on other arches.
+    DG_HOST_ASSERT(setenv("DG_MEGA_MOE_SM107_K64", "", 1) == 0);
+    const auto sm100_env = read_mega_moe_env_overrides(SM10xArch::SM100);
+    DG_HOST_ASSERT(unsetenv("DG_MEGA_MOE_SM107_K64") == 0);
+    DG_HOST_ASSERT(sm100_env.enable_sm107_k64);
 }
 
 extern "C" int run_sm100_config_tests() {
     try {
+        check_lazy_arch_and_env_parsing();
         check_collective_invariance();
         check_legality_boundaries();
         check_arch_policies_and_fallbacks();
