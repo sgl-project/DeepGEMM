@@ -386,6 +386,11 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      combine_epilogue: Optional[MegaMoECombineEpilogue] = None):
     """Launch MegaMoE with the buffer's activation and activation-specific math by default.
 
+    Set DG_MEGA_MOE_IN_KERNEL_COMBINE=1 on every rank to opt into BF16 atomic accumulation
+    for eligible outputs of up to 128 local tokens on SM10x. This changes rounding compared with
+    the default FP32 combine. Larger peers still receive ordinary per-route outputs. If the ring
+    leaves too little space for both atomic buffers, the kernel uses the default combine.
+
     2D FP32 post-norm gains fuse before transport, with RMS computed from pre-gain values.
     Nonzero products must be normal finite FP32/BF16; FP8 tile scales and reciprocals must also be normal finite,
     and dequantized normalized results BF16-finite after rounding. Zero tiles are valid; ranges are caller-checked.

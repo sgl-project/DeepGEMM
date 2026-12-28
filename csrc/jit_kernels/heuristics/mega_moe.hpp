@@ -33,6 +33,15 @@ static std::string to_mainloop_name(const MegaMoEMainloop& mainloop) {
     DG_HOST_UNREACHABLE("Unknown mainloop");
 }
 
+static std::string to_dispatch_mode_name(const MegaMoEDispatchMode& mode) {
+    switch (mode) {
+        case MegaMoEDispatchMode::General:      return "MegaMoEDispatchMode::General";
+        case MegaMoEDispatchMode::SingleRound:  return "MegaMoEDispatchMode::SingleRound";
+        case MegaMoEDispatchMode::MultiRound:   return "MegaMoEDispatchMode::MultiRound";
+    }
+    DG_HOST_UNREACHABLE("Unknown dispatch mode");
+}
+
 struct MegaMoEConfig {
     // Block tiling
     int block_m, block_n, block_k;
@@ -71,6 +80,13 @@ struct MegaMoEConfig {
     // Non-blocking L1 -> L2 readiness release
     bool use_async_l2_release;
 
+    // Small-B tail-SM fast dispatch
+    MegaMoEDispatchMode dispatch_mode;
+
+    // Opt-in small-B in-kernel v4.bf16x2 combine (`DG_MEGA_MOE_IN_KERNEL_COMBINE=1`)
+    bool allow_atomic_peers;
+    bool use_in_kernel_combine;
+
     friend std::ostream& operator << (std::ostream& os, const MegaMoEConfig& config) {
         os << "MegaMoEConfig("
            << "block_m=" << config.block_m << ", block_n=" << config.block_n << ", block_k=" << config.block_k
@@ -89,7 +105,10 @@ struct MegaMoEConfig {
            << ", mainloop=" << to_mainloop_name(config.mainloop)
            << ", use_simt_pull=" << config.use_simt_pull
            << ", use_l1_lead=" << config.use_l1_lead
-           << ", use_async_l2_release=" << config.use_async_l2_release << ")";
+           << ", use_async_l2_release=" << config.use_async_l2_release
+           << ", dispatch_mode=" << to_dispatch_mode_name(config.dispatch_mode)
+           << ", allow_atomic_peers=" << config.allow_atomic_peers
+           << ", use_in_kernel_combine=" << config.use_in_kernel_combine << ")";
         return os;
     }
 };
@@ -116,6 +135,9 @@ struct MegaMoEConfigParams {
     bool has_shared = false;
     bool is_gated = true;
     bool use_fp8_combine = false;
+    bool with_post_expert_norm = false;
+    bool allow_in_kernel_combine = false;
+    bool native_weight_layout = false;
 };
 
 // Architecture-specific MegaMoE policy (SM100 / SM103 / SM107)
@@ -150,7 +172,8 @@ static MegaMoEArchPolicy get_mega_moe_arch_policy(
     };
     switch (arch) {
         case SM10xArch::SM107: {
-            const auto mainloop = use(MegaMoEMainloop::SM107PackedK64, "DG_MEGA_MOE_SM107_K64") ? MegaMoEMainloop::SM107PackedK64 :
+            const bool packed_tile = tile.block_k == 128 or (cfg.native_weight_layout and not cfg.has_shared);
+            const auto mainloop = packed_tile and use(MegaMoEMainloop::SM107PackedK64, "DG_MEGA_MOE_SM107_K64") ? MegaMoEMainloop::SM107PackedK64 :
                                   use(MegaMoEMainloop::SM107K128, "DG_MEGA_MOE_SM107_K128") ? MegaMoEMainloop::SM107K128 :
                                   MegaMoEMainloop::Default;
             // Packed FP4 weight stages fit the normal SMEM budget and take the SIMT pull. The TMA pull gets oversized SMEM,
@@ -316,7 +339,8 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
     const int& num_tokens,
     const MmaKind& mma_kind,
     const std::optional<int64_t>& global_num_tokens,
-    const bool& allow_large_block_m = false) {
+    const bool& allow_large_block_m = false,
+    const bool& allow_small_decode_block_m = false) {
     // Experts receive tokens from every rank, so an idle or lightly loaded rank still computes remote load.
     // Without a caller hint, assume all ranks match the local count.
     DG_HOST_ASSERT(not global_num_tokens.has_value() or
@@ -336,9 +360,16 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
     // per expert and the smallest tile covering them: one block up to 192 rows, then blocks of up to 240 rows
     // (NVFP4 caps them at 192 rows). A single 240-row block per expert only pays off with many local experts
     // (about 14 or more blocks per rank).
-    // Decode-sized loads use 64 rows: real routing concentrates on a few hot experts, which smaller tiles split
-    // into several M blocks. At most 2 expected tokens keep 16, where 64 rows lose under any routing.
+    // Start with 64 rows for decode to avoid splitting hot experts over
+    // several M blocks. At most two expected tokens use 16 rows.
     int block_m = num_expected_tokens <= 2 ? 16 : 64;
+    // FP8 x FP4 decode benefits from smaller activation tiles without shared
+    // experts (or on SM107). Keep 64-row tiles for SM100/SM103 shared-expert
+    // launches and shared scale layout queries.
+    if (mma_kind == MmaKind::MXFP8FP4 and layout::is_sentinel_shape(num_ranks, num_topk) and
+        num_tokens <= layout::kMaxFastDispatchTokens and num_expected_tokens > 2 and num_expected_tokens <= 16 and
+        (allow_small_decode_block_m or get_sm10x_arch() == SM10xArch::SM107))
+        block_m = num_expected_tokens <= 4 ? 16 : 32;
     if (num_expected_tokens > 24) {
         int num_blocks = static_cast<int>(std::ceil(num_covered_tokens / 240));
         if (num_blocks == 1 and num_covered_tokens > 192 and num_experts / num_ranks < 14)
@@ -348,6 +379,11 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
             if (num_blocks * candidate >= num_covered_tokens)
                 break;
         }
+        // Fit moderate skew in a single tile without paying for 128 rows.
+        if (mma_kind == MmaKind::MXFP8FP4 and layout::can_use_extended_sentinel(num_ranks, num_topk) and
+            num_tokens <= layout::kMaxExtendedDispatchTokens and block_m == 128 and
+            num_covered_tokens <= 96 and get_sm10x_arch() == SM10xArch::SM107)
+            block_m = 96;
         // NVFP4: 192-row tiles measured faster than 240-row tiles at uniform and skewed routing,
         // including loads where they need more M blocks
         if (mma_kind == MmaKind::NVFP4)
@@ -364,7 +400,7 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
     // Must divide `WG_BLOCK_M` (= block_m / 2), which pins each arm: 240 -> 120 and
     // 128 -> 64 cannot take 48, 192 -> 96 can and halves its store iterations.
     // Use smaller, asymmetric store blocks at FP8xFP4 prefill to save shared memory for sufficient TMA pipeline depth
-    int store_block_m_l1 = block_m <= 16 ? 8 : block_m <= 64 ? 16 : block_m <= 128 ? 32 : block_m <= 192 ? 48 :
+    int store_block_m_l1 = block_m <= 16 ? 8 : block_m <= 96 ? 16 : block_m <= 128 ? 32 : block_m <= 192 ? 48 :
                            mma_kind == MmaKind::MXFP8FP4 ? 24 : 40;
     int store_block_m_l2 = (block_m == 240 and mma_kind == MmaKind::MXFP8FP4) ? 8 : store_block_m_l1;
     int block_k = 128 * 8 / get_element_bits(mma_kind);
@@ -499,14 +535,16 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
                  num_ring_tokens, num_sf_ring_tokens,
                  mma_kind, global_num_tokens,
                  fp4_weights, gran_k, has_shared, is_gated,
-                 use_fp8_combine] = cfg;
+                 use_fp8_combine, with_post_expert_norm,
+                 allow_in_kernel_combine, native_weight_layout] = cfg;
 
     // Block config: SM103 240-row and SM107 256-row NVFP4 tiles only with intermediates of 4096 or more (narrower ones
     // measured flat or slower on SM107), and without shared experts
     const bool allow_large_block_m = intermediate_hidden >= 4096 and not has_shared;
+    const bool allow_small_decode_block_m = not has_shared;
     auto [cluster_size, block_m, store_block_m_l1, store_block_m_l2, block_k, num_epilogue_threads] =
         get_block_config_for_mega_moe(num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_tokens,
-                                      mma_kind, global_num_tokens, allow_large_block_m);
+                                      mma_kind, global_num_tokens, allow_large_block_m, allow_small_decode_block_m);
     DG_HOST_ASSERT(num_ring_tokens % block_m == 0);
     const int block_n = 128;
     const int load_block_m = block_m / 2;
@@ -542,6 +580,41 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         .num_bytes_per_pull = num_bytes_per_pull,
         .has_tile_override = has_tile_override,
     });
+
+    // The opt-in is collective. Even a prefill rank must be able to return
+    // BF16 atomics to a small peer. Only the receiver applies the batch limit.
+    const bool can_custom_combine =
+        allow_in_kernel_combine and num_ranks > 1 and
+        not has_shared and not use_fp8_combine and not with_post_expert_norm;
+    const bool allow_atomic_peers =
+        can_custom_combine and num_topk >= 2 and
+        layout::has_combine_space(num_ring_tokens, 2 * layout::kMaxAtomicCombineTokens, hidden) and
+        deep_jit::get_env<int>("DG_MEGA_MOE_IN_KERNEL_COMBINE", 0) != 0;
+    const bool use_in_kernel_combine = allow_atomic_peers and num_tokens <= layout::kMaxAtomicCombineTokens;
+
+    const int max_sentinel_tokens = layout::can_use_extended_sentinel(num_ranks, num_topk)
+        ? layout::kMaxExtendedDispatchTokens : layout::kMaxFastDispatchTokens;
+    const bool sentinel_decode =
+        can_custom_combine and not allow_atomic_peers and num_tokens <= max_sentinel_tokens and
+        layout::can_use_sentinel_combine(num_ranks, num_topk, hidden, num_ring_tokens);
+
+    // Load two packed weight slices per stage for wide decode and dense tiles.
+    // Keep the original 64-element MMA order and one scale word per 128 elements.
+    const bool wide_decode = sentinel_decode and num_topk <= 8 and hidden >= 7168;
+    if (policy.mainloop == MegaMoEMainloop::SM107PackedK64 and policy.use_simt_pull and
+        not has_tile_override and native_weight_layout and not has_shared and
+        num_ranks > 16 and num_ranks <= layout::kMaxSentinelRanks and
+        (wide_decode or block_m == 96 or block_m == 128) and hidden % 256 == 0 and intermediate_hidden % 256 == 0)
+        block_k = 256;
+
+    // Use one warpgroup for the two stores of a small tile. Larger batches
+    // keep both warpgroups for combine, with shorter stores on 32-row tiles.
+    if (sentinel_decode and not has_tile_override and block_m <= 32) {
+        if (num_tokens <= 16)
+            num_epilogue_threads = 128;
+        else if (block_m == 32)
+            policy.store_block_m_l1 = policy.store_block_m_l2 = 8;
+    }
 
     // Opt-in: whole tokens of one pull chunk batch into one TMA transaction (not the SIMT pull, nor the one-shot full-pool pull).
     // A batch must not wait on its own unpublished tokens, so require the ring to cover the full pool.
@@ -587,7 +660,14 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
     // Async L1 -> L2 release: gated by measured perf, `DG_MEGA_MOE_L2_ASYNC_RELEASE=0/1` overrides
     const int async_l2_release_env = deep_jit::get_env<int>("DG_MEGA_MOE_L2_ASYNC_RELEASE", -1);
     const bool use_async_l2_release = async_l2_release_env >= 0 ? async_l2_release_env != 0 :
-        hidden < 2 * intermediate_hidden or (hidden == 2 * intermediate_hidden and sm10x_arch != SM10xArch::SM107);
+        sentinel_decode or hidden < 2 * intermediate_hidden or (hidden == 2 * intermediate_hidden and sm10x_arch != SM10xArch::SM107);
+
+    const bool use_fast_dispatch =
+        sentinel_decode or
+        (num_ranks > 1 and num_tokens <= layout::kMaxFastDispatchTokens and not with_post_expert_norm);
+    const auto dispatch_mode = not use_fast_dispatch ? MegaMoEDispatchMode::General :
+        (num_tokens * num_topk <= num_dispatch_threads) ? MegaMoEDispatchMode::SingleRound :
+                                                          MegaMoEDispatchMode::MultiRound;
 
     const auto config = MegaMoEConfig {
         block_m, block_n, block_k,
@@ -599,7 +679,7 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads,
         num_bytes_per_pull, num_pull_tokens,
         policy.mainloop, policy.use_simt_pull, use_l1_lead,
-        use_async_l2_release
+        use_async_l2_release, dispatch_mode, allow_atomic_peers, use_in_kernel_combine
     };
 
     // Print configs for the first time

@@ -72,6 +72,13 @@ enum class MegaMoEMainloop {
     SM107K128       = 3,  // NVFP4/MXFP4 K=128, 2 MMAs per stage
 };
 
+// Small-batch tail-SM dispatch mode for MegaMoE
+enum class MegaMoEDispatchMode {
+    General     = 0,  // All SMs count into global counters; last SM publishes
+    SingleRound = 1,  // All routes fit in one dispatch thread round (`num_tokens * num_topk <= num_dispatch_threads`)
+    MultiRound  = 2,  // Tail SMs loop over routes without global atomics (up to 64 tokens, or 128 with extended sentinel)
+};
+
 constexpr CUTLASS_HOST_DEVICE int get_element_size(const MmaKind& mma_kind) {
     switch (mma_kind) {
         case MmaKind::BF16:     return 2;
@@ -111,7 +118,7 @@ CUTLASS_HOST_DEVICE constexpr bool is_mega_moe_mainloop_valid(
             return true;
         case MegaMoEMainloop::SM107PackedK64:
             return arch == SM10xArch::SM107 and fp4_weights and mma_kind == MmaKind::MXFP8FP4 and
-                   block_k == 128 and gran_k == 32;
+                   (block_k == 128 or block_k == 256) and gran_k == 32;
         case MegaMoEMainloop::SM103UltraK96:
             // `block_m <= 192` leaves 2 TMEM SF slots; 3-stage groups need >= 3 stages
             return arch == SM10xArch::SM103 and mma_kind == MmaKind::NVFP4 and
