@@ -125,7 +125,9 @@ struct MQALogitsConfig {
     static constexpr int num_specialized_threads = kMQALogitsNumSpecializedThreads;
     static constexpr int num_math_threads = (kMQALogitsSplitKV / 128) * 128;
 
-    MQALogitsConfig(const int& num_heads, const int& head_dim, const at::ScalarType& qk_dtype, const bool& is_paged):
+    // `num_q_tokens_per_request` (paged only, 0 if unknown) is the query row count every request has, e.g. 1 + draft tokens
+    MQALogitsConfig(const int& num_heads, const int& head_dim, const at::ScalarType& qk_dtype, const bool& is_paged,
+                    const int& num_q_tokens_per_request = 0):
             is_fp4(qk_dtype == kPackedFP4), is_paged(is_paged), num_heads(num_heads), head_dim(head_dim),
             block_q(get_mqa_logits_block_q(num_heads)) {
         DG_HOST_ASSERT(qk_dtype == kPackedFP4 or qk_dtype == torch::kFloat8_e4m3fn);
@@ -136,8 +138,12 @@ struct MQALogitsConfig {
         umma_n = align(block_q * num_heads, 8);
         num_q_stages = is_fp4 ? 2 : 3;
         num_kv_stages = is_fp4 ? 8 : 3;
-        // Paged FP4 on 10.7 runs 4-split chunks, and so a 4-stage KV ring, inside the 8-stage allocation
-        splits_per_chunk = is_fp4 and is_paged and SM107ArchSpec::is_current() ? 4 : kMQALogitsSplitsPerChunk;
+        // Paged FP4 on 10.7 runs 4-split chunks, and so a 4-stage KV ring, inside the 8-stage allocation, unless every
+        // request is known to span 2+ Q blocks: those reuse each chunk's KV across their Q blocks, and 8-split chunks
+        // halve the chunk boundaries
+        const bool is_multi_q_block = num_q_tokens_per_request > block_q;
+        splits_per_chunk = is_fp4 and is_paged and SM107ArchSpec::is_current() and not is_multi_q_block ?
+            4 : kMQALogitsSplitsPerChunk;
     }
 
     const char* qk_dtype_name() const {

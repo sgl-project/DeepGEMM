@@ -142,9 +142,13 @@ try:
         d_data, d_sf = d if isinstance(d, (tuple, list)) else (d, None)
         _C.fp8_einsum(expr, a_data, a_sf, b_data, b_sf, d_data, d_sf, c, recipe, *_encode_epilogue(epilogue))
 
-    def _fp8_fp4_paged_mqa_logits(q, kv_cache, weights, context_lens, block_table, schedule_meta, max_context_len, indices=None):
+    # `num_q_tokens_per_request`: the query row count every request has (e.g. 1 + draft tokens), 0 if unknown or mixed.
+    # It only selects a tuning; the logits do not depend on it
+    def _fp8_fp4_paged_mqa_logits(q, kv_cache, weights, context_lens, block_table, schedule_meta, max_context_len, indices=None,
+                                  num_q_tokens_per_request=0):
         (q, q_sf) = q if isinstance(q, (tuple, list)) else (q, None)
-        return _C.fp8_fp4_paged_mqa_logits(q, q_sf, kv_cache, weights, context_lens, block_table, schedule_meta, max_context_len, indices)
+        return _C.fp8_fp4_paged_mqa_logits(q, q_sf, kv_cache, weights, context_lens, block_table, schedule_meta, max_context_len, indices,
+                                           num_q_tokens_per_request)
 
     def _fp8_fp4_mqa_logits(q, kv, weights, cu_seq_len_k_start, cu_seq_len_k_end, max_seqlen_k, schedule_meta=None):
         (q, q_sf), (kv_data, kv_sf) = (q if isinstance(q, (tuple, list)) else (q, None)), _parse_tensor_or_tuple(kv)

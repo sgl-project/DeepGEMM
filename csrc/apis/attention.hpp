@@ -210,7 +210,8 @@ static torch::Tensor fp8_fp4_paged_mqa_logits(const std::tuple<torch::Tensor, st
                                               const torch::Tensor& block_table,
                                               const torch::Tensor& schedule_meta,
                                               const int& max_context_len,
-                                              const std::optional<torch::Tensor>& indices) {
+                                              const std::optional<torch::Tensor>& indices,
+                                              const int& num_q_tokens_per_request) {
     const auto [q_fp, q_sf] = q;
     const auto qk_dtype = q_fp.scalar_type();
     const bool is_fp4 = qk_dtype == kPackedFP4;
@@ -225,7 +226,7 @@ static torch::Tensor fp8_fp4_paged_mqa_logits(const std::tuple<torch::Tensor, st
 
     // Check Q, SF Q and weights
     const auto [batch_size, next_n, num_heads, head_dim] = get_logical_shape<4>(q_fp);
-    DG_HOST_ASSERT(next_n >= 1);
+    DG_HOST_ASSERT(next_n >= 1 and num_q_tokens_per_request >= 0);
     check_mqa_logits_q_and_weights(q_fp, q_sf, weights, batch_size * next_n, num_heads, head_dim, arch_major);
 
     // Check fused KV cache
@@ -304,7 +305,7 @@ static torch::Tensor fp8_fp4_paged_mqa_logits(const std::tuple<torch::Tensor, st
 
     // Dispatch implementation
     if (arch_major == 10) {
-        const MQALogitsConfig config(num_heads, head_dim, qk_dtype, true);
+        const MQALogitsConfig config(num_heads, head_dim, qk_dtype, true, num_q_tokens_per_request);
         sm100_paged_mqa_logits(config, q_fp, q_sf.value(), kv_cache, kv_cache_sf, weights, context_lens, logits,
                                block_table, indices_tensor, schedule_meta, batch_size, num_kv_blocks, block_kv,
                                aligned_max_context_len, block_table_stride);
@@ -862,7 +863,8 @@ static void register_apis(pybind11::module_& m) {
           py::arg("q"), py::arg("kv_cache"), py::arg("weights"),
           py::arg("context_lens"), py::arg("block_table"), py::arg("schedule_meta"),
           py::arg("max_context_len"),
-          py::arg("indices") = std::nullopt);
+          py::arg("indices") = std::nullopt,
+          py::arg("num_q_tokens_per_request") = 0);
     m.def("get_sparse_mqa_logits_metadata", &get_sparse_mqa_logits_metadata,
           py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"), py::arg("num_kv_tokens"),
           py::arg("sparse_kv_block_indices"), py::arg("qk_dtype"), py::arg("sparse_block_kv"),

@@ -455,6 +455,64 @@ def test_paged_mqa_logits():
     print()
 
 
+def test_paged_mqa_logits_rows_per_request_hint():
+    # `num_q_tokens_per_request` only selects a tuning (the KV chunk size of paged FP4 on SM107): with and without it the
+    # logits must match the reference and each other bit for bit. The output buffer is NaN-poisoned before every call
+    if get_arch_major() != 10:
+        return
+    print('Testing Paged MQA Logits rows-per-request hint:')
+    num_heads, head_dim, block_kv, split_kv = 32, 128, 64, 384
+    for fmt, dtype in mqa_logits_formats():
+        for num_requests, rows, avg_kv in ((32, 8, 32768), (64, 6, 16384), (48, 4, 32768), (16, 16, 65536)):
+            indices = torch.arange(num_requests, device='cuda', dtype=torch.int).repeat_interleave(rows)
+            num_q_tokens = num_requests * rows
+            request_lens = torch.randint(int(0.7 * avg_kv), int(1.3 * avg_kv), (num_requests, ), device='cuda', dtype=torch.int)
+            offsets_from_last = (rows - 1 - torch.arange(rows, device='cuda', dtype=torch.int)).repeat(num_requests)
+            context_lens_2d = (request_lens.repeat_interleave(rows) - offsets_from_last).int().view(-1, 1)
+
+            num_blocks_per_request = ceil_div(request_lens, block_kv)
+            max_model_len = num_blocks_per_request.max().item() * block_kv
+            num_total_blocks = num_blocks_per_request.sum().item()
+            kv_cache = torch.randn((num_total_blocks, block_kv, 1, head_dim), device='cuda', dtype=torch.bfloat16)
+            block_table = torch.zeros((num_requests, num_blocks_per_request.max().item()), device='cuda', dtype=torch.int)
+            block_idx_pool = torch.randperm(num_total_blocks, device='cuda', dtype=torch.int)
+            offset = 0
+            for i, num_blocks in enumerate(num_blocks_per_request.tolist()):
+                block_table[i, :num_blocks] = block_idx_pool[offset:offset + num_blocks]
+                offset += num_blocks
+            block_table = block_table.repeat_interleave(rows, dim=0)
+
+            q = torch.randn((num_q_tokens, 1, num_heads, head_dim), device='cuda', dtype=torch.bfloat16)
+            kernel_weights = to_mqa_weights(torch.randn((num_q_tokens, num_heads), device='cuda', dtype=dtype))
+            kv_cache_cast = {'fp8': kv_cache_cast_to_fp8, 'mxfp4': kv_cache_cast_to_mxfp4, 'mxfp8': kv_cache_cast_to_mxfp8}[fmt]
+            q_in, q_simulated = quantize_mqa_q(q, fmt)
+            kv_in, kv_simulated = kv_cache_cast(kv_cache)
+            simulated_logits = ref_paged_mqa_logits(q_simulated, kv_simulated, kernel_weights.float(), context_lens_2d,
+                                                    block_table, max_model_len)
+            valid = torch.arange(max_model_len, device='cuda')[None, :] < context_lens_2d
+            schedule_meta = deep_gemm.get_paged_mqa_logits_metadata(context_lens_2d, block_kv, deep_gemm.get_num_sms(), indices)
+
+            outputs = []
+            for hint in (0, rows):
+                # NaN-poison the block the caching allocator hands to the kernel's output (same shape: the row stride
+                # holds whole 384-token splits in 1024-byte multiples, i.e. 1536 BF16 elements)
+                torch.cuda.empty_cache()
+                poison = torch.full((num_q_tokens, ceil_div(max_model_len, 1536) * 1536), float('nan'), device='cuda', dtype=dtype)
+                poison_ptr = poison.data_ptr()
+                del poison
+                logits = deep_gemm.fp8_fp4_paged_mqa_logits(q_in, kv_in, kernel_weights, context_lens_2d, block_table,
+                                                            schedule_meta, max_model_len, indices, num_q_tokens_per_request=hint)
+                assert logits.data_ptr() == poison_ptr, 'the output did not reuse the poisoned block'
+                valid_logits = logits.float()[valid]
+                assert torch.isfinite(valid_logits).all(), f'{fmt} rows={rows} hint={hint}: non-finite valid logit'
+                diff = calc_diff(valid_logits, simulated_logits[valid])
+                assert diff < mqa_logits_tolerances(fmt)[1], f'{fmt} rows={rows} hint={hint}: simulated diff {diff}'
+                outputs.append(logits.masked_fill(~valid, 0))
+            assert_bitwise_equal(outputs[1], outputs[0], f'{fmt} rows={rows}: logits with and without the hint')
+            print(f' > Fmt={fmt:5}, BSZ={num_requests:3}, rows={rows:2}, L={avg_kv:6}: OK')
+    print()
+
+
 def make_sparse_kv_block_indices(context_lens: List[int], request_indices: List[int] | None,
                                  sparse_block_kv: int, num_max_sparse_blocks: int,
                                  seed: int, context_starts: List[int] | None = None) -> Tuple[torch.Tensor, List[int]]:
@@ -728,4 +786,5 @@ if __name__ == '__main__':
 
     test_mqa_logits()
     test_paged_mqa_logits()
+    test_paged_mqa_logits_rows_per_request_hint()
     test_sparse_mqa_logits()
