@@ -140,6 +140,14 @@ static torch::Tensor check_sf_layout(const torch::Tensor& sf,
     return sf;
 }
 
+// TMA uses dense slices and a separate domain stride, which may include padding.
+static bool is_domain_major(const torch::Tensor& t) {
+    const auto num_domains = LocalityDomainAllocator::get_num_locality_domains();
+    return t.dim() >= 2 and t.size(0) == num_domains and t.numel() > 0 and
+           t.strides().slice(1) == c10::IntArrayRef(c10::contiguous_strides(t.sizes().slice(1))) and
+           t.stride(0) >= t.numel() / num_domains and t.stride(0) * t.element_size() % 16 == 0;
+}
+
 static bool is_localized(const torch::Tensor& t) {
     const auto& allocator = locality_domain_allocator;
     const auto num_domains = LocalityDomainAllocator::get_num_locality_domains();
@@ -148,16 +156,8 @@ static bool is_localized(const torch::Tensor& t) {
     bool localized = t.size(0) == num_domains and t.strides().slice(1) == c10::IntArrayRef(c10::contiguous_strides(slice_sizes));
     for (int d = 0; localized and d < num_domains; ++ d)
         localized = allocator.get_locality_domain(static_cast<const char*>(t.data_ptr()) + d * t.stride(0) * t.element_size(), num_slice_bytes) == d;
-    DG_HOST_ASSERT(localized or t.is_contiguous());
+    DG_HOST_ASSERT(localized or t.is_contiguous() or is_domain_major(t));
     return localized;
-}
-
-// TMA uses dense slices and a separate domain stride, which may include padding.
-static bool is_domain_major(const torch::Tensor& t) {
-    const auto num_domains = LocalityDomainAllocator::get_num_locality_domains();
-    return t.size(0) == num_domains and t.numel() > 0 and
-           t.strides().slice(1) == c10::IntArrayRef(c10::contiguous_strides(t.sizes().slice(1))) and
-           t.stride(0) >= t.numel() / num_domains and t.stride(0) * t.element_size() % 16 == 0;
 }
 
 // Returns the logical `(N, K)` for plain or domain-major weights.
