@@ -150,8 +150,16 @@ static void sm100_fp8_fp4_mega_moe(
     const float& situ_linear_beta = 25.0f,
     const bool& broadcast_y = false,
     const bool& post_norm_per_expert_weight = false,
-    const layout::MegaMoECombineEpilogueArgs& combine_epilogue = {}
+    const layout::MegaMoECombineEpilogueArgs& combine_epilogue = {},
+    const std::optional<MmaKind>& shared_mma_kind_opt = std::nullopt
 ) {
+    const MmaKind eff_shared_mma_kind = (num_shared_experts > 0 and shared_mma_kind_opt.has_value())
+        ? *shared_mma_kind_opt : mma_kind;
+    const bool has_mixed_shared = num_shared_experts > 0 and eff_shared_mma_kind != mma_kind;
+    const bool shared_has_sf = is_mma_with_sf(eff_shared_mma_kind);
+    const bool shared_is_bf16 = eff_shared_mma_kind == MmaKind::BF16;
+    const bool shared_is_packed_fp4 = eff_shared_mma_kind == MmaKind::NVFP4 or eff_shared_mma_kind == MmaKind::MXFP4;
+    const int shared_elem_bits = get_element_bits(eff_shared_mma_kind);
     const bool use_shuffled_weights = weight_layout == MegaMoEWeightLayout::RowShuffled;
     const bool use_up_gate_block16 = weight_layout == MegaMoEWeightLayout::UpGateBlock16;
     const bool use_interleaved_weights = weight_layout == MegaMoEWeightLayout::GateUpInterleaved or use_up_gate_block16;
@@ -190,6 +198,7 @@ static void sm100_fp8_fp4_mega_moe(
             (combine_epilogue.extra_residual == nullptr) and
             (activation != MegaMoEActivation::PowLU3p5),
         .native_weight_layout = not use_shuffled_weights and not use_interleaved_weights,
+        .shared_mma_kind = has_mixed_shared ? std::make_optional(eff_shared_mma_kind) : std::nullopt,
     });
 
     if (use_shuffled_weights or use_interleaved_weights) {
@@ -296,52 +305,61 @@ static void sm100_fp8_fp4_mega_moe(
                                                            num_experts_per_rank, 0, 0, false,
                                                            sf_smem_outer_dim, static_cast<int>(l2_weights_sf.stride(-1)));
 
+    const auto to_shared_inner = [=](const int& num_elems) { return num_elems * shared_elem_bits / 8; };
+    const auto shared_byte_view = [=](const torch::Tensor& t) {
+        return (shared_is_packed_fp4 or shared_is_bf16) ? t.view(torch::kUInt8) : t;
+    };
+    const int shared_gran_k = shared_has_sf ? (has_mixed_shared ? get_sf_gran_k(eff_shared_mma_kind) : config.gran_k) : 0;
+    const int shared_block_k = has_mixed_shared ? (block_k_inner * 8 / shared_elem_bits) : config.block_k;
+    const int shared_sf_smem_outer_dim = shared_has_sf ? ceil_div(shared_block_k, shared_gran_k * 4) : 0;
+    const int shared_l1_out_block_n_bytes = to_shared_inner(is_gated ? config.block_n / 2 : config.block_n);
+
     const auto tensor_map_shared_l1_acts = num_shared_experts > 0 ? make_tma_2d_desc(
-        shared_l1_acts,
-        to_inner(hidden), num_max_tokens_per_rank,
+        shared_byte_view(shared_l1_acts),
+        to_shared_inner(hidden), num_max_tokens_per_rank,
         shared_block_k_inner, config.load_block_m,
-        static_cast<int>(shared_l1_acts.stride(-2)),
+        static_cast<int>(shared_byte_view(shared_l1_acts).stride(-2)),
         shared_acts_swizzle_mode) : tensor_map_l1_acts;
-    const auto tensor_map_shared_l1_acts_sf = num_shared_experts > 0 ? make_tma_sf_desc(
+    const auto tensor_map_shared_l1_acts_sf = (num_shared_experts > 0 and shared_has_sf) ? make_tma_sf_desc(
         cute::UMMA::Major::MN, shared_l1_acts_sf,
         static_cast<int>(shared_l1_acts_sf.size(0)), hidden,
-        config.sf_block_m, kGranK,
+        config.sf_block_m, shared_gran_k,
         1, 0, 0, false,
-        sf_smem_outer_dim, static_cast<int>(shared_l1_acts_sf.stride(-1))) : tensor_map_l1_acts_sf;
+        shared_sf_smem_outer_dim, static_cast<int>(shared_l1_acts_sf.stride(-1))) : tensor_map_l1_acts_sf;
     const auto tensor_map_shared_l1_weights = num_shared_experts > 0 ?
-        make_tma_weights_2d_desc(weight_tensor(shared_l1_weights), shared_block_k_inner, config.load_block_n, shared_weights_swizzle_mode) : tensor_map_l1_weights;
-    const auto tensor_map_shared_l1_weights_sf = num_shared_experts > 0 ? make_tma_sf_desc(
+        make_tma_weights_2d_desc(shared_byte_view(shared_l1_weights), shared_block_k_inner, config.load_block_n, shared_weights_swizzle_mode) : tensor_map_l1_weights;
+    const auto tensor_map_shared_l1_weights_sf = (num_shared_experts > 0 and shared_has_sf) ? make_tma_sf_desc(
         cute::UMMA::Major::MN, shared_l1_weights_sf,
         shared_intermediate_hidden * 2, hidden,
-        config.block_n, config.gran_k,
+        config.block_n, shared_gran_k,
         1, 0, 0, false,
-        sf_smem_outer_dim, static_cast<int>(shared_l1_weights_sf.stride(-1))) : tensor_map_l1_weights_sf;
+        shared_sf_smem_outer_dim, static_cast<int>(shared_l1_weights_sf.stride(-1))) : tensor_map_l1_weights_sf;
     const auto tensor_map_shared_l1_output = num_shared_experts > 0 ? make_tma_2d_desc(
-        shared_l2_acts,
-        to_inner(shared_intermediate_hidden), num_max_tokens_per_rank,
-        l1_out_block_n_bytes, config.store_block_m_l1,
-        static_cast<int>(shared_l2_acts.stride(-2)),
-        l1_out_block_n_bytes) : tensor_map_l1_output;
+        shared_byte_view(shared_l2_acts),
+        to_shared_inner(shared_intermediate_hidden), num_max_tokens_per_rank,
+        shared_l1_out_block_n_bytes, config.store_block_m_shared_l1,
+        static_cast<int>(shared_byte_view(shared_l2_acts).stride(-2)),
+        shared_l1_out_block_n_bytes) : tensor_map_l1_output;
     const auto tensor_map_shared_l2_acts = num_shared_experts > 0 ? make_tma_2d_desc(
-        shared_l2_acts,
-        to_inner(shared_intermediate_hidden), num_max_tokens_per_rank,
+        shared_byte_view(shared_l2_acts),
+        to_shared_inner(shared_intermediate_hidden), num_max_tokens_per_rank,
         shared_block_k_inner, config.load_block_m,
-        static_cast<int>(shared_l2_acts.stride(-2)),
+        static_cast<int>(shared_byte_view(shared_l2_acts).stride(-2)),
         shared_acts_swizzle_mode) : tensor_map_l2_acts;
-    const auto tensor_map_shared_l2_acts_sf = num_shared_experts > 0 ? make_tma_sf_desc(
+    const auto tensor_map_shared_l2_acts_sf = (num_shared_experts > 0 and shared_has_sf) ? make_tma_sf_desc(
         cute::UMMA::Major::MN, shared_l2_acts_sf,
         static_cast<int>(shared_l2_acts_sf.size(0)), shared_intermediate_hidden,
-        config.sf_block_m, kGranK,
+        config.sf_block_m, shared_gran_k,
         1, 0, 0, false,
-        sf_smem_outer_dim, static_cast<int>(shared_l2_acts_sf.stride(-1))) : tensor_map_l2_acts_sf;
+        shared_sf_smem_outer_dim, static_cast<int>(shared_l2_acts_sf.stride(-1))) : tensor_map_l2_acts_sf;
     const auto tensor_map_shared_l2_weights = num_shared_experts > 0 ?
-        make_tma_weights_2d_desc(weight_tensor(shared_l2_weights), shared_block_k_inner, config.load_block_n, shared_weights_swizzle_mode) : tensor_map_l2_weights;
-    const auto tensor_map_shared_l2_weights_sf = num_shared_experts > 0 ? make_tma_sf_desc(
+        make_tma_weights_2d_desc(shared_byte_view(shared_l2_weights), shared_block_k_inner, config.load_block_n, shared_weights_swizzle_mode) : tensor_map_l2_weights;
+    const auto tensor_map_shared_l2_weights_sf = (num_shared_experts > 0 and shared_has_sf) ? make_tma_sf_desc(
         cute::UMMA::Major::MN, shared_l2_weights_sf,
         hidden, shared_intermediate_hidden,
-        config.block_n, config.gran_k,
+        config.block_n, shared_gran_k,
         1, 0, 0, false,
-        sf_smem_outer_dim, static_cast<int>(shared_l2_weights_sf.stride(-1))) : tensor_map_l2_weights_sf;
+        shared_sf_smem_outer_dim, static_cast<int>(shared_l2_weights_sf.stride(-1))) : tensor_map_l2_weights_sf;
 
     // Stats can be optional
     int* cumulative_local_expert_recv_stats_ptr = nullptr;
@@ -379,7 +397,8 @@ static void __instantiate_kernel() {{
         {}, {},
         {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, {}, {}, {}, {},
-        {}, {}, {}, {}, {}, {}, {}, {}
+        {}, {}, {}, {}, {}, {}, {}, {},
+        {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -426,7 +445,9 @@ static void __instantiate_kernel() {{
     config.use_async_l2_release ? "true" : "false",
     to_dispatch_mode_name(config.dispatch_mode),
     config.allow_atomic_peers ? "true" : "false",
-    config.use_in_kernel_combine ? "true" : "false"));
+    config.use_in_kernel_combine ? "true" : "false",
+    to_mma_kind_name(eff_shared_mma_kind),
+    config.store_block_m_shared_l1));
     // Launch
     launch_with_shared_memory_mode(
         get_smem_mode_for_mega_moe(config.smem_size), kernel, {

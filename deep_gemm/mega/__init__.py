@@ -76,9 +76,15 @@ class SymmBuffer:
                  recipe_a: Optional[Tuple[int, int]] = None,
                  recipe_b: Optional[Tuple[int, int]] = None,
                  base: Optional['SymmBuffer'] = None,
-                 gather_output: bool = False):
+                 gather_output: bool = False,
+                 shared_mma_type: Optional[str] = None):
         num_max_tokens_per_rank = align(num_max_tokens_per_rank, _C.get_token_alignment_for_mega_moe())
         assert activation in _MEGA_MOE_ACTIVATIONS, f'Unsupported activation `{activation}`'
+        if shared_mma_type is not None and shared_mma_type != mma_type:
+            assert num_shared_experts > 0, '`shared_mma_type` requires `num_shared_experts > 0`'
+            assert mma_type != 'bf16xbf16', 'Mixed-precision shared experts require FP8/FP4 routed experts'
+            assert shared_mma_type in ('fp8xfp8', 'bf16xbf16'), \
+                f'Unsupported mixed `shared_mma_type`: {shared_mma_type!r} (expected `fp8xfp8` or `bf16xbf16`)'
         if activation == 'powlu_3p5':
             assert mma_type == 'fp8xfp4' and num_shared_experts == 0, \
                 '`powlu_3p5` requires routed FP8 x FP4 experts'
@@ -95,6 +101,7 @@ class SymmBuffer:
         self.intermediate_hidden = intermediate_hidden
         self.num_shared_experts = num_shared_experts
         self.mma_type = mma_type
+        self.shared_mma_type = shared_mma_type
         self.activation = activation
 
         # Allocate or reuse a symmetric buffer; the recipe's K granularity sizes every SF view
@@ -102,7 +109,8 @@ class SymmBuffer:
                        num_max_tokens_per_rank, num_topk,
                        hidden, intermediate_hidden,
                        mma_type, activation,
-                       num_shared_experts, recipe, recipe_a, recipe_b)
+                       num_shared_experts, recipe, recipe_a, recipe_b,
+                       shared_mma_type)
         num_bytes = _C.get_symm_buffer_size_for_mega_moe(*layout_args)
         # `gather_output` appends every rank's output rows at the end of the buffer for `broadcast_y`
         num_gathered_bytes = group.size() * num_max_tokens_per_rank * hidden * 2 if gather_output else 0
@@ -180,7 +188,8 @@ def get_symm_buffer_for_mega_moe(group: dist.ProcessGroup,
                                  activation: str = 'swiglu',
                                  recipe: Optional[Tuple[int, int, int]] = None,
                                  recipe_a: Optional[Tuple[int, int]] = None,
-                                 recipe_b: Optional[Tuple[int, int]] = None) -> SymmBuffer:
+                                 recipe_b: Optional[Tuple[int, int]] = None,
+                                 shared_mma_type: Optional[str] = None) -> SymmBuffer:
     # Backward compat: derive `mma_type` from `use_fp8_dispatch` if provided
     if use_fp8_dispatch is not None:
         assert use_fp8_dispatch == (mma_type.split('x')[0] == 'fp8')
@@ -195,7 +204,8 @@ def get_symm_buffer_for_mega_moe(group: dist.ProcessGroup,
         hidden, intermediate_hidden,
         num_shared_experts,
         mma_type=mma_type, activation=activation,
-        recipe=recipe, recipe_a=recipe_a, recipe_b=recipe_b
+        recipe=recipe, recipe_a=recipe_a, recipe_b=recipe_b,
+        shared_mma_type=shared_mma_type
     )
 
 
@@ -361,8 +371,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      l1_weights: Tuple[torch.Tensor, torch.Tensor],
                      l2_weights: Tuple[torch.Tensor, torch.Tensor],
                      sym_buffer: SymmBuffer,
-                     shared_l1_weights: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
-                     shared_l2_weights: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+                     shared_l1_weights: Optional[Union[torch.Tensor, Tuple[torch.Tensor, Optional[torch.Tensor]]]] = None,
+                     shared_l2_weights: Optional[Union[torch.Tensor, Tuple[torch.Tensor, Optional[torch.Tensor]]]] = None,
                      cumulative_local_expert_recv_stats: Optional[torch.Tensor] = None,
                      recipe: Optional[Tuple[int, int, int]] = None,
                      recipe_a: Optional[Tuple[int, int]] = None,
@@ -471,8 +481,14 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
 
     (l1_weights_data, l1_weights_sf) = l1_weights
     (l2_weights_data, l2_weights_sf) = l2_weights
-    (shared_l1_data, shared_l1_sf) = shared_l1_weights if shared_l1_weights is not None else (None, None)
-    (shared_l2_data, shared_l2_sf) = shared_l2_weights if shared_l2_weights is not None else (None, None)
+    def _unpack_shared(w):
+        if w is None:
+            return None, None
+        if isinstance(w, (tuple, list)):
+            return w[0], w[1]
+        return w, None
+    (shared_l1_data, shared_l1_sf) = _unpack_shared(shared_l1_weights)
+    (shared_l2_data, shared_l2_sf) = _unpack_shared(shared_l2_weights)
     _C.fp8_fp4_mega_moe(
         y,
         l1_weights_data, l1_weights_sf,
@@ -491,15 +507,16 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         post_expert_norm_eps, post_expert_norm_weight_first,
         weight_layout, global_num_tokens, broadcast_y,
         rms_weights, rms_eps, rms_weight_offset,
-        residual, extra_residual, residual_out, y_sf
+        residual, extra_residual, residual_out, y_sf,
+        sym_buffer.shared_mma_type
     )
 
 def nvfp4_mega_moe(y: torch.Tensor,
                    l1_weights: Tuple[torch.Tensor, torch.Tensor],
                    l2_weights: Tuple[torch.Tensor, torch.Tensor],
                    sym_buffer: SymmBuffer,
-                   shared_l1_weights: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
-                   shared_l2_weights: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+                   shared_l1_weights: Optional[Union[torch.Tensor, Tuple[torch.Tensor, Optional[torch.Tensor]]]] = None,
+                   shared_l2_weights: Optional[Union[torch.Tensor, Tuple[torch.Tensor, Optional[torch.Tensor]]]] = None,
                    cumulative_local_expert_recv_stats: Optional[torch.Tensor] = None,
                    activation: str = 'swiglu',
                    activation_clamp: Optional[float] = None,
@@ -600,12 +617,16 @@ def mega_moe_pre_dispatch(x: torch.Tensor,
                           group_size: int = 32,
                           mma_type: str = 'fp8xfp4',
                           buf_x_scales: Optional[torch.Tensor] = None,
-                          expert_scales: Optional[torch.Tensor] = None) -> None:
+                          expert_scales: Optional[torch.Tensor] = None,
+                          buf_shared_x: Optional[torch.Tensor] = None,
+                          buf_shared_x_sf: Optional[torch.Tensor] = None,
+                          shared_block_m: int = 0) -> None:
     _C.mega_moe_pre_dispatch(
         x, topk_idx, topk_weights,
         buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights,
         num_tokens, group_size, mma_type,
         buf_x_scales, expert_scales,
+        buf_shared_x, buf_shared_x_sf, shared_block_m,
     )
 
 

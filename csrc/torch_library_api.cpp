@@ -544,13 +544,15 @@ auto symm_buffer_layout_for_mega_moe(int64_t num_ranks, int64_t num_experts,
                                             int64_t num_shared_experts,
                                             const at::OptionalIntArrayRef& recipe,
                                             const at::OptionalIntArrayRef& recipe_a,
-                                            const at::OptionalIntArrayRef& recipe_b) {
+                                            const at::OptionalIntArrayRef& recipe_b,
+                                            const std::optional<std::string>& shared_mma_type) {
     return mega::get_symm_buffer_size_for_mega_moe(
         static_cast<int>(num_ranks), static_cast<int>(num_experts),
         static_cast<int>(num_max_tokens_per_rank), static_cast<int>(num_topk),
         static_cast<int>(hidden), static_cast<int>(intermediate_hidden),
         mma_type, activation, static_cast<int>(num_shared_experts),
-        to_optional_tuple3(recipe), to_optional_tuple2(recipe_a), to_optional_tuple2(recipe_b));
+        to_optional_tuple3(recipe), to_optional_tuple2(recipe_a), to_optional_tuple2(recipe_b),
+        shared_mma_type);
 }
 
 int64_t dg_get_symm_buffer_size_for_mega_moe(int64_t num_ranks, int64_t num_experts,
@@ -560,11 +562,12 @@ int64_t dg_get_symm_buffer_size_for_mega_moe(int64_t num_ranks, int64_t num_expe
                                              int64_t num_shared_experts,
                                              const at::OptionalIntArrayRef& recipe,
                                              const at::OptionalIntArrayRef& recipe_a,
-                                             const at::OptionalIntArrayRef& recipe_b) {
+                                             const at::OptionalIntArrayRef& recipe_b,
+                                             const std::optional<std::string>& shared_mma_type) {
     return std::get<0>(symm_buffer_layout_for_mega_moe(
         num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden, mma_type, activation, num_shared_experts,
-        recipe, recipe_a, recipe_b));
+        recipe, recipe_a, recipe_b, shared_mma_type));
 }
 
 std::vector<Tensor> dg_slice_symm_buffer_for_mega_moe(const Tensor& buffer,
@@ -575,11 +578,12 @@ std::vector<Tensor> dg_slice_symm_buffer_for_mega_moe(const Tensor& buffer,
                                                       int64_t num_shared_experts,
                                                       const at::OptionalIntArrayRef& recipe,
                                                       const at::OptionalIntArrayRef& recipe_a,
-                                                      const at::OptionalIntArrayRef& recipe_b) {
+                                                      const at::OptionalIntArrayRef& recipe_b,
+                                                      const std::optional<std::string>& shared_mma_type) {
     const auto [num_bytes, slice] = symm_buffer_layout_for_mega_moe(
         num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden, mma_type, activation, num_shared_experts,
-        recipe, recipe_a, recipe_b);
+        recipe, recipe_a, recipe_b, shared_mma_type);
     DG_HOST_ASSERT(buffer.nbytes() >= static_cast<size_t>(num_bytes));
     const auto views = slice(buffer);
     // Absent views (BF16 SFs, no shared experts) are returned as empty byte tensors.
@@ -633,13 +637,15 @@ void dg_fp8_fp4_mega_moe(const Tensor& y, const Tensor& l1_weights, const Tensor
                          const OptTensor& rms_weights, std::optional<double> rms_eps,
                          double rms_weight_offset, const OptTensor& residual,
                          const OptTensor& extra_residual, const OptTensor& residual_out,
-                         const OptTensor& y_sf) {
-    DG_HOST_ASSERT(shared_l1_weights.has_value() == shared_l1_weights_sf.has_value());
-    DG_HOST_ASSERT(shared_l2_weights.has_value() == shared_l2_weights_sf.has_value());
+                         const OptTensor& y_sf,
+                         const std::optional<std::string>& shared_mma_type) {
+    DG_HOST_ASSERT(shared_l1_weights.has_value() == shared_l2_weights.has_value());
+    DG_HOST_ASSERT(shared_l1_weights_sf.has_value() == shared_l2_weights_sf.has_value());
+    DG_HOST_ASSERT(not shared_l1_weights_sf.has_value() or shared_l1_weights.has_value());
     const auto shared_l1 = shared_l1_weights.has_value()
-        ? std::make_optional(std::make_tuple(shared_l1_weights.value(), shared_l1_weights_sf.value())) : std::nullopt;
+        ? std::make_optional(std::make_tuple(shared_l1_weights.value(), shared_l1_weights_sf.value_or(torch::Tensor()))) : std::nullopt;
     const auto shared_l2 = shared_l2_weights.has_value()
-        ? std::make_optional(std::make_tuple(shared_l2_weights.value(), shared_l2_weights_sf.value())) : std::nullopt;
+        ? std::make_optional(std::make_tuple(shared_l2_weights.value(), shared_l2_weights_sf.value_or(torch::Tensor()))) : std::nullopt;
     mega::fp8_fp4_mega_moe(
         y, std::make_tuple(l1_weights, l1_weights_sf), std::make_tuple(l2_weights, l2_weights_sf),
         shared_l1, shared_l2, cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs.vec(),
@@ -651,7 +657,7 @@ void dg_fp8_fp4_mega_moe(const Tensor& y, const Tensor& l1_weights, const Tensor
         post_expert_norm, post_expert_norm_weight, static_cast<float>(post_expert_norm_eps),
         post_expert_norm_weight_first, weight_layout, global_num_tokens, broadcast_y,
         rms_weights, to_optional_float(rms_eps), static_cast<float>(rms_weight_offset),
-        residual, extra_residual, residual_out, y_sf);
+        residual, extra_residual, residual_out, y_sf, shared_mma_type);
 }
 
 void dg_bf16_mega_moe(const Tensor& y, const Tensor& l1_weights, const Tensor& l2_weights,
@@ -693,10 +699,13 @@ void dg_mega_moe_pre_dispatch(const Tensor& x, const Tensor& topk_idx, const Ten
                               const Tensor& buf_x, const Tensor& buf_x_sf,
                               const Tensor& buf_topk_idx, const Tensor& buf_topk_weights,
                               int64_t num_tokens, int64_t group_size, const std::string& mma_type,
-                              const OptTensor& buf_x_scales, const OptTensor& expert_scales) {
+                              const OptTensor& buf_x_scales, const OptTensor& expert_scales,
+                              const OptTensor& buf_shared_x, const OptTensor& buf_shared_x_sf,
+                              int64_t shared_block_m) {
     mega_moe_pre_dispatch(x, topk_idx, topk_weights, buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights,
                           static_cast<int>(num_tokens), static_cast<int>(group_size), mma_type,
-                          buf_x_scales, expert_scales);
+                          buf_x_scales, expert_scales,
+                          buf_shared_x, buf_shared_x_sf, static_cast<int>(shared_block_m));
 }
 
 void dg_mega_moe_pre_dispatch_sm90(const Tensor& x, const Tensor& topk_idx, const Tensor& topk_weights,
@@ -775,7 +784,7 @@ std::tuple<Tensor, Tensor> dg_bf16_mega_gate(const Tensor& x, const Tensor& weig
 #define DG_BF16_GEMM_SCHEMA "(Tensor a, Tensor b, Tensor(a!) d, Tensor? c, str compiled_dims, float? alpha, int epilogue_kind, float? epilogue_scalar, Tensor(z!)? epilogue_sfd, Tensor(y!)? epilogue_count) -> ()"
 #define DG_CUBLASLT_GEMM_SCHEMA "(Tensor a, Tensor b, Tensor(a!) d, Tensor? c) -> ()"
 #define DG_K_GROUPED_FP8_GEMM_SCHEMA "(Tensor a, Tensor a_sf, Tensor b, Tensor b_sf, Tensor(a!) d, int[]? ks, Tensor grouped_layout, Tensor? c, int[] recipe, str compiled_dims, bool use_psum_layout, bool use_padded_sf_layout, int epilogue_kind, float? epilogue_scalar, Tensor(z!)? epilogue_sfd, Tensor(y!)? epilogue_count) -> ()"
-#define DG_SYMM_BUFFER_ARGS "int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, str mma_type, str activation, int num_shared_experts=0, int[]? recipe=None, int[]? recipe_a=None, int[]? recipe_b=None"
+#define DG_SYMM_BUFFER_ARGS "int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, str mma_type, str activation, int num_shared_experts=0, int[]? recipe=None, int[]? recipe_a=None, int[]? recipe_b=None, str? shared_mma_type=None"
 
 // PR473's pybind slicer closure is represented by separate sizing and aliasing
 // slice ops, as for the fork's existing symmetric-buffer APIs.
@@ -979,7 +988,7 @@ TORCH_LIBRARY(deep_gemm, m) {
           "bool post_expert_norm_weight_first, str weight_layout, "
           "int? global_num_tokens, bool broadcast_y, Tensor? rms_weights, float? rms_eps, "
           "float rms_weight_offset, Tensor? residual, Tensor? extra_residual, "
-          "Tensor(d!)? residual_out, Tensor(e!)? y_sf) -> ()");
+          "Tensor(d!)? residual_out, Tensor(e!)? y_sf, str? shared_mma_type=None) -> ()");
     m.def("bf16_mega_moe(Tensor(a!) y, Tensor l1_weights, Tensor l2_weights, Tensor? shared_l1_weights, "
           "Tensor? shared_l2_weights, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, "
           "int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, "
@@ -993,7 +1002,8 @@ TORCH_LIBRARY(deep_gemm, m) {
           "int[] recipe, str activation, float? activation_clamp, bool fast_math, int num_tokens_bound=0) -> ()");
     m.def("mega_moe_pre_dispatch(Tensor x, Tensor topk_idx, Tensor topk_weights, Tensor(a!) buf_x, "
           "Tensor(b!) buf_x_sf, Tensor(c!) buf_topk_idx, Tensor(d!) buf_topk_weights, int num_tokens, int group_size, "
-          "str mma_type, Tensor(e!)? buf_x_scales, Tensor? expert_scales) -> ()");
+          "str mma_type, Tensor(e!)? buf_x_scales, Tensor? expert_scales, "
+          "Tensor(f!)? buf_shared_x=None, Tensor(g!)? buf_shared_x_sf=None, int shared_block_m=0) -> ()");
     m.def("mega_moe_pre_dispatch_sm90(Tensor x, Tensor topk_idx, Tensor topk_weights, Tensor(a!) buf_x, "
           "Tensor(b!) buf_x_sf, Tensor(c!) buf_topk_idx, Tensor(d!) buf_topk_weights, int num_tokens, int group_size, "
           "float routed_scaling_factor) -> ()");

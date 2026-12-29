@@ -216,6 +216,79 @@ def _run_nvfp4(hidden: int, top_k: int, args: argparse.Namespace) -> None:
     print(f'  PASS  [NVFP4] M={M} P={P} H={H} K={K} G={G} — bytewise equal vs host helper + pad-fill correct')
 
 
+def _ref_utccp_shared_sf(sf: torch.Tensor, block_m: int, num_max_sf_tokens: int) -> torch.Tensor:
+    num_tokens, packed_sf_k = sf.shape
+    aligned_block_m = ((block_m + 127) // 128) * 128
+    num_m_blocks = (num_tokens + block_m - 1) // block_m
+    result = torch.empty_strided(
+        (num_max_sf_tokens, packed_sf_k), (1, num_max_sf_tokens),
+        dtype=sf.dtype, device=sf.device)
+    result.zero_()
+    for block_idx in range(num_m_blocks):
+        num_block_tokens = min(block_m, num_tokens - block_idx * block_m)
+        for m_idx in range(num_block_tokens):
+            transposed_m_idx = (m_idx // 128) * 128 + (m_idx % 32) * 4 + (m_idx % 128) // 32
+            result[block_idx * aligned_block_m + transposed_m_idx].copy_(sf[block_idx * block_m + m_idx])
+    return result
+
+
+def _run_nvfp4_with_shared(hidden: int, shared_block_m: int, shared_mode: str, args: argparse.Namespace) -> None:
+    torch.manual_seed(args.seed + hidden + shared_block_m)
+    M = args.num_tokens
+    P = args.padded_max
+    H = hidden
+    K = args.top_k
+    G = 16
+    assert P >= M
+
+    x = torch.randn((M, H), dtype=torch.bfloat16, device='cuda')
+    topk_idx = torch.randint(-1, args.num_experts, (M, K), dtype=torch.int32, device='cuda')
+    topk_weights = torch.randn((M, K), dtype=torch.float32, device='cuda')
+    buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights = _alloc_outputs(P, H, K, G, use_fp4_acts=True)
+    buf_x_scales = torch.zeros((P,), dtype=torch.float32, device='cuda')
+
+    if shared_mode == 'mxfp8':
+        buf_shared_x = torch.zeros((P, H), dtype=torch.float8_e4m3fn, device='cuda')
+        num_sf_rows = ((P + 7) // 8) * 128
+        buf_shared_x_sf = torch.empty_strided(
+            (num_sf_rows, H // 128), (1, num_sf_rows), dtype=torch.int32, device='cuda')
+        buf_shared_x_sf.zero_()
+        deep_gemm.mega_moe_pre_dispatch(
+            x, topk_idx, topk_weights,
+            buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights,
+            num_tokens=M, group_size=G, mma_type='nvfp4xnvfp4',
+            buf_x_scales=buf_x_scales,
+            buf_shared_x=buf_shared_x, buf_shared_x_sf=buf_shared_x_sf,
+            shared_block_m=shared_block_m,
+        )
+        torch.cuda.synchronize()
+        ref_sx, ref_ssf = per_token_cast_to_fp8(x, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
+        ref_ssf_utccp = _ref_utccp_shared_sf(ref_ssf, shared_block_m, num_sf_rows)
+        assert torch.equal(buf_shared_x[:M].view(torch.uint8), ref_sx.view(torch.uint8)), \
+            f'[NVFP4+MXFP8-SE] buf_shared_x mismatch for H={H} BM={shared_block_m}'
+        assert torch.equal(buf_shared_x_sf, ref_ssf_utccp), \
+            f'[NVFP4+MXFP8-SE] buf_shared_x_sf mismatch for H={H} BM={shared_block_m}'
+    else:
+        assert shared_mode == 'bf16'
+        buf_shared_x = torch.zeros((P, H), dtype=torch.bfloat16, device='cuda')
+        deep_gemm.mega_moe_pre_dispatch(
+            x, topk_idx, topk_weights,
+            buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights,
+            num_tokens=M, group_size=G, mma_type='nvfp4xnvfp4',
+            buf_x_scales=buf_x_scales,
+            buf_shared_x=buf_shared_x,
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(buf_shared_x[:M], x), f'[NVFP4+BF16-SE] buf_shared_x mismatch for H={H}'
+
+    # Routed NVFP4 outputs must remain bytewise identical.
+    ref_x, ref_sf, ref_pts = _ref_per_token_nvfp4_with_pts(x)
+    assert torch.equal(buf_x[:M].view(torch.uint8), ref_x.view(torch.uint8))
+    assert torch.equal(buf_x_sf[:M].view(torch.uint8), ref_sf.view(torch.uint8))
+    assert torch.allclose(buf_x_scales[:M], ref_pts, rtol=1e-6, atol=1e-7)
+    print(f'  PASS  [NVFP4+{shared_mode.upper()}-SE] M={M} P={P} H={H} BM={shared_block_m} — bytewise equal vs host helper')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--num-tokens', type=int, default=512)
@@ -240,6 +313,11 @@ def main():
             # and unaligned odd-top_k pad-fill.
             _run_nvfp4(hidden=1280, top_k=3, args=args)
             _run_nvfp4(hidden=2880, top_k=3, args=args)
+            # Fused shared-expert staging: vec16 (H=1024, BM=64/192) & vec8 (H=1280, H=640 half-warp)
+            for h, bm in ((1024, 64), (1024, 192), (1280, 128), (640, 64)):
+                _run_nvfp4_with_shared(hidden=h, shared_block_m=bm, shared_mode='mxfp8', args=args)
+            for h in (1024, 1280):
+                _run_nvfp4_with_shared(hidden=h, shared_block_m=0, shared_mode='bf16', args=args)
     print('OK')
 
 

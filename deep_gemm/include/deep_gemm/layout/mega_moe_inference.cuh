@@ -448,8 +448,9 @@ struct MegaMoEBuffer {
            input_topk_idx_buffer,
            input_topk_weights_buffer;
 
-    // Routed expert ring buffers
-    // NOTE: shared L1 tokens reuse `input_token_buffer`.
+    // Shared expert buffers
+    // NOTE: homogeneous shared L1 tokens reuse `input_token_buffer`;
+    // mixed-precision shared experts allocate a dedicated `shared_l1_token_buffer`.
     Buffer shared_l1_token_buffer, shared_l1_sf_buffer,
            shared_l2_token_buffer, shared_l2_sf_buffer;
 
@@ -478,34 +479,46 @@ struct MegaMoEBuffer {
                   const uint32_t& num_ring_tokens,
                   const uint32_t& num_sf_ring_tokens,
                   const MmaKind& mma_kind,
-                  const uint32_t& num_shared_experts = 0,
-                  const bool& use_fp8_combine = false,
-                  const uint32_t& gran_k_recipe = 0) {
+                  const uint32_t& num_shared_experts,
+                  const bool& use_fp8_combine,
+                  const uint32_t& gran_k_recipe,
+                  const MmaKind& shared_mma_kind) {
         const bool with_sf = get_sf_gran_k(mma_kind) != 0;
+        const MmaKind eff_shared_mma_kind = num_shared_experts > 0 ? shared_mma_kind : mma_kind;
+        const bool has_mixed_shared = num_shared_experts > 0 and eff_shared_mma_kind != mma_kind;
+        const bool shared_with_sf = get_sf_gran_k(eff_shared_mma_kind) != 0;
+
         // Workspace
         workspace = Workspace(base, num_ranks, num_experts,
                               num_max_tokens_per_rank, num_topk, num_ring_tokens);
 
         // Shared
         const auto shared_intermediate_hidden = intermediate_hidden * num_shared_experts;
-        const auto num_max_shared_sf_tokens = with_sf ? get_num_max_shared_sf_tokens(num_max_tokens_per_rank) : 0u;
+        const auto num_max_shared_sf_tokens = (num_shared_experts > 0 and shared_with_sf)
+            ? get_num_max_shared_sf_tokens(num_max_tokens_per_rank) : 0u;
 
         // Layouts
         const uint32_t elem_bits = get_element_bits(mma_kind);
+        const uint32_t shared_elem_bits = get_element_bits(eff_shared_mma_kind);
         // NOTE: multiply before dividing — `elem_bits / 8` truncates to 0 for the
         // 4-bit kinds (NVFP4/MXFP4), which would zero-size every activation slot.
         const auto num_token_bytes = [=](const uint32_t& num_elems) { return num_elems * elem_bits / 8; };
+        const auto num_shared_token_bytes = [=](const uint32_t& num_elems) { return num_elems * shared_elem_bits / 8; };
         const uint32_t gran_k = with_sf ? (gran_k_recipe != 0 ? gran_k_recipe : get_sf_gran_k(mma_kind)) : 1;
+        const uint32_t shared_gran_k = shared_with_sf ?
+            (has_mixed_shared ? get_sf_gran_k(eff_shared_mma_kind) : gran_k) : 1;
         const auto input_token_layout = layout::Data(num_token_bytes(hidden));
         const auto combine_token_layout = layout::Data(
             use_fp8_combine ? hidden : hidden * 2);
         const auto combine_sf_layout = layout::Data(
             use_fp8_combine ? hidden / 128 : 0, false);
         const auto intermediate_token_layout = layout::Data(num_token_bytes(intermediate_hidden));
-        const auto shared_intermediate_token_layout = layout::Data(num_token_bytes(shared_intermediate_hidden));
+        const auto shared_input_token_layout = layout::Data(num_shared_token_bytes(hidden));
+        const auto shared_intermediate_token_layout = layout::Data(num_shared_token_bytes(shared_intermediate_hidden));
         const auto input_sf_layout = layout::Data(with_sf ? hidden / gran_k : 0, false);
         const auto intermediate_sf_layout = layout::Data(with_sf ? intermediate_hidden / gran_k : 0, false);
-        const auto shared_intermediate_sf_layout = layout::Data(with_sf ? shared_intermediate_hidden / gran_k : 0, false);
+        const auto shared_input_sf_layout = layout::Data(shared_with_sf ? hidden / shared_gran_k : 0, false);
+        const auto shared_intermediate_sf_layout = layout::Data(shared_with_sf ? shared_intermediate_hidden / shared_gran_k : 0, false);
         const auto input_topk_idx_layout = layout::Data(num_topk * sizeof(int64_t), false);
         const auto input_topk_weights_layout = layout::Data(num_topk * sizeof(float), false);
         const auto l1_topk_weights_layout = layout::Data(sizeof(float), false);
@@ -526,22 +539,37 @@ struct MegaMoEBuffer {
             input_topk_idx_buffer.get_end_ptr());
 
         // Shared expert buffers
-        shared_l1_token_buffer = input_token_buffer;
-        shared_l1_sf_buffer = Buffer(
-            input_sf_layout, 1, num_shared_experts > 0 ? num_max_shared_sf_tokens : 0,
-            input_topk_weights_buffer.get_end_ptr());
-        shared_l2_token_buffer = Buffer(
-            shared_intermediate_token_layout, 1, num_shared_experts > 0 ? num_max_tokens_per_rank : 0,
-            with_sf ? shared_l1_sf_buffer.get_end_ptr() : input_topk_weights_buffer.get_end_ptr());
-        shared_l2_sf_buffer = Buffer(
-            shared_intermediate_sf_layout, 1, num_shared_experts > 0 ? num_max_shared_sf_tokens : 0,
-            shared_l2_token_buffer.get_end_ptr());
+        if (has_mixed_shared) {
+            shared_l1_token_buffer = Buffer(
+                shared_input_token_layout, 1, num_max_tokens_per_rank,
+                input_topk_weights_buffer.get_end_ptr());
+            shared_l1_sf_buffer = Buffer(
+                shared_input_sf_layout, 1, num_max_shared_sf_tokens,
+                shared_l1_token_buffer.get_end_ptr());
+            shared_l2_token_buffer = Buffer(
+                shared_intermediate_token_layout, 1, num_max_tokens_per_rank,
+                shared_with_sf ? shared_l1_sf_buffer.get_end_ptr() : shared_l1_token_buffer.get_end_ptr());
+            shared_l2_sf_buffer = Buffer(
+                shared_intermediate_sf_layout, 1, num_max_shared_sf_tokens,
+                shared_l2_token_buffer.get_end_ptr());
+        } else {
+            shared_l1_token_buffer = input_token_buffer;
+            shared_l1_sf_buffer = Buffer(
+                shared_input_sf_layout, 1, num_shared_experts > 0 ? num_max_shared_sf_tokens : 0,
+                input_topk_weights_buffer.get_end_ptr());
+            shared_l2_token_buffer = Buffer(
+                shared_intermediate_token_layout, 1, num_shared_experts > 0 ? num_max_tokens_per_rank : 0,
+                with_sf ? shared_l1_sf_buffer.get_end_ptr() : input_topk_weights_buffer.get_end_ptr());
+            shared_l2_sf_buffer = Buffer(
+                shared_intermediate_sf_layout, 1, num_shared_experts > 0 ? num_max_shared_sf_tokens : 0,
+                shared_l2_token_buffer.get_end_ptr());
+        }
 
         // Routed expert ring buffers
         l1_token_buffer = Buffer(
             input_token_layout, 1, num_ring_tokens,
             num_shared_experts > 0 ?
-                (with_sf ? shared_l2_sf_buffer.get_end_ptr() : shared_l2_token_buffer.get_end_ptr()) :
+                (shared_with_sf ? shared_l2_sf_buffer.get_end_ptr() : shared_l2_token_buffer.get_end_ptr()) :
                 input_topk_weights_buffer.get_end_ptr()
         );
         l1_sf_buffer = Buffer(
@@ -572,6 +600,26 @@ struct MegaMoEBuffer {
             x_scale_layout, 1, num_ring_tokens,
             input_x_scales_buffer.get_end_ptr());
     }
+
+    CUTLASS_HOST_DEVICE
+    MegaMoEBuffer(void* base,
+                  const uint32_t& hidden,
+                  const uint32_t& intermediate_hidden,
+                  const uint32_t& num_ranks,
+                  const uint32_t& num_experts,
+                  const uint32_t& num_max_tokens_per_rank,
+                  const uint32_t& num_topk,
+                  const uint32_t& num_ring_tokens,
+                  const uint32_t& num_sf_ring_tokens,
+                  const MmaKind& mma_kind,
+                  const uint32_t& num_shared_experts = 0,
+                  const bool& use_fp8_combine = false,
+                  const uint32_t& gran_k_recipe = 0) :
+        MegaMoEBuffer(base, hidden, intermediate_hidden,
+                      num_ranks, num_experts, num_max_tokens_per_rank,
+                      num_topk, num_ring_tokens, num_sf_ring_tokens,
+                      mma_kind, num_shared_experts, use_fp8_combine, gran_k_recipe,
+                      mma_kind) {}
 
     CUTLASS_HOST_DEVICE
     int64_t get_num_bytes() const {

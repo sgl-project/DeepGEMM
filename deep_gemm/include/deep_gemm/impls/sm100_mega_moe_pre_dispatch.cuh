@@ -76,7 +76,19 @@ __forceinline__ __device__ float pre_dispatch_block_reduce_max(float val) {
     return pre_dispatch_warp_max_nonneg(val, mask);
 }
 
-template <uint32_t kGroupSize, MmaKind kMmaKind, bool kUsePDL, uint32_t kVecElems = 8>
+// Optional fused shared-expert input staging mode in `mega_moe_pre_dispatch_kernel`.
+// Single pass over BF16 `x` writes routed acts + optional mixed shared-expert acts:
+//   - `None`:  routed only (default)
+//   - `MXFP8`: FP8 E4M3 acts `(P, H)` + UTCCP 4x32 transposed MN-major UE8M0 SFs (`gran_k = 32`)
+//   - `BF16`:  raw BF16 acts `(P, H)`
+enum class PreDispatchSharedMode : uint32_t {
+    None  = 0,
+    MXFP8 = 1,
+    BF16  = 2,
+};
+
+template <uint32_t kGroupSize, MmaKind kMmaKind, bool kUsePDL, uint32_t kVecElems = 8,
+          PreDispatchSharedMode kSharedMode = PreDispatchSharedMode::None>
 __launch_bounds__(1024, 2)
 __global__ void mega_moe_pre_dispatch_kernel(
     const __nv_bfloat16* __restrict__ x,
@@ -88,11 +100,15 @@ __global__ void mega_moe_pre_dispatch_kernel(
     float*               __restrict__ buf_x_scales,
     int64_t*             __restrict__ buf_topk_idx,
     float*               __restrict__ buf_topk_weights,
+    void*                __restrict__ buf_shared_x,
+    int32_t*             __restrict__ buf_shared_x_sf,
     const uint32_t num_tokens,
     const uint32_t padded_max,
     const uint32_t hidden,
     const uint32_t num_groups,
-    const uint32_t top_k) {
+    const uint32_t top_k,
+    const uint32_t shared_block_m,
+    const uint32_t shared_sf_stride) {
     static_assert(kGroupSize == 16 || kGroupSize == 32 || kGroupSize == 64 || kGroupSize == 128,
                   "kGroupSize must be 16, 32, 64, or 128");
     static_assert(kVecElems == 8 || kVecElems == 16, "kVecElems must be 8 or 16");
@@ -171,6 +187,48 @@ __global__ void mega_moe_pre_dispatch_kernel(
             auto* row_out64 = static_cast<uint64_t*>(buf_x) +
                               static_cast<uint64_t>(token_id) * (hidden / 16u);
             row_out64[tid] = (static_cast<uint64_t>(hi32) << 32u) | static_cast<uint64_t>(lo32);
+
+            if constexpr (kSharedMode == PreDispatchSharedMode::BF16) {
+                auto* shared_out_u4 = reinterpret_cast<uint4*>(
+                    static_cast<__nv_bfloat16*>(buf_shared_x) + static_cast<uint64_t>(token_id) * hidden) + tid * 2u;
+                shared_out_u4[0] = bits0;
+                shared_out_u4[1] = bits1;
+            } else if constexpr (kSharedMode == PreDispatchSharedMode::MXFP8) {
+                // Adjacent lane pair (2g, 2g+1) spans one 32-element MXFP8 group; reuse `local_max` and `p0`/`p1`.
+                const float partner_max = __shfl_xor_sync(0xffffffffu, local_max, 1);
+                const float fp8_group_max = fmaxf(fmaxf(local_max, partner_max), 1e-4f);
+                const uint32_t fp8_ue8m0 = pre_dispatch_cast_to_ue8m0(fp8_group_max / 448.0f);
+                const float fp8_inv_scale = __uint_as_float((254u - fp8_ue8m0) << 23u);
+                const float2 finv2 = {fp8_inv_scale, fp8_inv_scale};
+
+                auto pack_fp8x4 = [&](const __nv_bfloat162 a, const __nv_bfloat162 b) -> uint32_t {
+                    const float2 fa = __fmul2_rn(__bfloat1622float2(a), finv2);
+                    const float2 fb = __fmul2_rn(__bfloat1622float2(b), finv2);
+                    const __nv_fp8x2_storage_t s0 = __nv_cvt_float2_to_fp8x2(fa, __NV_SATFINITE, __NV_E4M3);
+                    const __nv_fp8x2_storage_t s1 = __nv_cvt_float2_to_fp8x2(fb, __NV_SATFINITE, __NV_E4M3);
+                    return static_cast<uint32_t>(s0) | (static_cast<uint32_t>(s1) << 16u);
+                };
+                uint4 fp8_out;
+                fp8_out.x = pack_fp8x4(p0[0], p0[1]);
+                fp8_out.y = pack_fp8x4(p0[2], p0[3]);
+                fp8_out.z = pack_fp8x4(p1[0], p1[1]);
+                fp8_out.w = pack_fp8x4(p1[2], p1[3]);
+                reinterpret_cast<uint4*>(
+                    static_cast<uint8_t*>(buf_shared_x) + static_cast<uint64_t>(token_id) * hidden)[tid] = fp8_out;
+
+                // Pack 4 consecutive MXFP8 group UE8M0 bytes (8 threads = 128 elements) and write UTCCP 4x32 MN-major SF.
+                const uint32_t b01 = __byte_perm(fp8_ue8m0, __shfl_xor_sync(0xffffffffu, fp8_ue8m0, 2), 0x0040u);
+                const uint32_t b0123 = __byte_perm(b01, __shfl_xor_sync(0xffffffffu, b01, 4), 0x5410u);
+                if ((tid & 7u) == 0u) {
+                    const uint32_t sf_block_m = math::align(shared_block_m, 128u);
+                    const uint32_t blk = token_id / shared_block_m;
+                    const uint32_t idx = token_id % shared_block_m;
+                    const uint32_t sf_row = blk * sf_block_m + (idx & ~127u) + (idx & 31u) * 4u + ((idx >> 5u) & 3u);
+                    const uint32_t sf_col = tid >> 3u;
+                    buf_shared_x_sf[static_cast<uint64_t>(sf_col) * shared_sf_stride + sf_row] =
+                        static_cast<int32_t>(b0123);
+                }
+            }
         } else {
             // Coalesced 16-byte BF16 vector load (8 elements per thread).
             uint4 in_bits = reinterpret_cast<const uint4*>(token_in)[tid];
@@ -179,12 +237,51 @@ __global__ void mega_moe_pre_dispatch_kernel(
             float vals[kVecElems];
             const __nv_bfloat162 m01 = __hmax2(__habs2(bf16_pairs[0]), __habs2(bf16_pairs[1]));
             const __nv_bfloat162 m23 = __hmax2(__habs2(bf16_pairs[2]), __habs2(bf16_pairs[3]));
-            float local_max = __bfloat162float(__hmax(__hmax2(m01, m23).x, __hmax2(m01, m23).y));
+            const float thread_max = __bfloat162float(__hmax(__hmax2(m01, m23).x, __hmax2(m01, m23).y));
+            float local_max = thread_max;
             #pragma unroll
             for (uint32_t i = 0; i < kVecElems / 2; ++i) {
                 float2 fp = __bfloat1622float2(bf16_pairs[i]);
                 vals[2 * i + 0] = fp.x;
                 vals[2 * i + 1] = fp.y;
+            }
+
+            if constexpr (kSharedMode == PreDispatchSharedMode::BF16) {
+                reinterpret_cast<uint4*>(
+                    static_cast<__nv_bfloat16*>(buf_shared_x) + static_cast<uint64_t>(token_id) * hidden)[tid] = in_bits;
+            } else if constexpr (kSharedMode == PreDispatchSharedMode::MXFP8) {
+                // 4 consecutive threads cover one 32-element MXFP8 group; 16 consecutive threads cover 128 elements (1 int32 SF).
+                // Host guarantees `hidden % 128 == 0`, so every 16-thread group lies within one active half-warp.
+                const uint32_t warp_lanes = min(32u, blockDim.x - (tid & ~31u));
+                const uint32_t warp_mask = warp_lanes == 32u ? 0xffffffffu : ((1u << warp_lanes) - 1u);
+                float fp8_gmax = fmaxf(thread_max, __shfl_xor_sync(warp_mask, thread_max, 1));
+                fp8_gmax = fmaxf(fp8_gmax, __shfl_xor_sync(warp_mask, fp8_gmax, 2));
+                const uint32_t fp8_ue8m0 = pre_dispatch_cast_to_ue8m0(fmaxf(fp8_gmax, 1e-4f) / 448.0f);
+                const float fp8_inv_scale = __uint_as_float((254u - fp8_ue8m0) << 23u);
+
+                uint64_t fp8_packed = 0;
+                #pragma unroll
+                for (uint32_t i = 0; i < kVecElems / 2; ++i) {
+                    const __nv_fp8x2_storage_t fp8x2 = __nv_cvt_float2_to_fp8x2(
+                        make_float2(vals[2 * i + 0] * fp8_inv_scale, vals[2 * i + 1] * fp8_inv_scale),
+                        __NV_SATFINITE, __NV_E4M3);
+                    fp8_packed |= static_cast<uint64_t>(fp8x2) << (16u * i);
+                }
+                auto* shared_row_out = static_cast<uint64_t*>(buf_shared_x) +
+                                       static_cast<uint64_t>(token_id) * (hidden / 8u);
+                shared_row_out[tid] = fp8_packed;
+
+                const uint32_t b01 = __byte_perm(fp8_ue8m0, __shfl_xor_sync(warp_mask, fp8_ue8m0, 4), 0x0040u);
+                const uint32_t b0123 = __byte_perm(b01, __shfl_xor_sync(warp_mask, b01, 8), 0x5410u);
+                if ((tid & 15u) == 0u) {
+                    const uint32_t sf_block_m = math::align(shared_block_m, 128u);
+                    const uint32_t blk = token_id / shared_block_m;
+                    const uint32_t idx = token_id % shared_block_m;
+                    const uint32_t sf_row = blk * sf_block_m + (idx & ~127u) + (idx & 31u) * 4u + ((idx >> 5u) & 3u);
+                    const uint32_t sf_col = tid >> 4u;
+                    buf_shared_x_sf[static_cast<uint64_t>(sf_col) * shared_sf_stride + sf_row] =
+                        static_cast<int32_t>(b0123);
+                }
             }
 
             // Reduce absmax across the kThreadsPerGroup threads that cover one

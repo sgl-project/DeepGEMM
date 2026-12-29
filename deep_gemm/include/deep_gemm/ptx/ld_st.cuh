@@ -364,6 +364,12 @@ CUTLASS_DEVICE uint32_t ld_global_cg(const uint32_t* ptr) {
     return ret;
 }
 
+CUTLASS_DEVICE float ld_global_cg(const float* ptr) {
+    float ret;
+    asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(ret) : "l"(ptr));
+    return ret;
+}
+
 CUTLASS_DEVICE uint4 ld_global_cg(const uint4* ptr) {
     uint4 ret;
     asm volatile("ld.global.cg.v4.b32 {%0, %1, %2, %3}, [%4];"
