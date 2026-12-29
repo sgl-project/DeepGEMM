@@ -141,38 +141,88 @@ struct MegaMoEConfigParams {
     bool native_weight_layout = false;
 };
 
-// Centralized environment overrides read once per `get_mega_moe_config` call so
-// legality and policy functions remain pure and unit-testable.
+// Centralized environment overrides so legality and policy functions remain pure
+// and unit-testable. In production (`from_env()`), each override is read lazily
+// only when the corresponding branch is eligible.
 struct MegaMoEEnvOverrides {
-    std::string tiles_override = "";
-    int simt_pull = -1;
-    bool enable_sm107_k64 = true;
-    bool enable_sm107_k128 = true;
-    bool enable_sm103_k96 = true;
-    bool enable_in_kernel_combine = false;
-    int pull_tokens = 1;
-    int l1_lead = -1;
-    int l2_async_release = -1;
-    bool print_configs = false;
-};
+    std::optional<std::string> tiles_override = std::nullopt;
+    std::optional<int> simt_pull = std::nullopt;
+    std::optional<bool> enable_sm107_k64 = std::nullopt;
+    std::optional<bool> enable_sm107_k128 = std::nullopt;
+    std::optional<bool> enable_sm103_k96 = std::nullopt;
+    std::optional<bool> enable_in_kernel_combine = std::nullopt;
+    std::optional<int> pull_tokens = std::nullopt;
+    std::optional<int> l1_lead = std::nullopt;
+    std::optional<int> l2_async_release = std::nullopt;
+    std::optional<bool> print_configs = std::nullopt;
+    bool read_env = false;
 
-static MegaMoEEnvOverrides read_mega_moe_env_overrides(const SM10xArch& arch) {
-    return {
-        .tiles_override = deep_jit::get_env<std::string>("DG_MEGA_MOE_TILES"),
-        .simt_pull = deep_jit::get_env<int>("DG_MEGA_MOE_SIMT_PULL", -1),
-        .enable_sm107_k64 = arch != SM10xArch::SM107 or
-                            deep_jit::get_env<int>("DG_MEGA_MOE_SM107_K64", 1) != 0,
-        .enable_sm107_k128 = arch != SM10xArch::SM107 or
-                             deep_jit::get_env<int>("DG_MEGA_MOE_SM107_K128", 1) != 0,
-        .enable_sm103_k96 = arch != SM10xArch::SM103 or
-                            deep_jit::get_env<int>("DG_MEGA_MOE_SM103_K96", 1) != 0,
-        .enable_in_kernel_combine = deep_jit::get_env<int>("DG_MEGA_MOE_IN_KERNEL_COMBINE", 0) != 0,
-        .pull_tokens = deep_jit::get_env<int>("DG_MEGA_MOE_PULL_TOKENS", 1),
-        .l1_lead = deep_jit::get_env<int>("DG_MEGA_MOE_L1_LEAD", -1),
-        .l2_async_release = deep_jit::get_env<int>("DG_MEGA_MOE_L2_ASYNC_RELEASE", -1),
-        .print_configs = deep_jit::get_env<int>("DG_PRINT_CONFIGS") != 0,
-    };
-}
+    static MegaMoEEnvOverrides from_env() {
+        MegaMoEEnvOverrides ov{};
+        ov.read_env = true;
+        return ov;
+    }
+
+    std::string get_tiles_override() const {
+        if (tiles_override.has_value())
+            return *tiles_override;
+        return read_env ? deep_jit::get_env<std::string>("DG_MEGA_MOE_TILES") : "";
+    }
+
+    int get_simt_pull() const {
+        if (simt_pull.has_value())
+            return *simt_pull;
+        return read_env ? deep_jit::get_env<int>("DG_MEGA_MOE_SIMT_PULL", -1) : -1;
+    }
+
+    bool get_enable_sm107_k64() const {
+        if (enable_sm107_k64.has_value())
+            return *enable_sm107_k64;
+        return read_env ? deep_jit::get_env<int>("DG_MEGA_MOE_SM107_K64", 1) != 0 : true;
+    }
+
+    bool get_enable_sm107_k128() const {
+        if (enable_sm107_k128.has_value())
+            return *enable_sm107_k128;
+        return read_env ? deep_jit::get_env<int>("DG_MEGA_MOE_SM107_K128", 1) != 0 : true;
+    }
+
+    bool get_enable_sm103_k96() const {
+        if (enable_sm103_k96.has_value())
+            return *enable_sm103_k96;
+        return read_env ? deep_jit::get_env<int>("DG_MEGA_MOE_SM103_K96", 1) != 0 : true;
+    }
+
+    bool get_enable_in_kernel_combine() const {
+        if (enable_in_kernel_combine.has_value())
+            return *enable_in_kernel_combine;
+        return read_env ? deep_jit::get_env<int>("DG_MEGA_MOE_IN_KERNEL_COMBINE", 0) != 0 : false;
+    }
+
+    int get_pull_tokens() const {
+        if (pull_tokens.has_value())
+            return *pull_tokens;
+        return read_env ? deep_jit::get_env<int>("DG_MEGA_MOE_PULL_TOKENS", 1) : 1;
+    }
+
+    int get_l1_lead() const {
+        if (l1_lead.has_value())
+            return *l1_lead;
+        return read_env ? deep_jit::get_env<int>("DG_MEGA_MOE_L1_LEAD", -1) : -1;
+    }
+
+    int get_l2_async_release() const {
+        if (l2_async_release.has_value())
+            return *l2_async_release;
+        return read_env ? deep_jit::get_env<int>("DG_MEGA_MOE_L2_ASYNC_RELEASE", -1) : -1;
+    }
+
+    bool get_print_configs() const {
+        if (print_configs.has_value())
+            return *print_configs;
+        return read_env ? deep_jit::get_env<int>("DG_PRINT_CONFIGS") != 0 : false;
+    }
+};
 
 // -----------------------------------------------------------------------------
 // Declarative legality (hardware, math, and workspace invariants)
@@ -289,14 +339,28 @@ static bool is_mega_moe_config_legal(
     const bool valid_block_m = std::any_of(
         layout::kCandidateBlockM, layout::kCandidateBlockM + layout::kNumCandidateBlockMs,
         [&](const int& candidate) { return candidate == config.block_m; });
+    const int elem_bits = get_element_bits(cfg.mma_kind);
+    const bool valid_block_k =
+        config.block_k > 0 and
+        (config.block_k * elem_bits) % 8 == 0 and
+        (config.block_k * elem_bits / 8) % 128 == 0 and
+        cfg.hidden % config.block_k == 0 and
+        cfg.intermediate_hidden % config.block_k == 0;
+    const bool valid_sf_layout = not is_mma_with_sf(cfg.mma_kind)
+        ? (config.sf_block_m == 0 and config.sf_block_n == 0 and config.num_sf_ring_tokens == 0)
+        : (cfg.gran_k > 0 and config.block_k > 0 and
+           (cfg.gran_k * 4 % config.block_k == 0 or config.block_k % (cfg.gran_k * 4) == 0) and
+           (cfg.gran_k == get_sf_gran_k(cfg.mma_kind) or config.block_k == 128) and
+           config.sf_block_m == math::constexpr_align(config.block_m, 128) and
+           config.sf_block_n == config.block_n and
+           config.num_sf_ring_tokens >= layout::get_num_sf_ring_tokens(config.num_ring_tokens, config.block_m));
     const int min_stages = config.mainloop == MegaMoEMainloop::SM103UltraK96 ? 3 : 2;
     const int smem_capacity = get_smem_capacity_for_mega_moe(arch, config.block_m, config.use_simt_pull);
     return valid_block_m and
            config.block_m % 16 == 0 and
-           config.block_k > 0 and
-           cfg.hidden % config.block_k == 0 and
-           cfg.intermediate_hidden % config.block_k == 0 and
+           valid_block_k and
            config.num_ring_tokens % config.block_m == 0 and
+           valid_sf_layout and
            (config.block_m != 256 or legal.can_use_block_m_256) and
            config.block_n == 128 and
            config.load_block_m == config.block_m / 2 and
@@ -340,19 +404,22 @@ struct MegaMoETileParams {
 static MegaMoEArchPolicy select_mega_moe_arch_policy(
     const SM10xArch& arch, const MegaMoEConfigParams& cfg, const MegaMoETileParams& tile,
     const MegaMoELegality& legal, const MegaMoEEnvOverrides& env) {
-    const auto use = [&](const MegaMoEMainloop& mainloop, const bool& enabled) {
+    const auto use = [&](const MegaMoEMainloop& mainloop, const auto& is_enabled) {
         return is_mega_moe_mainloop_valid(
                    mainloop, arch, cfg.mma_kind, cfg.fp4_weights, tile.block_m, tile.block_k, cfg.gran_k) and
-               enabled;
+               is_enabled();
     };
     const auto simt_pull = [&](const bool& by_default) {
-        return legal.can_use_simt_pull and (env.simt_pull >= 0 ? env.simt_pull != 0 : by_default);
+        if (not legal.can_use_simt_pull)
+            return false;
+        const int override = env.get_simt_pull();
+        return override >= 0 ? override != 0 : by_default;
     };
     switch (arch) {
         case SM10xArch::SM107: {
             const bool packed_tile = is_packed_k64_tile_legal(cfg, tile.block_k);
-            const auto mainloop = packed_tile and use(MegaMoEMainloop::SM107PackedK64, env.enable_sm107_k64) ? MegaMoEMainloop::SM107PackedK64 :
-                                  use(MegaMoEMainloop::SM107K128, env.enable_sm107_k128) ? MegaMoEMainloop::SM107K128 :
+            const auto mainloop = packed_tile and use(MegaMoEMainloop::SM107PackedK64, [&] { return env.get_enable_sm107_k64(); }) ? MegaMoEMainloop::SM107PackedK64 :
+                                  use(MegaMoEMainloop::SM107K128, [&] { return env.get_enable_sm107_k128(); }) ? MegaMoEMainloop::SM107K128 :
                                   MegaMoEMainloop::Default;
             // Packed FP4 weight stages fit the normal SMEM budget and take the SIMT pull. The TMA pull gets oversized SMEM,
             // which shrinks L1 to 8 KiB: too small for the SIMT pull's in-flight remote loads (5 KB per warp at hidden 5120)
@@ -364,7 +431,7 @@ static MegaMoEArchPolicy select_mega_moe_arch_policy(
                     use_simt_pull, smem_capacity};
         }
         case SM10xArch::SM103: {
-            const bool use_k96 = use(MegaMoEMainloop::SM103UltraK96, env.enable_sm103_k96);
+            const bool use_k96 = use(MegaMoEMainloop::SM103UltraK96, [&] { return env.get_enable_sm103_k96(); });
             // Smaller store tiles recover pipeline stages without a `DG_MEGA_MOE_TILES` override:
             // K=96 BM=192 -> 32/8 (6 stages), NVFP4 BM=240 -> 24/8, MXFP8FP4 BM=64 -> 8/8,
             // and non-gated MXFP8FP4 BM=192 with wide pulls (>= 6 KiB) -> 32/16 (6 stages at H=8192).
@@ -405,7 +472,7 @@ static MegaMoEArchPolicy select_mega_moe_arch_policy(
 static MegaMoEArchPolicy get_mega_moe_arch_policy(
     const SM10xArch& arch, const MegaMoEConfigParams& cfg, const MegaMoETileParams& tile) {
     return select_mega_moe_arch_policy(
-        arch, cfg, tile, get_mega_moe_legality(arch, cfg), read_mega_moe_env_overrides(arch));
+        arch, cfg, tile, get_mega_moe_legality(arch, cfg), MegaMoEEnvOverrides::from_env());
 }
 
 static std::optional<int> get_smem_mode_for_mega_moe(const int& smem_size) {
@@ -745,10 +812,11 @@ static MegaMoEConfig select_mega_moe_config(
     //    (narrower ones measured flat or slower on SM107), and without shared experts.
     const bool allow_large_block_m = intermediate_hidden >= 4096 and not has_shared;
     const bool allow_small_decode_block_m = not has_shared;
+    const auto tiles_override = env.get_tiles_override();
     auto [cluster_size, block_m, store_block_m_l1, store_block_m_l2, block_k, num_epilogue_threads] =
         select_mega_moe_block_config(arch, num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_tokens,
                                      mma_kind, global_num_tokens, allow_large_block_m, allow_small_decode_block_m,
-                                     env.tiles_override);
+                                     tiles_override);
     DG_HOST_ASSERT(num_ring_tokens % block_m == 0);
     const int block_n = 128;
     const int load_block_m = block_m / 2;
@@ -765,7 +833,7 @@ static MegaMoEConfig select_mega_moe_config(
     const int num_non_epilogue_threads = 128;
 
     // 3. Per-arch mainloop / pull / store policy.
-    const bool has_tile_override = not env.tiles_override.empty();
+    const bool has_tile_override = not tiles_override.empty();
     auto policy = select_mega_moe_arch_policy(arch, cfg, {
         .block_m = block_m,
         .block_k = block_k,
@@ -779,7 +847,7 @@ static MegaMoEConfig select_mega_moe_config(
     // 4. Combine protocol and small-batch decode policy.
     //    The opt-in is collective: even a prefill rank must be able to return BF16 atomics to a small peer.
     //    Only the receiver applies the batch limit.
-    const bool allow_atomic_peers = legal.can_use_atomic_peers and env.enable_in_kernel_combine;
+    const bool allow_atomic_peers = legal.can_use_atomic_peers and env.get_enable_in_kernel_combine();
     const bool use_in_kernel_combine = allow_atomic_peers and num_tokens <= layout::kMaxAtomicCombineTokens;
     const bool sentinel_decode =
         legal.can_use_sentinel_peers and not allow_atomic_peers and num_tokens <= legal.max_sentinel_tokens;
@@ -804,14 +872,18 @@ static MegaMoEConfig select_mega_moe_config(
     // Opt-in: whole tokens of one pull chunk batch into one TMA transaction (not the SIMT pull, nor the one-shot full-pool pull).
     int num_pull_tokens = 1;
     if (is_batched_tma_pull_legal(legal, cfg, policy.use_simt_pull, block_k))
-        num_pull_tokens = std::clamp(env.pull_tokens, 1, 32);
+        num_pull_tokens = std::clamp(env.get_pull_tokens(), 1, 32);
 
     // L1 lead (>= 192 rows per expert on average): no L1 warmup, L1 claims stay one L2 wave ahead. Needs a full-pool ring;
     // gated by measured perf (off for hidden > 6144 and on SM100), `DG_MEGA_MOE_L1_LEAD=0/1` overrides
     const int64_t num_total_tokens = global_num_tokens.value_or(static_cast<int64_t>(num_tokens) * num_ranks);
-    const bool use_l1_lead = legal.can_use_l1_lead and (env.l1_lead >= 0 ? env.l1_lead != 0 :
-        arch != SM10xArch::SM100 and legal.ring_covers_full_pool and hidden <= 6144 and
-        num_total_tokens * num_topk >= int64_t{192} * num_experts);
+    bool use_l1_lead = false;
+    if (legal.can_use_l1_lead) {
+        const int l1_lead_ov = env.get_l1_lead();
+        use_l1_lead = l1_lead_ov >= 0 ? l1_lead_ov != 0 :
+            arch != SM10xArch::SM100 and legal.ring_covers_full_pool and hidden <= 6144 and
+            num_total_tokens * num_topk >= int64_t{192} * num_experts;
+    }
 
     // 5. Pipeline sizing and stage-count legality fallback.
     const int min_stages = policy.mainloop == MegaMoEMainloop::SM103UltraK96 ? 3 : 2;
@@ -833,7 +905,8 @@ static MegaMoEConfig select_mega_moe_config(
     store_block_m_l1 = policy.store_block_m_l1, store_block_m_l2 = policy.store_block_m_l2;
 
     // 6. Async L1 -> L2 release and dispatch mode policy.
-    const bool use_async_l2_release = env.l2_async_release >= 0 ? env.l2_async_release != 0 :
+    const int l2_async_ov = env.get_l2_async_release();
+    const bool use_async_l2_release = l2_async_ov >= 0 ? l2_async_ov != 0 :
         sentinel_decode or hidden < 2 * intermediate_hidden or (hidden == 2 * intermediate_hidden and arch != SM10xArch::SM107);
 
     const bool use_fast_dispatch =
@@ -861,11 +934,11 @@ static MegaMoEConfig select_mega_moe_config(
 
 static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
     const auto arch = get_sm10x_arch();
-    const auto env = read_mega_moe_env_overrides(arch);
+    const auto env = MegaMoEEnvOverrides::from_env();
     const auto config = select_mega_moe_config(arch, cfg, env);
 
     // Print configs for the first time
-    if (env.print_configs) {
+    if (env.get_print_configs()) {
         const auto key = std::format(
             "MegaMoEConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, global_num_tokens={}, num_topk={}, mma_kind={}, fp4_weights={}, gran_k={}, is_gated={}, use_fp8_combine={}, mainloop={}, use_simt_pull={})",
             cfg.num_ranks, cfg.num_experts, cfg.hidden, cfg.intermediate_hidden, cfg.num_max_tokens_per_rank, cfg.num_tokens,

@@ -37,8 +37,17 @@ static MegaMoEConfigParams make_params(
     bool allow_in_kernel_combine = true, bool native_weight_layout = true,
     int ring_tokens = 0, std::optional<int64_t> global_num_tokens = std::nullopt,
     SM10xArch arch = SM10xArch::SM107) {
+    const bool reaches_256 = can_use_block_m_256(arch, mma_kind);
     const int ring = ring_tokens > 0 ? ring_tokens :
         align_ring(num_ranks, num_experts, max_tokens, topk, arch, mma_kind);
+    int sf_ring = 0;
+    if (is_mma_with_sf(mma_kind)) {
+        for (const int& candidate : layout::kCandidateBlockM) {
+            if (candidate == 256 and not reaches_256)
+                continue;
+            sf_ring = std::max(sf_ring, layout::get_num_sf_ring_tokens(ring, candidate));
+        }
+    }
     return {
         .num_ranks = num_ranks,
         .num_experts = num_experts,
@@ -49,7 +58,7 @@ static MegaMoEConfigParams make_params(
         .hidden = hidden,
         .intermediate_hidden = inter,
         .num_ring_tokens = ring,
-        .num_sf_ring_tokens = is_mma_with_sf(mma_kind) ? ring : 0,
+        .num_sf_ring_tokens = sf_ring,
         .mma_kind = mma_kind,
         .global_num_tokens = global_num_tokens,
         .fp4_weights = fp4_weights,
@@ -312,19 +321,38 @@ static void check_illegal_configs_rejected() {
         bad.num_epilogue_threads = 128;
         DG_HOST_ASSERT(not is_mega_moe_config_legal(SM10xArch::SM107, p, bad));
     }
-    // Scheduler requires hidden % block_k == 0 and intermediate_hidden % block_k == 0
-    // (reject DG_MEGA_MOE_TILES=2,64,16,256,2 when intermediate_hidden=2176).
+    // Undersized SF ring capacity must be rejected (e.g., unpadded `num_ring_tokens` for block_m == 16).
     {
-        auto p_bad_inter = p;
-        p_bad_inter.intermediate_hidden = 2176;
         auto bad = good;
-        bad.mainloop = MegaMoEMainloop::Default;
-        bad.block_k = 256;
-        DG_HOST_ASSERT(not is_mega_moe_config_legal(SM10xArch::SM107, p_bad_inter, bad));
-
-        auto p_bad_hidden = p;
-        p_bad_hidden.hidden = 7040;
-        DG_HOST_ASSERT(not is_mega_moe_config_legal(SM10xArch::SM107, p_bad_hidden, bad));
+        DG_HOST_ASSERT(bad.block_m == 16);
+        bad.num_sf_ring_tokens = bad.num_ring_tokens;
+        DG_HOST_ASSERT(not is_mega_moe_config_legal(SM10xArch::SM107, p, bad));
+        bad.num_sf_ring_tokens = layout::get_num_sf_ring_tokens(bad.num_ring_tokens, bad.block_m) - 1;
+        DG_HOST_ASSERT(not is_mega_moe_config_legal(SM10xArch::SM107, p, bad));
+    }
+    // Actual tile overrides violating kernel MMA, scale, BLOCK_M, and K-divisibility invariants must throw.
+    const auto expect_rejected = [](const SM10xArch& arch, const MegaMoEConfigParams& params, const char* tiles) {
+        MegaMoEEnvOverrides ov{};
+        ov.tiles_override = tiles;
+        bool rejected = false;
+        try {
+            static_cast<void>(select_mega_moe_config(arch, params, ov));
+        } catch (const DGException&) {
+            rejected = true;
+        }
+        DG_HOST_ASSERT(rejected);
+    };
+    {
+        const auto p_fp8 = make_params(8, 256, 512, 16, 8, 4096, 2048, MmaKind::MXFP8FP4, true, 32,
+                                       false, true, false, false, true, true, 0, std::nullopt, SM10xArch::SM107);
+        expect_rejected(SM10xArch::SM107, p_fp8, "2,64,16,64,2");   // BLOCK_K_BYTES = 64 (% 128 != 0)
+        expect_rejected(SM10xArch::SM107, p_fp8, "2,8,8,128,1");   // BLOCK_M % 16 != 0
+        auto p_gran128 = p_fp8;
+        p_gran128.gran_k = 128;
+        expect_rejected(SM10xArch::SM107, p_gran128, "2,64,16,256,2");  // blockwise-128 requires BLOCK_K == 128
+        auto p_bad_inter = p_fp8;
+        p_bad_inter.intermediate_hidden = 2176;
+        expect_rejected(SM10xArch::SM107, p_bad_inter, "2,64,16,256,2");  // intermediate_hidden % block_k != 0
     }
 }
 
@@ -335,11 +363,33 @@ static void check_lazy_arch_and_env_parsing() {
     DG_HOST_ASSERT(not can_use_block_m_256(MmaKind::BF16));
     DG_HOST_ASSERT(not can_use_block_m_256(MmaKind::MXFP8FP4));
 
-    // Arch-specific env vars must not be parsed on other arches.
-    DG_HOST_ASSERT(setenv("DG_MEGA_MOE_SM107_K64", "", 1) == 0);
-    const auto sm100_env = read_mega_moe_env_overrides(SM10xArch::SM100);
+    // Inapplicable env vars must not be parsed even when set to invalid empty strings.
+    const char* env_vars[] = {
+        "DG_MEGA_MOE_SM107_K64",
+        "DG_MEGA_MOE_SM107_K128",
+        "DG_MEGA_MOE_SM103_K96",
+        "DG_MEGA_MOE_SIMT_PULL",
+        "DG_MEGA_MOE_IN_KERNEL_COMBINE",
+        "DG_MEGA_MOE_PULL_TOKENS",
+        "DG_MEGA_MOE_L1_LEAD",
+    };
+    for (const char* name : env_vars)
+        DG_HOST_ASSERT(setenv(name, "", 1) == 0);
+    const auto p_bf16 = make_params(8, 64, 128, 16, 4, 4096, 1536, MmaKind::BF16, false, 0,
+                                    false, true, false, false, false, true, 0, std::nullopt, SM10xArch::SM107);
+    const auto c_bf16 = select_mega_moe_config(SM10xArch::SM107, p_bf16, MegaMoEEnvOverrides::from_env());
+    DG_HOST_ASSERT(c_bf16.mainloop == MegaMoEMainloop::Default and not c_bf16.use_simt_pull);
+
+    // MXFP8FP4 on SM107 with packed K64 + SIMT pull + allow_in_kernel_combine=false ignores inapplicable overrides.
     DG_HOST_ASSERT(unsetenv("DG_MEGA_MOE_SM107_K64") == 0);
-    DG_HOST_ASSERT(sm100_env.enable_sm107_k64);
+    DG_HOST_ASSERT(unsetenv("DG_MEGA_MOE_SIMT_PULL") == 0);
+    const auto p_fp8 = make_params(8, 256, 512, 16, 8, 7168, 2048, MmaKind::MXFP8FP4, true, 32,
+                                   false, true, false, false, false, true, 0, std::nullopt, SM10xArch::SM107);
+    const auto c_fp8 = select_mega_moe_config(SM10xArch::SM107, p_fp8, MegaMoEEnvOverrides::from_env());
+    DG_HOST_ASSERT(c_fp8.mainloop == MegaMoEMainloop::SM107PackedK64 and c_fp8.use_simt_pull);
+
+    for (const char* name : env_vars)
+        DG_HOST_ASSERT(unsetenv(name) == 0);
 }
 
 extern "C" int run_sm100_config_tests() {
@@ -380,7 +430,8 @@ class TestSM100MegaMoEConfig(unittest.TestCase):
             raise RuntimeError(result.stdout + result.stderr)
 
     def test_legality_and_policy(self):
-        env = os.environ.copy()
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith('DG_MEGA_MOE_') and k != 'DG_PRINT_CONFIGS'}
         env['DG_USE_PYTORCH_CUBLASLT_HANDLE'] = '1'
         env['CUDA_VISIBLE_DEVICES'] = ''
         child = '''\
