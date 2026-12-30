@@ -181,13 +181,18 @@ static MegaMoEArchPolicy get_mega_moe_arch_policy(
             const bool use_simt_pull = simt_pull(uses_packed_fp4_weights(mainloop) or cfg.mma_kind != MmaKind::MXFP8FP4);
             int smem_capacity = SM100ArchSpec::smem_capacity;
 #if CUDA_VERSION >= 13040
-            if (not use_simt_pull and tile.block_m != 240)
+            // Oversized SMEM (328 KiB) shrinks SM107 L1 cache to 8 KiB, hurting BF16's dispatch/combine
+            // and local spill traffic while normal SMEM (228 KiB) already fits 6-10 pipeline stages.
+            if (not use_simt_pull and cfg.mma_kind != MmaKind::BF16 and tile.block_m != 240)
                 smem_capacity = SM107ArchSpec::oversized_smem_capacity;
 #endif
-            // 32/16-row store tiles at BM 256 keep 5 stages (not with a `DG_MEGA_MOE_TILES` override)
+            // 32/16-row store tiles at BM 256 keep 5 stages, and 32-row store tiles at BF16 BM 192 recover a 7th stage
+            // inside the normal 228 KiB SMEM budget for wide hidden dims (not with a `DG_MEGA_MOE_TILES` override).
             const bool bm256_stores = tile.block_m == 256 and not tile.has_tile_override;
-            return {mainloop, bm256_stores ? 32 : tile.store_block_m_l1, bm256_stores ? 16 : tile.store_block_m_l2,
-                    use_simt_pull, smem_capacity};
+            const bool bf16_bm192_stores = cfg.mma_kind == MmaKind::BF16 and tile.block_m == 192 and not tile.has_tile_override;
+            const int eff_store_l1 = bm256_stores ? 32 : bf16_bm192_stores ? 32 : tile.store_block_m_l1;
+            const int eff_store_l2 = bm256_stores ? 16 : bf16_bm192_stores ? 32 : tile.store_block_m_l2;
+            return {mainloop, eff_store_l1, eff_store_l2, use_simt_pull, smem_capacity};
         }
         case SM10xArch::SM103: {
             const bool use_k96 = use(MegaMoEMainloop::SM103UltraK96, "DG_MEGA_MOE_SM103_K96");
