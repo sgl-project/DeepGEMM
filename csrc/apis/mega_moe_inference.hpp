@@ -66,13 +66,21 @@ get_symm_buffer_size_for_mega_moe(
     const int& num_shared_experts = 0,
     const std::optional<std::tuple<int, int, int>>& recipe = std::nullopt,
     const std::optional<std::tuple<int, int>>& recipe_a = std::nullopt,
-    const std::optional<std::tuple<int, int>>& recipe_b = std::nullopt) {
+    const std::optional<std::tuple<int, int>>& recipe_b = std::nullopt,
+    const std::optional<std::string>& shared_mma_type = std::nullopt) {
     DG_HOST_ASSERT(num_experts % num_ranks == 0);
     DG_HOST_ASSERT(num_shared_experts >= 0);
 
     // SiTU is implemented by the SM100 FP8xFP4/FP8xFP8/NVFP4 MegaMoE kernel;
     // ReLU2 is implemented by the SM100 FP8xFP4/FP8xFP8 MegaMoE kernel without shared experts.
     const auto mma_kind = parse_mma_kind(mma_type);
+    const auto shared_mma_kind = shared_mma_type.has_value() ? parse_mma_kind(shared_mma_type.value()) : mma_kind;
+    const bool has_mixed_shared = num_shared_experts > 0 and shared_mma_kind != mma_kind;
+    if (shared_mma_type.has_value() and shared_mma_kind != mma_kind) {
+        DG_HOST_ASSERT(num_shared_experts > 0 and "`shared_mma_type` requires `num_shared_experts > 0`");
+        DG_HOST_ASSERT(mma_kind != MmaKind::BF16 and "Mixed-precision shared experts require FP8/FP4 routed experts");
+        DG_HOST_ASSERT(shared_mma_type.value() == "fp8xfp8" or shared_mma_type.value() == "bf16xbf16");
+    }
     const auto activation_kind = parse_activation(activation);
     const bool is_gated = is_gated_activation(activation_kind);
     DG_HOST_ASSERT(activation_kind != MegaMoEActivation::SiTU or
@@ -147,11 +155,14 @@ get_symm_buffer_size_for_mega_moe(
     DG_HOST_ASSERT(gran_m == 1 and gran_n == 1);
     DG_HOST_ASSERT(gran_k == get_sf_gran_k(mma_kind) or gran_k == 128);
     DG_HOST_ASSERT((not use_powlu and not use_relu2) or gran_k == 32);
+    DG_HOST_ASSERT(not has_mixed_shared or gran_k != 128);
+    const MmaKind eff_shared_mma_kind = num_shared_experts > 0 ? shared_mma_kind : mma_kind;
     const auto mega_buffer = layout::MegaMoEBuffer(
         nullptr, hidden, intermediate_hidden,
         num_ranks, num_experts, num_max_tokens_per_rank,
         num_topk, num_ring_tokens, num_sf_ring_tokens, mma_kind,
-        num_shared_experts, host_use_fp8_combine, static_cast<uint32_t>(gran_k)
+        num_shared_experts, host_use_fp8_combine, static_cast<uint32_t>(gran_k),
+        eff_shared_mma_kind
     );
 
     // Activation layout: FP8 for MXFP8FP4, raw bytes holding 2 packed FP4 values for NVFP4/MXFP4
@@ -163,6 +174,18 @@ get_symm_buffer_size_for_mega_moe(
     };
     const auto num_sf_cols = [=](const int& num_elems) {
         return num_elems / (gran_k * 4);
+    };
+
+    const bool shared_with_sf = is_mma_with_sf(eff_shared_mma_kind);
+    const auto shared_acts_dtype = shared_with_sf ?
+        (get_element_bits(eff_shared_mma_kind) == 4 ? torch::kUInt8 : torch::kFloat8_e4m3fn) : torch::kBFloat16;
+    const int shared_acts_storage_bits = static_cast<int>(c10::elementSize(shared_acts_dtype)) * 8;
+    const int shared_gran_k = shared_with_sf ? (has_mixed_shared ? get_sf_gran_k(eff_shared_mma_kind) : gran_k) : 1;
+    const auto num_shared_acts_cols = [=](const int& num_elems) {
+        return num_elems * get_element_bits(eff_shared_mma_kind) / shared_acts_storage_bits;
+    };
+    const auto num_shared_sf_cols = [=](const int& num_elems) {
+        return num_elems / (shared_gran_k * 4);
     };
 
     // Check SF buffer requirements
@@ -192,19 +215,22 @@ get_symm_buffer_size_for_mega_moe(
             {num_max_tokens_per_rank, num_topk},
             torch::TensorOptions().dtype(torch::kFloat32).device(buffer.device()));
 
-        auto shared_l1_acts = x;
-        auto shared_l1_acts_sf = (with_sf and num_shared_experts > 0) ? torch::from_blob(
+        auto shared_l1_acts = has_mixed_shared ? torch::from_blob(
+            math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(mega_buffer.shared_l1_token_buffer.base)),
+            {num_max_tokens_per_rank, num_shared_acts_cols(hidden)},
+            torch::TensorOptions().dtype(shared_acts_dtype).device(buffer.device())) : x;
+        auto shared_l1_acts_sf = (shared_with_sf and num_shared_experts > 0) ? torch::from_blob(
             math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(mega_buffer.shared_l1_sf_buffer.base)),
-            {layout::get_num_max_shared_sf_tokens(num_max_tokens_per_rank), num_sf_cols(hidden)},
+            {layout::get_num_max_shared_sf_tokens(num_max_tokens_per_rank), num_shared_sf_cols(hidden)},
             {1, layout::get_num_max_shared_sf_tokens(num_max_tokens_per_rank)},
             torch::TensorOptions().dtype(torch::kInt).device(buffer.device())) : torch::Tensor();
         auto shared_l2_acts = num_shared_experts > 0 ? torch::from_blob(
             math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(mega_buffer.shared_l2_token_buffer.base)),
-            {num_max_tokens_per_rank, num_acts_cols(shared_intermediate_hidden)},
-            torch::TensorOptions().dtype(acts_dtype).device(buffer.device())) : torch::Tensor();
-        auto shared_l2_acts_sf = (with_sf and num_shared_experts > 0) ? torch::from_blob(
+            {num_max_tokens_per_rank, num_shared_acts_cols(shared_intermediate_hidden)},
+            torch::TensorOptions().dtype(shared_acts_dtype).device(buffer.device())) : torch::Tensor();
+        auto shared_l2_acts_sf = (shared_with_sf and num_shared_experts > 0) ? torch::from_blob(
             math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(mega_buffer.shared_l2_sf_buffer.base)),
-            {layout::get_num_max_shared_sf_tokens(num_max_tokens_per_rank), num_sf_cols(shared_intermediate_hidden)},
+            {layout::get_num_max_shared_sf_tokens(num_max_tokens_per_rank), num_shared_sf_cols(shared_intermediate_hidden)},
             {1, layout::get_num_max_shared_sf_tokens(num_max_tokens_per_rank)},
             torch::TensorOptions().dtype(torch::kInt).device(buffer.device())) : torch::Tensor();
 
@@ -272,7 +298,8 @@ static void fp8_fp4_mega_moe(
     const std::optional<torch::Tensor>& residual = std::nullopt,
     const std::optional<torch::Tensor>& extra_residual = std::nullopt,
     const std::optional<torch::Tensor>& residual_out = std::nullopt,
-    const std::optional<torch::Tensor>& y_sf = std::nullopt
+    const std::optional<torch::Tensor>& y_sf = std::nullopt,
+    const std::optional<std::string>& shared_mma_type = std::nullopt
 ) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     // `y` is BF16, FP32, or FP8 E4M3 (MXFP8 with `y_sf`); RMSNorm weights match `y` (BF16 for FP8 `y`)
@@ -425,6 +452,7 @@ static void fp8_fp4_mega_moe(
                         num_experts_per_rank, not use_shuffled_weights, false, torch::kInt);
     }
 
+    const MmaKind shared_mma_kind = shared_mma_type.has_value() ? parse_mma_kind(shared_mma_type.value()) : mma_kind;
     int num_shared_experts = 0, shared_intermediate_hidden = 0;
     torch::Tensor shared_l1_weights, shared_l1_weights_sf, shared_l2_weights, shared_l2_weights_sf;
     if (shared_l1_weights_tuple_opt.has_value()) {
@@ -441,14 +469,29 @@ static void fp8_fp4_mega_moe(
         DG_HOST_ASSERT(shared_l1_n == shared_intermediate_hidden * 2);
         DG_HOST_ASSERT(shared_l1_k == hidden);
         DG_HOST_ASSERT(shared_l2_n == hidden);
-        const bool is_packed_fp4 = mma_kind == MmaKind::MXFP4 or mma_kind == MmaKind::NVFP4;
-        const auto shared_weight_dtype = is_packed_fp4 ? kPackedFP4 : torch::kFloat8_e4m3fn;
-        DG_HOST_ASSERT(shared_l1_weights.scalar_type() == shared_weight_dtype);
-        DG_HOST_ASSERT(shared_l2_weights.scalar_type() == shared_weight_dtype);
-        check_sf_layout(shared_l1_weights_sf, shared_intermediate_hidden * 2, hidden, kGranMN, kGranK,
-                        std::nullopt, true, false, torch::kInt);
-        check_sf_layout(shared_l2_weights_sf, hidden, shared_intermediate_hidden, kGranMN, kGranK,
-                        std::nullopt, true, false, torch::kInt);
+        if (shared_mma_kind != mma_kind) {
+            DG_HOST_ASSERT(shared_mma_type.has_value() and
+                           (shared_mma_type.value() == "fp8xfp8" or shared_mma_type.value() == "bf16xbf16"));
+            DG_HOST_ASSERT(not blockwise_128);
+        }
+        if (shared_mma_kind == MmaKind::BF16) {
+            DG_HOST_ASSERT(shared_l1_weights.scalar_type() == torch::kBFloat16);
+            DG_HOST_ASSERT(shared_l2_weights.scalar_type() == torch::kBFloat16);
+            DG_HOST_ASSERT(not shared_l1_weights_sf.defined() and not shared_l2_weights_sf.defined());
+        } else {
+            const bool shared_is_packed_fp4 = shared_mma_kind == MmaKind::MXFP4 or shared_mma_kind == MmaKind::NVFP4;
+            const auto shared_weight_dtype = shared_is_packed_fp4 ? kPackedFP4 : torch::kFloat8_e4m3fn;
+            const int shared_gran_k = (shared_mma_kind != mma_kind) ? get_sf_gran_k(shared_mma_kind) : kGranK;
+            DG_HOST_ASSERT(shared_l1_weights.scalar_type() == shared_weight_dtype);
+            DG_HOST_ASSERT(shared_l2_weights.scalar_type() == shared_weight_dtype);
+            DG_HOST_ASSERT(shared_l1_weights_sf.defined() and shared_l2_weights_sf.defined());
+            check_sf_layout(shared_l1_weights_sf, shared_intermediate_hidden * 2, hidden, kGranMN, shared_gran_k,
+                            std::nullopt, true, false, torch::kInt);
+            check_sf_layout(shared_l2_weights_sf, hidden, shared_intermediate_hidden, kGranMN, shared_gran_k,
+                            std::nullopt, true, false, torch::kInt);
+        }
+    } else {
+        DG_HOST_ASSERT(not shared_mma_type.has_value() or shared_mma_kind == mma_kind);
     }
 
     // Check stats counter
@@ -465,7 +508,8 @@ static void fp8_fp4_mega_moe(
         num_ranks, num_experts,
         num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden,
-        mma_type, activation, num_shared_experts, recipe, recipe_a, recipe_b
+        mma_type, activation, num_shared_experts, recipe, recipe_a, recipe_b,
+        num_shared_experts > 0 ? shared_mma_type : std::nullopt
     );
     if (sym_buffer.nbytes() < static_cast<size_t>(num_required_bytes))
         DG_HOST_UNREACHABLE("symmetric buffer is " + std::to_string(sym_buffer.nbytes()) +
@@ -570,7 +614,8 @@ static void fp8_fp4_mega_moe(
                                    .y_sf = y_sf.has_value() ? y_sf->data_ptr<int32_t>() : nullptr,
                                    .y_sf_stride_i32 = static_cast<uint32_t>(y_sf_stride_i32),
                                    .y_sf_swizzled = y_sf_swizzled,
-                               });
+                               },
+                               num_shared_experts > 0 ? std::make_optional(shared_mma_kind) : std::nullopt);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
@@ -739,7 +784,10 @@ static void register_apis(pybind11::module_& m) {
           pybind11::arg("group_size") = 32,
           pybind11::arg("mma_type") = "fp8xfp4",
           pybind11::arg("buf_x_scales") = std::nullopt,
-          pybind11::arg("expert_scales") = std::nullopt);
+          pybind11::arg("expert_scales") = std::nullopt,
+          pybind11::arg("buf_shared_x") = std::nullopt,
+          pybind11::arg("buf_shared_x_sf") = std::nullopt,
+          pybind11::arg("shared_block_m") = 0);
 }
 
 #endif

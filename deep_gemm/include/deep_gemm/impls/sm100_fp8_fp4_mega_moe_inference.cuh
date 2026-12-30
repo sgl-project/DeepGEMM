@@ -154,6 +154,7 @@ CUTLASS_HOST_DEVICE constexpr MegaMoEMainloopPlan make_mega_moe_mainloop_plan() 
         plan.k128_chunks_per_mma = kChunksPerMMA;
         plan.cols_per_ring_slot = kK128ColsPerSlot;
         plan.num_ring_slots = kNumSlots;
+        plan.num_base_sf_slots = kNumSlots * kChunksPerMMA;
         plan.total_sf_cols = kNumSlots * kK128ColsPerSlot;
         plan.run_base_loop = false;
     }
@@ -260,6 +261,9 @@ template <
     // Support atomic replies independently of this rank's receive protocol.
     bool kAllowAtomicPeers = false,
     bool kUseInKernelCombine = false,
+    // Mixed-precision shared experts (defaults to kMmaKind / STORE_BLOCK_M_L1 for homogeneous)
+    MmaKind kSharedMmaKind = kMmaKind,
+    uint32_t STORE_BLOCK_M_SHL1 = STORE_BLOCK_M_L1,
     // 2-parity workspace metadata eliminates the trailing cross-rank nvlink_barrier
     bool kDropTrailingBarrier = (kNumRanks > 1) and (not kBroadcastY),
     bool kHasShared = (kNumSharedExperts > 0),
@@ -364,6 +368,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr bool kIsNVFP4 = kMmaKind == MmaKind::NVFP4;
     constexpr bool kIsMXFP4 = kMmaKind == MmaKind::MXFP4;
     constexpr bool kIsFP4Acts = kIsNVFP4 or kIsMXFP4;
+    constexpr bool kHasMixedShared = kHasShared and (kSharedMmaKind != kMmaKind);
+    constexpr bool kSharedIsBF16 = kHasMixedShared and (kSharedMmaKind == MmaKind::BF16);
+    constexpr bool kSharedIsMXFP8 = kHasMixedShared and (kSharedMmaKind == MmaKind::MXFP8FP4);
+    constexpr bool kSharedHasSF = kHasShared and (get_sf_gran_k(kSharedMmaKind) != 0);
+    DG_STATIC_ASSERT(not kHasMixedShared or kSharedIsMXFP8 or kSharedIsBF16,
+                     "Mixed-precision shared experts support MXFP8 (fp8xfp8) or BF16 (bf16xbf16)");
 
     // Workspaces and Buffer
     const auto buffer = layout::MegaMoEBuffer(
@@ -375,7 +385,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         kMmaKind,
         kNumSharedExperts,
         kUseFp8Combine,
-        kGranK
+        kGranK,
+        kSharedMmaKind
     );
     const auto workspace = buffer.workspace;
 
@@ -467,14 +478,16 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         cute::prefetch_tma_descriptor(&tensor_map_l2_weights_sf);
         if constexpr (kHasShared) {
             cute::prefetch_tma_descriptor(&tensor_map_shared_l1_acts);
-            cute::prefetch_tma_descriptor(&tensor_map_shared_l1_acts_sf);
             cute::prefetch_tma_descriptor(&tensor_map_shared_l1_weights);
-            cute::prefetch_tma_descriptor(&tensor_map_shared_l1_weights_sf);
             cute::prefetch_tma_descriptor(&tensor_map_shared_l1_output);
             cute::prefetch_tma_descriptor(&tensor_map_shared_l2_acts);
-            cute::prefetch_tma_descriptor(&tensor_map_shared_l2_acts_sf);
             cute::prefetch_tma_descriptor(&tensor_map_shared_l2_weights);
-            cute::prefetch_tma_descriptor(&tensor_map_shared_l2_weights_sf);
+            if constexpr (kSharedHasSF) {
+                cute::prefetch_tma_descriptor(&tensor_map_shared_l1_acts_sf);
+                cute::prefetch_tma_descriptor(&tensor_map_shared_l1_weights_sf);
+                cute::prefetch_tma_descriptor(&tensor_map_shared_l2_acts_sf);
+                cute::prefetch_tma_descriptor(&tensor_map_shared_l2_weights_sf);
+            }
         }
     }
 
@@ -611,8 +624,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     using mma_a_fmt_t = cute::conditional_t<kIsFP4Acts, cutlass::float_e2m1_t, cutlass::float_e4m3_t>;
     using mma_b_fmt_t = cute::conditional_t<kIsFP4Acts, cutlass::float_e2m1_t, weight_dtype_t>;
     constexpr bool kIsWeightFP8 = cute::is_same_v<weight_dtype_t, cutlass::float_e4m3_t>;
-    using mma_shared_b_fmt_t = cute::conditional_t<kIsFP4Acts, cutlass::float_e2m1_t, cutlass::float_e4m3_t>;
+    using mma_shared_a_fmt_t = cute::conditional_t<kSharedIsMXFP8, cutlass::float_e4m3_t, mma_a_fmt_t>;
+    using mma_shared_b_fmt_t = cute::conditional_t<kSharedIsMXFP8, cutlass::float_e4m3_t,
+                                                   cute::conditional_t<kIsFP4Acts, cutlass::float_e2m1_t, cutlass::float_e4m3_t>>;
     using sf_fmt_t = cute::conditional_t<kIsNVFP4, cutlass::float_ue4m3_t, cutlass::float_ue8m0_t>;
+    using shared_sf_fmt_t = cute::conditional_t<kSharedIsMXFP8, cutlass::float_ue8m0_t, sf_fmt_t>;
 
     // MMA configs
     // NOTES: always swap A/B, 2-CTA MMA, and matrices are K-major
@@ -635,7 +651,20 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t kNumMMAsPerSFChunk = math::constexpr_min(kSFChunkK, BLOCK_K) / UMMA_K;
     constexpr uint32_t kNumRoutedBTxTiles = (kIsFP4Acts or kIsWeightFP8 or kPackedFP4Weights) ? 2 : 1;
     constexpr bool kSplitSharedK = kPackedFP4Weights and kHasShared;
-    constexpr uint32_t SHARED_BLOCK_K = kSplitSharedK ? BLOCK_K / 2 : BLOCK_K;
+    constexpr uint32_t kSharedElemBits = kHasMixedShared ? get_element_bits(kSharedMmaKind) : kNumElemBits;
+    constexpr uint32_t SHARED_BLOCK_K = kSplitSharedK ? BLOCK_K / 2 :
+                                        kHasMixedShared ? (BLOCK_K_BYTES * 8u / kSharedElemBits) :
+                                                          BLOCK_K;
+    constexpr uint32_t kSharedGranK = kHasMixedShared ? (kSharedHasSF ? get_sf_gran_k(kSharedMmaKind) : 1u) : kGranK;
+    constexpr uint32_t kSharedSFChunkK = kSharedGranK * 4u;
+    constexpr uint32_t kNumSharedSFWordsPerStage = kSharedHasSF ?
+        (kHasMixedShared ? math::constexpr_ceil_div(SHARED_BLOCK_K, kSharedSFChunkK) : kNumSFWordsPerStage) : 0u;
+    DG_STATIC_ASSERT(not kHasMixedShared or not kPackedFP4Weights,
+                     "Mixed-precision shared experts do not support SM107PackedK64");
+    DG_STATIC_ASSERT(not kHasMixedShared or not kL2AmaxPer128,
+                     "Mixed-precision shared experts do not support blockwise-128 SFs");
+    DG_STATIC_ASSERT(not kHasMixedShared or not kSharedHasSF or kNumSharedSFWordsPerStage <= kNumSFWordsPerStage,
+                     "Mixed-precision shared SF words per stage must fit inside smem_sfa/smem_sfb");
     constexpr uint32_t WEIGHT_BLOCK_K_BYTES = kPackedFP4Weights ? BLOCK_K / 2 : BLOCK_K_BYTES;
     constexpr uint32_t LOAD_BLOCK_M = BLOCK_M / 2;  // Multicast on A
     constexpr uint32_t LOAD_BLOCK_N = BLOCK_N;
@@ -676,9 +705,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t kNumScheduleConsumerThreads = 2 * kNumEpilogueThreads;
 
     // Shared memory sizes
-    // NOTES: FP8 CD output for L1 (2 TMA stages; BLOCK_N/2 gated, BLOCK_N non-gated), BF16 output for L2 (no TMA, a single stage)
+    // NOTES: FP8/FP4 CD output for L1 (2 TMA stages; BLOCK_N/2 gated, BLOCK_N non-gated),
+    // optional mixed shared L1 staging (`STORE_BLOCK_M_SHL1`), BF16 output for L2 (no TMA, a single stage)
     constexpr uint32_t L1_OUT_BLOCK_N_BYTES = L1_OUT_BLOCK_N * kNumElemBits / 8;
-    constexpr uint32_t AMAX_REDUCTION_WARP_BUFFER_SIZE = STORE_BLOCK_M_L1 / 2; // float2
+    constexpr uint32_t SHARED_L1_OUT_BLOCK_N_BYTES = L1_OUT_BLOCK_N * kSharedElemBits / 8;
+    constexpr uint32_t AMAX_REDUCTION_WARP_BUFFER_SIZE = (STORE_BLOCK_M_L1 > STORE_BLOCK_M_SHL1 ? STORE_BLOCK_M_L1 : STORE_BLOCK_M_SHL1) / 2; // float2
 
     struct SharedStorage {
         union alignas(kSharedMemoryAlignment) {
@@ -688,6 +719,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         };
         union {
             alignas(kSharedMemoryAlignment) uint8_t l1[kNumEpilogueWarpgroups][kNumTMAStoreStages][STORE_BLOCK_M_L1 * L1_OUT_BLOCK_N_BYTES];
+            alignas(kSharedMemoryAlignment) uint8_t shared_l1[kNumEpilogueWarpgroups][kNumTMAStoreStages][STORE_BLOCK_M_SHL1 * SHARED_L1_OUT_BLOCK_N_BYTES];
             alignas(kSharedMemoryAlignment) nv_bfloat16 l2[kNumEpilogueWarpgroups][STORE_BLOCK_M_L2 * BLOCK_N];
         } smem_d;
         alignas(kSharedMemoryAlignment) a_dtype_t smem_a[kNumStages][LOAD_BLOCK_M * BLOCK_K_BYTES];
@@ -2228,7 +2260,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                             block_phase == sched::BlockPhase::SharedLinear1 ? &tensor_map_shared_l1_acts_sf :
                                           /*block_phase == sched::BlockPhase::SharedLinear2*/ &tensor_map_shared_l2_acts_sf;
             const bool is_split_k = kSplitSharedK and task_info.is_shared();
-            const auto num_k_blocks = math::ceil_div(shape_k, is_split_k ? SHARED_BLOCK_K : BLOCK_K);
+            const bool is_mixed_shared = kHasMixedShared and task_info.is_shared();
+            const auto num_k_blocks = math::ceil_div(shape_k, (is_split_k or is_mixed_shared) ? SHARED_BLOCK_K : BLOCK_K);
 
             // Compute pool block offset for this expert
             const uint32_t pool_block_idx = task_info.pool_block_idx;
@@ -2288,10 +2321,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 uint32_t m_idx = block_idx * BLOCK_M;
                 uint32_t k_idx = k_block_idx * (is_split_k ? SHARED_BLOCK_K : BLOCK_K_BYTES);
                 const uint32_t sfa_m_idx = block_idx * SF_BLOCK_M;
-                // Blockwise-128 reuses one SF word per `kNumSFStagesPerLoad` K blocks, so only the first loads SFA
-                const bool load_sfa = (k_block_idx % kNumSFStagesPerLoad) == 0;
-                uint32_t sfa_k_idx = is_split_k ? k_idx / kSFChunkK :
-                    (k_block_idx / kNumSFStagesPerLoad) * kNumSFWordsPerStage;
+                // Blockwise-128 reuses one SF word per `kNumSFStagesPerLoad` K blocks, so only the first loads SFA.
+                // Mixed BF16 shared experts carry no SFs; mixed MXFP8 shared experts load `kNumSharedSFWordsPerStage` words per stage.
+                const bool load_sfa = is_mixed_shared ? kSharedHasSF : ((k_block_idx % kNumSFStagesPerLoad) == 0);
+                uint32_t sfa_k_idx = is_mixed_shared ? k_block_idx * kNumSharedSFWordsPerStage :
+                    (is_split_k ? k_idx / kSFChunkK : (k_block_idx / kNumSFStagesPerLoad) * kNumSFWordsPerStage);
 
                 // Add 2 CTA offsets for non-leader CTA
                 if (not is_leader_cta)
@@ -2314,8 +2348,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         const uint32_t num_a_bytes = is_split_k ? LOAD_BLOCK_M * SHARED_BLOCK_K :
                                                      is_partial_load ? num_tma_rows * BLOCK_K_BYTES * static_cast<uint32_t>(sizeof(a_dtype_t)) :
                                                      sizeof(SharedStorage::smem_a[0]);
+                        const uint32_t sfa_tx_bytes = is_mixed_shared
+                            ? (SF_BLOCK_M * kNumSharedSFWordsPerStage * static_cast<uint32_t>(sizeof(uint32_t)) * 2u)
+                            : (sizeof(SharedStorage::smem_sfa[0]) * 2u);
                         shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(
-                            num_a_bytes * 2 + (load_sfa ? sizeof(SharedStorage::smem_sfa[0]) * 2 : 0));
+                            num_a_bytes * 2 + (load_sfa ? sfa_tx_bytes : 0));
                     } else {
                         shared_storage.full_barriers[stage_idx].arrive(0u);
                     }
@@ -2341,7 +2378,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             const auto shape_sfb_k = math::ceil_div(shape_k, kSFChunkK);
             const auto n_block_idx = task_info.n_cluster_idx * 2 + (is_leader_cta ? 0u : 1u);
             const bool is_split_k = kSplitSharedK and task_info.is_shared();
-            const auto num_k_blocks = math::ceil_div(shape_k, is_split_k ? SHARED_BLOCK_K : BLOCK_K);
+            const bool is_mixed_shared = kHasMixedShared and task_info.is_shared();
+            const auto num_k_blocks = math::ceil_div(shape_k, (is_split_k or is_mixed_shared) ? SHARED_BLOCK_K : BLOCK_K);
 
             const uint32_t half_n = shape_n / 2, n_idx = n_block_idx * BLOCK_N, half_idx = n_idx >= half_n;
             const uint32_t half_n_idx = n_idx - half_idx * half_n, expert_idx = task_info.is_shared() ? 0 : task_info.local_expert_idx;
@@ -2360,7 +2398,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 uint32_t k_idx = k_block_idx * (is_split_k ? SHARED_BLOCK_K : BLOCK_K_BYTES);
                 uint32_t sfb_n_idx = n_block_idx * BLOCK_N;
                 uint32_t sfb_k_idx = task_info.is_shared() ?
-                    (is_split_k ? k_idx / kSFChunkK : (k_block_idx / kNumSFStagesPerLoad) * kNumSFWordsPerStage) :
+                    (is_mixed_shared ? k_block_idx * kNumSharedSFWordsPerStage :
+                     is_split_k ? k_idx / kSFChunkK : (k_block_idx / kNumSFStagesPerLoad) * kNumSFWordsPerStage) :
                     task_info.local_expert_idx * shape_sfb_k + (k_block_idx / kNumSFStagesPerLoad) * kNumSFWordsPerStage;
 
                 // TMA copy weights with SF
@@ -2462,15 +2501,19 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             shared_storage.full_barriers[stage_idx].arrive(0u);
                         }
                     } else if (task_info.is_shared()) {
+                        const bool load_shared_sfb = is_mixed_shared ? kSharedHasSF : load_sfb;
                         tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, shared_b_dtype_t, 4>(
                             tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<shared_b_dtype_t*>(shared_storage.smem_b[stage_idx]), 2, k_idx, half_n_idx, half_idx, expert_idx);
-                        if (load_sfb) {
+                        if (load_shared_sfb) {
                             tma::copy<BLOCK_N, 1, 0>(
                                 tensor_map_sfb_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfb[stage_idx], sfb_n_idx, sfb_k_idx, 2);
                         }
                         if (is_leader_cta) {
+                            const uint32_t sfb_tx_bytes = is_mixed_shared
+                                ? (SF_BLOCK_N * kNumSharedSFWordsPerStage * static_cast<uint32_t>(sizeof(uint32_t)) * 2u)
+                                : (sizeof(SharedStorage::smem_sfb[0]) * 2u);
                             shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(
-                                sizeof(SharedStorage::smem_b[0]) * 2 + (load_sfb ? sizeof(SharedStorage::smem_sfb[0]) * 2 : 0));
+                                sizeof(SharedStorage::smem_b[0]) * 2 + (load_shared_sfb ? sfb_tx_bytes : 0));
                         } else {
                             shared_storage.full_barriers[stage_idx].arrive(0u);
                         }
@@ -2534,7 +2577,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     cute::UMMA::Major::K, cute::UMMA::Major::K
                 >();
             auto shared_instr_desc = cute::UMMA::make_instr_desc_block_scaled<
-                mma_shared_b_fmt_t, mma_a_fmt_t, float, sf_fmt_t,
+                mma_shared_b_fmt_t, mma_shared_a_fmt_t, float, shared_sf_fmt_t,
+                UMMA_M, UMMA_N,
+                cute::UMMA::Major::K, cute::UMMA::Major::K
+            >();
+            [[maybe_unused]] auto shared_bf16_instr_desc = cute::UMMA::make_instr_desc<
+                cutlass::bfloat16_t, cutlass::bfloat16_t, float,
                 UMMA_M, UMMA_N,
                 cute::UMMA::Major::K, cute::UMMA::Major::K
             >();
@@ -2591,12 +2639,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             task_info_t task_info;
             while (scheduler.get_next_task(task_info)) {
                 const bool is_split_k = kSplitSharedK and task_info.is_shared();
-                const auto num_k_blocks = task_info.shape_k / (is_split_k ? SHARED_BLOCK_K : BLOCK_K);
+                const bool is_mixed_shared = kHasMixedShared and task_info.is_shared();
+                const auto num_k_blocks = task_info.shape_k / ((is_split_k or is_mixed_shared) ? SHARED_BLOCK_K : BLOCK_K);
                 const uint32_t umma_n = task_info.get_umma_aligned_valid_m();
-
-                // Dynamic update of UMMA N based on effective M
-                auto& instr_desc = task_info.is_shared() ? shared_instr_desc : routed_instr_desc;
-                mma::sm100::update_instr_desc_with_umma_n(instr_desc, umma_n);
 
                 // Wait tensor memory empty barrier arrival
                 const auto accum_stage_idx = current_iter_idx % kNumEpilogueStages;
@@ -2617,6 +2662,107 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         umma_arrive(reinterpret_cast<uint64_t*>(&shared_storage.tmem_full_barriers[accum_stage_idx]));
                     __syncwarp();
                 };
+
+                // Mixed-precision shared experts: MXFP8 (kind::mxf8f6f4, UE8M0) or BF16 (kind::f16, no SF).
+                // Always runs the standard 128B-per-stage loop and syncs TMEM SF ring counters with routed K=96/K=128.
+                if constexpr (kHasMixedShared) {
+                    if (is_mixed_shared) {
+                        if constexpr (kSharedIsBF16) {
+                            mma::sm100::update_instr_desc_with_umma_n(shared_bf16_instr_desc, umma_n);
+                            const uint64_t bf16_runtime_idesc =
+                                static_cast<uint64_t>(static_cast<uint32_t>(shared_bf16_instr_desc)) << 32;
+                            #pragma unroll 2
+                            for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+                                shared_storage.full_barriers[stage_idx].wait(phase);
+                                ptx::tcgen05_after_thread_sync();
+
+                                const uint32_t a_desc_base_lo = a_desc_lo + stage_idx * sizeof(SharedStorage::smem_a[0]) / 16u;
+                                const uint32_t b_desc_base_lo = b_desc_lo + stage_idx * sizeof(SharedStorage::smem_b[0]) / 16u;
+                                #pragma unroll
+                                for (uint32_t mma_idx = 0; mma_idx < BLOCK_K_BYTES / UMMA_K_BYTES; ++ mma_idx) {
+                                    const uint32_t atom_byte_offset = (mma_idx * UMMA_K_BYTES / UMMA_BLOCK_K_BYTES) * UMMA_BLOCK_K_BYTES;
+                                    const uint32_t in_atom_byte_idx = mma_idx * UMMA_K_BYTES - atom_byte_offset;
+                                    a_desc.lo = mma::sm100::advance_umma_desc_lo<
+                                        cute::UMMA::Major::K, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t>(
+                                            a_desc_base_lo, atom_byte_offset * LOAD_BLOCK_M, in_atom_byte_idx);
+                                    b_desc.lo = mma::sm100::advance_umma_desc_lo<
+                                        cute::UMMA::Major::K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t>(
+                                            b_desc_base_lo, atom_byte_offset * LOAD_BLOCK_N, in_atom_byte_idx);
+                                    if (cute::elect_one_sync())
+                                        ptx::SM100_MMA_F16BF16_2x1SM_SS::fma(
+                                            b_desc, a_desc, tmem_base + accum_stage_idx * UMMA_N,
+                                            k_block_idx > 0 or mma_idx > 0, bf16_runtime_idesc);
+                                }
+                                __syncwarp();
+                                empty_barrier_arrive_stage(stage_idx, k_block_idx == num_k_blocks - 1u);
+                            }
+                        } else {
+                            // Mixed MXFP8 (fp8xfp8, UE8M0, gran_k=32 -> 4 MMAs of 32B per SF word)
+                            mma::sm100::update_instr_desc_with_umma_n(shared_instr_desc, umma_n);
+                            constexpr uint32_t kNumSharedMMAsPerSFChunk = kSharedSFChunkK / UMMA_K_BYTES;
+                            #pragma unroll 2
+                            for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+                                shared_storage.full_barriers[stage_idx].wait(phase);
+                                ptx::tcgen05_after_thread_sync();
+
+                                const uint32_t a_desc_base_lo = a_desc_lo + stage_idx * sizeof(SharedStorage::smem_a[0]) / 16u;
+                                const uint32_t b_desc_base_lo = b_desc_lo + stage_idx * sizeof(SharedStorage::smem_b[0]) / 16u;
+                                #pragma unroll
+                                for (uint32_t sf_chunk_idx = 0; sf_chunk_idx < kNumSharedSFWordsPerStage; ++ sf_chunk_idx) {
+                                    const uint32_t sf_slot = (kMainloopPlan.num_base_sf_slots > 1u)
+                                        ? take_slot(sf_slot_counter, kMainloopPlan.num_base_sf_slots) : 0u;
+                                    const uint32_t sfa_tmem_col = tmem_base + kTmemStartColOfSFA + sf_slot * kNumSFColsPerSlot;
+                                    const uint32_t sfb_tmem_col = sfa_tmem_col + kNumSFATmemCols;
+                                    using cute_utccp_t = cute::SM100_UTCCP_4x32dp128bit_2cta;
+                                    #pragma unroll
+                                    for (uint32_t i = 0; i < SF_BLOCK_M / kNumUTCCPAlignedElems; ++ i) {
+                                        if (i == 0u or i * kNumUTCCPAlignedElems < task_info.valid_m) {
+                                            sf_desc.lo = sfa_lo(stage_idx, sf_chunk_idx * SF_BLOCK_M + i * kNumUTCCPAlignedElems);
+                                            if (cute::elect_one_sync()) cute_utccp_t::copy(sf_desc, sfa_tmem_col + i * 4u);
+                                        }
+                                    }
+                                    #pragma unroll
+                                    for (uint32_t i = 0; i < SF_BLOCK_N / kNumUTCCPAlignedElems; ++ i) {
+                                        sf_desc.lo = sfb_lo(stage_idx, sf_chunk_idx * SF_BLOCK_N + i * kNumUTCCPAlignedElems);
+                                        if (cute::elect_one_sync()) cute_utccp_t::copy(sf_desc, sfb_tmem_col + i * 4u);
+                                    }
+                                    #pragma unroll
+                                    for (uint32_t k = 0; k < kNumSharedMMAsPerSFChunk; ++ k) {
+                                        const uint32_t mma_idx = sf_chunk_idx * kNumSharedMMAsPerSFChunk + k;
+                                        const uint32_t atom_byte_offset = (mma_idx * UMMA_K_BYTES / UMMA_BLOCK_K_BYTES) * UMMA_BLOCK_K_BYTES;
+                                        const uint32_t in_atom_byte_idx = mma_idx * UMMA_K_BYTES - atom_byte_offset;
+                                        const auto runtime_instr_desc =
+                                            mma::sm100::make_runtime_instr_desc_with_sf_id(shared_instr_desc, k, k);
+                                        a_desc.lo = mma::sm100::advance_umma_desc_lo<
+                                            cute::UMMA::Major::K, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t>(
+                                                a_desc_base_lo, atom_byte_offset * LOAD_BLOCK_M, in_atom_byte_idx);
+                                        b_desc.lo = mma::sm100::advance_umma_desc_lo<
+                                            cute::UMMA::Major::K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t>(
+                                                b_desc_base_lo, atom_byte_offset * LOAD_BLOCK_N, in_atom_byte_idx);
+                                        if (cute::elect_one_sync())
+                                            ptx::SM100_MMA_MXF8F6F4_2x1SM_SS::fma(
+                                                b_desc, a_desc, tmem_base + accum_stage_idx * UMMA_N,
+                                                k_block_idx > 0 or mma_idx > 0, runtime_instr_desc,
+                                                sfb_tmem_col, sfa_tmem_col);
+                                    }
+                                }
+                                __syncwarp();
+                                empty_barrier_arrive_stage(stage_idx, k_block_idx == num_k_blocks - 1u);
+                            }
+                            if constexpr (kMainloop == MegaMoEMainloop::SM103UltraK96) {
+                                sf_ring_slot_counter = math::ceil_div(sf_slot_counter, 3u) % kMainloopPlan.num_ring_slots;
+                            } else if constexpr (kMainloop == MegaMoEMainloop::SM107K128) {
+                                sf_ring_slot_counter =
+                                    math::ceil_div(sf_slot_counter, kMainloopPlan.k128_chunks_per_mma) % kMainloopPlan.num_ring_slots;
+                            }
+                        }
+                        continue;
+                    }
+                }
+
+                // Dynamic update of UMMA N based on effective M
+                auto& instr_desc = task_info.is_shared() ? shared_instr_desc : routed_instr_desc;
+                mma::sm100::update_instr_desc_with_umma_n(instr_desc, umma_n);
 
                 uint32_t k_block_idx = 0;
                 if constexpr (kMainloop == MegaMoEMainloop::SM103UltraK96) {
@@ -2808,6 +2954,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         __syncwarp();
                         empty_barrier_arrive_stage(stage_idx, k_block_idx == num_k_blocks - 1u);
                     }
+                    if constexpr (kHasMixedShared) {
+                        sf_slot_counter = sf_ring_slot_counter * kMainloopPlan.k128_chunks_per_mma;
+                    }
                 }
 
                 // Launch MMAs (full loop for Default/SM107PackedK64, or remainder K=64 stages on SM103UltraK96;
@@ -2982,8 +3131,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         constexpr uint32_t WG_BLOCK_M = BLOCK_M / kNumEpilogueWarpgroups;
         constexpr uint32_t kNumBankGroupBytes = 16u;
         DG_STATIC_ASSERT(BLOCK_M % kNumEpilogueWarpgroups == 0, "Invalid block M");
-        DG_STATIC_ASSERT(WG_BLOCK_M % STORE_BLOCK_M_L1 == 0 and WG_BLOCK_M % STORE_BLOCK_M_L2 == 0, "Invalid warpgroup block M");
-        DG_STATIC_ASSERT(STORE_BLOCK_M_L1 % ATOM_M == 0 and STORE_BLOCK_M_L2 % ATOM_M == 0, "Invalid store block M");
+        DG_STATIC_ASSERT(WG_BLOCK_M % STORE_BLOCK_M_L1 == 0 and WG_BLOCK_M % STORE_BLOCK_M_L2 == 0 and
+                         WG_BLOCK_M % STORE_BLOCK_M_SHL1 == 0, "Invalid warpgroup block M");
+        DG_STATIC_ASSERT(STORE_BLOCK_M_L1 % ATOM_M == 0 and STORE_BLOCK_M_L2 % ATOM_M == 0 and
+                         STORE_BLOCK_M_SHL1 % ATOM_M == 0, "Invalid store block M");
         DG_STATIC_ASSERT(BLOCK_N == 128, "Invalid block N");
 
         // Subtract one per peer; the peer's completion adds it back
@@ -3088,393 +3239,442 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 }
 
                 // Unified L1 epilogue: SwiGLU in-place using granularity 8 interleaved weights
-                // With `SM100_TMEM_LOAD_16dp256b1x`, gate/up pairs are:
-                float stored_cached_weight = 1.0f;
-                float stored_cached_x_scale = 1.0f;
+                // Templated on the task's MMA kind and store tile size so homogeneous paths compile unchanged
+                // while mixed-precision shared experts (MXFP8 or BF16) emit their exact quantization / STSM / TMA store.
+                auto run_l1_epilogue = [&]<MmaKind kTaskMmaKind, uint32_t kTaskStoreBlockM, bool kIsMixedSharedTask>() {
+                    constexpr bool kTaskIsNVFP4 = (kTaskMmaKind == MmaKind::NVFP4);
+                    constexpr bool kTaskIsMXFP4 = (kTaskMmaKind == MmaKind::MXFP4);
+                    constexpr bool kTaskIsFP4Acts = kTaskIsNVFP4 or kTaskIsMXFP4;
+                    constexpr bool kTaskIsBF16 = (kTaskMmaKind == MmaKind::BF16);
+                    constexpr bool kTaskUseXScales = kUseXScales and not kIsMixedSharedTask;
+                    constexpr bool kTaskL2AmaxPer128 = kL2AmaxPer128 and not kIsMixedSharedTask;
+                    constexpr uint32_t kTaskL1OutBlockNBytes = L1_OUT_BLOCK_N * get_element_bits(kTaskMmaKind) / 8u;
 
-                float2 l1_alpha = {1.0f, 1.0f};
-                if constexpr (kWithL1Alphas) {
-                    if (not task_info.is_shared())
-                        l1_alpha = __ldg(reinterpret_cast<const float2*>(l1_alphas) +
-                                         task_info.local_expert_idx);
-                }
+                    float stored_cached_weight = 1.0f;
+                    float stored_cached_x_scale = 1.0f;
 
-                // fc2 input global scale; the caller folds the inverse into `l2_alphas`
-                float l2_act_gs = 1.0f;
-                if constexpr (kWithL2ActScales) {
-                    if (not task_info.is_shared())
-                        l2_act_gs = __ldg(l2_act_scales + task_info.local_expert_idx);
-                }
-
-                constexpr uint32_t kNumAtomsPerStore = STORE_BLOCK_M_L1 / ATOM_M;
-                constexpr uint32_t kNumStoreBlocks = WG_BLOCK_M / STORE_BLOCK_M_L1;
-                constexpr uint32_t kNumPrefetchStages = math::constexpr_min(kNumEpiPrefetchStages, kNumStoreBlocks - 1);
-                uint32_t raw_values[kNumPrefetchStages + 1][kNumAtomsPerStore][ATOM_M];
-
-                // Store blocks with at least one valid row (the last one may be partial); `<= kNumStoreBlocks` by construction
-                const uint32_t num_valid_store_blocks = math::ceil_div(num_valid_wg_rows, STORE_BLOCK_M_L1);
-                // Per-row top-k weights and x_scales of the whole task (one per lane per 32 rows), loaded before the TMEM reads
-                constexpr uint32_t kNumRowSlices = math::constexpr_ceil_div(WG_BLOCK_M, 32u);
-                float prefetched_weights[kNumRowSlices], prefetched_x_scales[kNumRowSlices];
-                #pragma unroll
-                for (uint32_t w = 0; w < kNumRowSlices; ++ w) {
-                    prefetched_weights[w] = 1.0f, prefetched_x_scales[w] = 1.0f;
-                    if (w * 32 + lane_idx < num_valid_wg_rows) {
-                        const uint32_t row = epilogue_wg_idx * WG_BLOCK_M + w * 32 + lane_idx;
-                        if (not kWithPostExpertNorm and not task_info.is_shared())
-                            prefetched_weights[w] = *buffer.l1_topk_weights_buffer.get_data_buffer(ring_m_idx + row)
-                                .template get_base_ptr<float>();
-                        if constexpr (kUseXScales) {
-                            prefetched_x_scales[w] = task_info.is_shared() ?
-                                *buffer.input_x_scales_buffer.get_data_buffer(m_idx + row).template get_base_ptr<float>() :
-                                *buffer.l1_x_scales_buffer.get_data_buffer(ring_m_idx + row).template get_base_ptr<float>();
-                        }
+                    float2 l1_alpha = {1.0f, 1.0f};
+                    if constexpr (kWithL1Alphas and not kIsMixedSharedTask) {
+                        if (not task_info.is_shared())
+                            l1_alpha = __ldg(reinterpret_cast<const float2*>(l1_alphas) +
+                                             task_info.local_expert_idx);
                     }
-                }
-                prefetch_prologue(num_valid_store_blocks, raw_values);
 
-                #pragma unroll
-                for (uint32_t s = 0; s < kNumStoreBlocks; ++ s) {
-                    if (s >= num_valid_store_blocks)
-                        break;
-                    wait_and_prefetch_next(s, num_valid_store_blocks, raw_values);
-                    auto& store_block_raw_values = raw_values[s % (kNumPrefetchStages + 1)];
+                    // fc2 input global scale; the caller folds the inverse into `l2_alphas`
+                    float l2_act_gs = 1.0f;
+                    if constexpr (kWithL2ActScales and not kIsMixedSharedTask) {
+                        if (not task_info.is_shared())
+                            l2_act_gs = __ldg(l2_act_scales + task_info.local_expert_idx);
+                    }
 
-                    // Iterate all atoms in the store block
-                    float2 activation_values[kNumAtomsPerStore][2];
-                    float2 amax_values[kNumAtomsPerStore];
-                    uint32_t non_gated_fp8[kNumAtomsPerStore][2];
-                    uint2 non_gated_sf[kNumAtomsPerStore];
+                    constexpr uint32_t kNumAtomsPerStore = kTaskStoreBlockM / ATOM_M;
+                    constexpr uint32_t kNumStoreBlocks = WG_BLOCK_M / kTaskStoreBlockM;
+                    constexpr uint32_t kNumPrefetchStages = math::constexpr_min(kNumEpiPrefetchStages, kNumStoreBlocks - 1);
+                    uint32_t raw_values[kNumPrefetchStages + 1][kNumAtomsPerStore][ATOM_M];
+
+                    // Store blocks with at least one valid row (the last one may be partial); `<= kNumStoreBlocks` by construction
+                    const uint32_t num_valid_store_blocks = math::ceil_div(num_valid_wg_rows, kTaskStoreBlockM);
+                    // Per-row top-k weights and x_scales of the whole task (one per lane per 32 rows), loaded before the TMEM reads.
+                    // Use L2-coherent `ld_global_cg` so epilogue warps never read stale per-SM L1 entries written by dispatch warps.
+                    constexpr uint32_t kNumRowSlices = math::constexpr_ceil_div(WG_BLOCK_M, 32u);
+                    float prefetched_weights[kNumRowSlices], prefetched_x_scales[kNumRowSlices];
                     #pragma unroll
-                    for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
-                        const uint32_t j = s * kNumAtomsPerStore + i;
-
-                        // Load weights from global into register cache per 32 tokens
-                        // NOTES: the post-expert norm applies the top-k weight in the combine
-                        DG_STATIC_ASSERT(32 % ATOM_M == 0, "Invalid block size");
-                        if (not kUsePowLU and not kWithPostExpertNorm and not task_info.is_shared() and
-                            (j * ATOM_M) % 32 == 0 and
-                            (WG_BLOCK_M % 32 == 0 or j * ATOM_M + lane_idx < WG_BLOCK_M)) {
-                            stored_cached_weight = prefetched_weights[(j * ATOM_M) / 32];
-                        }
-
-                        // Per-token L1 input outer scales, cached like the topk weights.
-                        // Routed rows read the ring copy made at dispatch; shared rows
-                        // read the local input scales directly.
-                        if constexpr (kUseXScales) {
-                            if ((j * ATOM_M) % 32 == 0 and
-                                (WG_BLOCK_M % 32 == 0 or j * ATOM_M + lane_idx < WG_BLOCK_M)) {
-                                stored_cached_x_scale = prefetched_x_scales[(j * ATOM_M) / 32];
+                    for (uint32_t w = 0; w < kNumRowSlices; ++ w) {
+                        prefetched_weights[w] = 1.0f, prefetched_x_scales[w] = 1.0f;
+                        if (w * 32 + lane_idx < num_valid_wg_rows) {
+                            const uint32_t row = epilogue_wg_idx * WG_BLOCK_M + w * 32 + lane_idx;
+                            if constexpr (not kIsMixedSharedTask) {
+                                if (not kWithPostExpertNorm and not task_info.is_shared())
+                                    prefetched_weights[w] = ptx::ld_global_cg(
+                                        buffer.l1_topk_weights_buffer.get_data_buffer(ring_m_idx + row)
+                                            .template get_base_ptr<float>());
+                            }
+                            if constexpr (kTaskUseXScales) {
+                                prefetched_x_scales[w] = task_info.is_shared() ?
+                                    ptx::ld_global_cg(buffer.input_x_scales_buffer.get_data_buffer(m_idx + row).template get_base_ptr<float>()) :
+                                    ptx::ld_global_cg(buffer.l1_x_scales_buffer.get_data_buffer(ring_m_idx + row).template get_base_ptr<float>());
                             }
                         }
-                        const float2 x_scales = kUseXScales ? float2{
-                            ptx::exchange(stored_cached_x_scale, (j * ATOM_M) % 32 + (lane_idx % 4) * 2 + 0),
-                            ptx::exchange(stored_cached_x_scale, (j * ATOM_M) % 32 + (lane_idx % 4) * 2 + 1)
-                        } : float2{1.0f, 1.0f};
-                        const float2 gate_scales = kWithL1Alphas ?
-                            __fmul2_rn(x_scales, {l1_alpha.x, l1_alpha.x}) : x_scales;
-                        const float2 up_scales = kWithL1Alphas ?
-                            __fmul2_rn(x_scales, {l1_alpha.y, l1_alpha.y}) : x_scales;
+                    }
+                    prefetch_prologue(num_valid_store_blocks, raw_values);
 
-                        // Load weights from register cache
-                        float2 weights = {1.0f, 1.0f};
-                        if constexpr (not kUsePowLU and not kWithPostExpertNorm) {
-                            weights = {
-                                ptx::exchange(stored_cached_weight, (j * ATOM_M) % 32 + (lane_idx % 4) * 2 + 0),
-                                ptx::exchange(stored_cached_weight, (j * ATOM_M) % 32 + (lane_idx % 4) * 2 + 1)
-                            };
-                        }
-                        if constexpr (kWithL2ActScales)
-                            weights = __fmul2_rn(weights, {l2_act_gs, l2_act_gs});
+                    #pragma unroll
+                    for (uint32_t s = 0; s < kNumStoreBlocks; ++ s) {
+                        if (s >= num_valid_store_blocks)
+                            break;
+                        wait_and_prefetch_next(s, num_valid_store_blocks, raw_values);
+                        auto& store_block_raw_values = raw_values[s % (kNumPrefetchStages + 1)];
 
-                        float2 act[kIsGated ? 2 : 4];
-                        if constexpr (kIsGated) {
-                            // Apply the selected activation: SwiGLU, OAI SwiGLU, or Kimi-K3 SiTU
-                            // SiTU:
-                            //   act = kSituBeta * tanh(gate/kSituBeta) * sigmoid(gate)
-                            //   up' = kSituLinearBeta * tanh(up/kSituLinearBeta)
-                            auto fp32_values = reinterpret_cast<float2*>(store_block_raw_values[i]);
-                            // Row-shuffled keeps `row ^ 8` and up/gate 16-row blocks load up first, so up precedes gate
-                            constexpr uint32_t kGateSlot = (kUseShuffledWeights or kUseUpGateBlock16) ? 1u : 0u;
-                            constexpr uint32_t kUpSlot = 1u - kGateSlot;
-                            #pragma unroll
-                            for (uint32_t k = 0; k < 2; ++ k) {
-                                if constexpr (kUseXScales or kWithL1Alphas) {
-                                    fp32_values[k * 2 + kGateSlot] = __fmul2_rn(fp32_values[k * 2 + kGateSlot], gate_scales);
-                                    fp32_values[k * 2 + kUpSlot] = __fmul2_rn(fp32_values[k * 2 + kUpSlot], up_scales);
+                        // Iterate all atoms in the store block
+                        float2 activation_values[kNumAtomsPerStore][2];
+                        float2 amax_values[kNumAtomsPerStore];
+                        uint32_t non_gated_fp8[kNumAtomsPerStore][2];
+                        uint2 non_gated_sf[kNumAtomsPerStore];
+                        #pragma unroll
+                        for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
+                            const uint32_t j = s * kNumAtomsPerStore + i;
+
+                            // Load weights from global into register cache per 32 tokens
+                            // NOTES: the post-expert norm applies the top-k weight in the combine
+                            DG_STATIC_ASSERT(32 % ATOM_M == 0, "Invalid block size");
+                            if constexpr (not kIsMixedSharedTask) {
+                                if (not kUsePowLU and not kWithPostExpertNorm and not task_info.is_shared() and
+                                    (j * ATOM_M) % 32 == 0 and
+                                    (WG_BLOCK_M % 32 == 0 or j * ATOM_M + lane_idx < WG_BLOCK_M)) {
+                                    stored_cached_weight = prefetched_weights[(j * ATOM_M) / 32];
                                 }
-                                auto bf16_gate = __float22bfloat162_rn(fp32_values[k * 2 + kGateSlot]);
-                                auto bf16_up =   __float22bfloat162_rn(fp32_values[k * 2 + kUpSlot]);
+                            }
 
-                                if constexpr (kUsePowLU) {
-                                    const auto gate = __bfloat1622float2(bf16_gate);
-                                    const auto up = __bfloat1622float2(bf16_up);
-                                    const auto activate = [](float x, float u) {
-                                        const float numerator = x > 0.f
-                                            ? expf(__fdiv_rn(3.5f, __fsqrt_rn(x) + 1.f) * logf(x)) : x;
-                                        const float g = __fdiv_rn(numerator, 1.f + expf(-x));
-                                        return fminf(g, kActivationClamp) *
-                                               fmaxf(-kActivationClamp, fminf(u, kActivationClamp));
-                                    };
-                                    // Round the unweighted activation to BF16 before quantizing it for W2.
-                                    act[k] = __bfloat1622float2(__float22bfloat162_rn(
-                                        make_float2(activate(gate.x, up.x), activate(gate.y, up.y))));
-                                    continue;
+                            // Per-token L1 input outer scales, cached like the topk weights.
+                            // Routed rows read the ring copy made at dispatch; homogeneous shared rows
+                            // read the local input scales directly.
+                            if constexpr (kTaskUseXScales) {
+                                if ((j * ATOM_M) % 32 == 0 and
+                                    (WG_BLOCK_M % 32 == 0 or j * ATOM_M + lane_idx < WG_BLOCK_M)) {
+                                    stored_cached_x_scale = prefetched_x_scales[(j * ATOM_M) / 32];
                                 }
+                            }
+                            const float2 x_scales = kTaskUseXScales ? float2{
+                                ptx::exchange(stored_cached_x_scale, (j * ATOM_M) % 32 + (lane_idx % 4) * 2 + 0),
+                                ptx::exchange(stored_cached_x_scale, (j * ATOM_M) % 32 + (lane_idx % 4) * 2 + 1)
+                            } : float2{1.0f, 1.0f};
+                            const float2 gate_scales = (kWithL1Alphas and not kIsMixedSharedTask) ?
+                                __fmul2_rn(x_scales, {l1_alpha.x, l1_alpha.x}) : x_scales;
+                            const float2 up_scales = (kWithL1Alphas and not kIsMixedSharedTask) ?
+                                __fmul2_rn(x_scales, {l1_alpha.y, l1_alpha.y}) : x_scales;
 
-                                // Clamp (SwiGLU-with-limit only; SiTU soft-clips below)
-                                if constexpr (not kUseSitu and kActivationClamp != cute::numeric_limits<float>::infinity()) {
-                                    bf16_gate = __hmin2(bf16_gate, {kActivationClamp, kActivationClamp});
-                                    bf16_up = ptx::clamp_bf16x2_no_nan(bf16_up, {kActivationClamp, kActivationClamp});
-                                }
+                            // Load weights from register cache
+                            float2 weights = {1.0f, 1.0f};
+                            if constexpr (not kUsePowLU and not kWithPostExpertNorm and not kIsMixedSharedTask) {
+                                weights = {
+                                    ptx::exchange(stored_cached_weight, (j * ATOM_M) % 32 + (lane_idx % 4) * 2 + 0),
+                                    ptx::exchange(stored_cached_weight, (j * ATOM_M) % 32 + (lane_idx % 4) * 2 + 1)
+                                };
+                            }
+                            if constexpr (kWithL2ActScales and not kIsMixedSharedTask)
+                                weights = __fmul2_rn(weights, {l2_act_gs, l2_act_gs});
 
-                                constexpr bool kIsOAISwiGLU = kSwiGLUAlpha != 0.0f;
-                                auto gate = ptx::cvt_bf16x2_to_fp32x2(bf16_gate);
-                                auto up = ptx::cvt_bf16x2_to_fp32x2(bf16_up);
-                                if constexpr (kUseSitu) {
-                                    // Tanh-bounded gate and soft-clipped up branch.
-                                    gate = sm100_fp8_fp4_mega_moe_situ_gate<kFastMath, kSituBeta, kSituLinearBeta>(gate);
-                                    up = sm100_fp8_fp4_mega_moe_situ_up<kFastMath, kSituBeta, kSituLinearBeta>(up);
-                                } else {
-                                    // SwiGLU: silu(gate) * up
-                                    const auto sigmoid_in = kIsOAISwiGLU ?
-                                        __fmul2_rn(gate, {kSwiGLUAlpha, kSwiGLUAlpha}) : gate;
-                                    const auto neg_gate_exp = kFastMath ?
-                                        math::fast_exp_ftz(make_float2(-sigmoid_in.x, -sigmoid_in.y)) :
-                                        make_float2(expf(-sigmoid_in.x), expf(-sigmoid_in.y));
-                                    const auto denom = __fadd2_rn({1.0f, 1.0f}, neg_gate_exp);
-                                    float2 sig;
-                                    if constexpr (kFastMath) {
-                                        sig = {math::fast_rcp(denom.x), math::fast_rcp(denom.y)};
-                                    } else {
-                                        sig = {1.0f / denom.x, 1.0f / denom.y};
+                            float2 act[kIsGated ? 2 : 4];
+                            if constexpr (kIsGated) {
+                                // Apply the selected activation: SwiGLU, OAI SwiGLU, or Kimi-K3 SiTU
+                                // SiTU:
+                                //   act = kSituBeta * tanh(gate/kSituBeta) * sigmoid(gate)
+                                //   up' = kSituLinearBeta * tanh(up/kSituLinearBeta)
+                                auto fp32_values = reinterpret_cast<float2*>(store_block_raw_values[i]);
+                                // Row-shuffled keeps `row ^ 8` and up/gate 16-row blocks load up first, so up precedes gate
+                                constexpr uint32_t kGateSlot = (kUseShuffledWeights or kUseUpGateBlock16) ? 1u : 0u;
+                                constexpr uint32_t kUpSlot = 1u - kGateSlot;
+                                #pragma unroll
+                                for (uint32_t k = 0; k < 2; ++ k) {
+                                    if constexpr (kTaskUseXScales or (kWithL1Alphas and not kIsMixedSharedTask)) {
+                                        fp32_values[k * 2 + kGateSlot] = __fmul2_rn(fp32_values[k * 2 + kGateSlot], gate_scales);
+                                        fp32_values[k * 2 + kUpSlot] = __fmul2_rn(fp32_values[k * 2 + kUpSlot], up_scales);
                                     }
-                                    gate = __fmul2_rn(gate, sig);
-                                    if constexpr (kIsOAISwiGLU)
-                                        up = __fadd2_rn(up, {1.0f, 1.0f});
-                                }
-                                act[k] = __fmul2_rn(__fmul2_rn(gate, up), weights);
-                            }
-                        } else {
-                            const auto raw = reinterpret_cast<const float2*>(store_block_raw_values[i]);
-                            #pragma unroll
-                            for (uint32_t k = 0; k < 4; ++ k) {
-                                const float2 r = {fmaxf(raw[k].x, 0.0f), fmaxf(raw[k].y, 0.0f)};
-                                act[k] = __fmul2_rn(__fmul2_rn(r, r), weights);
-                            }
-                        }
+                                    auto bf16_gate = __float22bfloat162_rn(fp32_values[k * 2 + kGateSlot]);
+                                    auto bf16_up =   __float22bfloat162_rn(fp32_values[k * 2 + kUpSlot]);
 
-                        // Amax reduction (thread-level)
-                        float2 thread_local_amax = {0.f, 0.f};
-                        #pragma unroll
-                        for (uint32_t k = 0; k < (kIsGated ? 2 : 4); ++ k) {
-                            thread_local_amax.x = fmaxf(thread_local_amax.x, fabsf(act[k].x));
-                            thread_local_amax.y = fmaxf(thread_local_amax.y, fabsf(act[k].y));
-                        }
+                                    if constexpr (kUsePowLU) {
+                                        const auto gate = __bfloat1622float2(bf16_gate);
+                                        const auto up = __bfloat1622float2(bf16_up);
+                                        const auto activate = [](float x, float u) {
+                                            const float numerator = x > 0.f
+                                                ? expf(__fdiv_rn(3.5f, __fsqrt_rn(x) + 1.f) * logf(x)) : x;
+                                            const float g = __fdiv_rn(numerator, 1.f + expf(-x));
+                                            return fminf(g, kActivationClamp) *
+                                                   fmaxf(-kActivationClamp, fminf(u, kActivationClamp));
+                                        };
+                                        // Round the unweighted activation to BF16 before quantizing it for W2.
+                                        act[k] = __bfloat1622float2(__float22bfloat162_rn(
+                                            make_float2(activate(gate.x, up.x), activate(gate.y, up.y))));
+                                        continue;
+                                    }
 
-                        // Amax reduction (warp-level)
-                        const float2 amax = {
-                            math::warp_reduce<4, true>(thread_local_amax.x, math::ReduceMax<float>()),
-                            math::warp_reduce<4, true>(thread_local_amax.y, math::ReduceMax<float>())
-                        };
-                        if constexpr (kIsGated) {
-                            activation_values[i][0] = act[0];
-                            activation_values[i][1] = act[1];
-                            amax_values[i] = amax;
-                            // Reduce amax (warp-pair-level)
-                            if (not kIsNVFP4 and lane_idx < 4)
-                                shared_storage.amax_reduction[epilogue_warp_idx][i * (ATOM_M / 2) + lane_idx] = amax;
-                        } else {
-                            float2 sf, sf_inv;
-                            math::get_e4m3_sf_and_sf_inv(amax, sf, sf_inv);
-                            #pragma unroll
-                            for (uint32_t k = 0; k < 2; ++ k) {
-                                const float2 first = __fmul2_rn(act[k * 2], sf_inv);
-                                const float2 second = __fmul2_rn(act[k * 2 + 1], sf_inv);
-                                const auto fp8x4 = __nv_fp8x4_e4m3(make_float4(first.x, first.y, second.x, second.y));
-                                non_gated_fp8[i][k] = *reinterpret_cast<const uint32_t*>(&fp8x4);
-                            }
-                            non_gated_sf[i] = {*reinterpret_cast<const uint32_t*>(&sf.x) >> 23,
-                                               *reinterpret_cast<const uint32_t*>(&sf.y) >> 23};
-                        }
-                        __syncwarp();
-                    }
+                                    // Clamp (SwiGLU-with-limit only; SiTU soft-clips below)
+                                    if constexpr (not kUseSitu and kActivationClamp != cute::numeric_limits<float>::infinity()) {
+                                        bf16_gate = __hmin2(bf16_gate, {kActivationClamp, kActivationClamp});
+                                        bf16_up = ptx::clamp_bf16x2_no_nan(bf16_up, {kActivationClamp, kActivationClamp});
+                                    }
 
-                    // Wait shared memory release from previous TMA store
-                    // And fence `shared_storage.amax_reduction`
-                    const uint32_t tma_stage_idx = s % kNumTMAStoreStages;
-                    ptx::tma_store_wait_read<kNumTMAStoreStages - 1>();
-                    ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
-
-                    // Blockwise-128 quantizes the L2 activations over a 128-element K group spanning both CTAs
-                    // (64 columns each): merge this CTA's two warp pairs, then exchange with the peer for the cluster max
-                    if constexpr (kL2AmaxPer128) {
-                        #pragma unroll
-                        for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
-                            #pragma unroll
-                            for (uint32_t w = 0; w < 4; ++ w) {
-                                const float2 w_amax = shared_storage.amax_reduction[epilogue_wg_idx * 4 + w][i * (ATOM_M / 2) + lane_idx % 4];
-                                amax_values[i].x = cute::max(amax_values[i].x, w_amax.x);
-                                amax_values[i].y = cute::max(amax_values[i].y, w_amax.y);
-                            }
-                        }
-
-                        const uint32_t parity = amax_exchange_idx & 1;
-                        const uint32_t exchange_phase = (amax_exchange_idx >> 1) & 1;
-                        auto& exchange_barrier = shared_storage.amax_exchange_barriers[epilogue_wg_idx][parity];
-                        if (warp_idx_in_wg == 0) {
-                            if (lane_idx == 0)
-                                exchange_barrier.arrive_and_expect_tx(
-                                    kNumAtomsPerStore * 4 * static_cast<uint32_t>(sizeof(float4)));
-                            if (lane_idx < 4) {
-                                #pragma unroll
-                                for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
-                                    const float4 shipped = {amax_values[i].x, amax_values[i].y, 0.0f, 0.0f};
-                                    ptx::st_async_cluster(shared_storage.amax_exchange[epilogue_wg_idx][parity][i] + lane_idx,
-                                                          shipped, is_leader_cta ? 1u : 0u, exchange_barrier);
-                                }
-                            }
-                        }
-                        exchange_barrier.wait(exchange_phase);
-                        amax_exchange_idx += 1;
-
-                        #pragma unroll
-                        for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
-                            const float4 peer_amax = shared_storage.amax_exchange[epilogue_wg_idx][parity][i][lane_idx % 4];
-                            amax_values[i].x = cute::max(amax_values[i].x, peer_amax.x);
-                            amax_values[i].y = cute::max(amax_values[i].y, peer_amax.y);
-                        }
-                    }
-
-                    // Cast into the L1 output dtype and store into shared memory
-                    #pragma unroll
-                    for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
-                        uint2 sf_bits;
-                        if constexpr (not kIsGated) {
-                            const auto smem_base = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx]);
-                            const uint32_t row = lane_idx % 8;
-                            const uint32_t col = warp_idx_in_wg * 2 + lane_idx / 8;
-                            const auto smem_ptr = smem_base + i * ATOM_M * L1_OUT_BLOCK_N_BYTES
-                                + row * L1_OUT_BLOCK_N_BYTES + (col ^ row) * kNumBankGroupBytes;
-                            ptx::SM100_U8x8_STSM_T<uint32_t>::copy(non_gated_fp8[i][0], non_gated_fp8[i][1], smem_ptr);
-                            sf_bits = non_gated_sf[i];
-                        } else {
-                            // Calculate SF
-                            float2 sf, sf_inv;
-                            if constexpr (kIsNVFP4) {
-                                math::get_nvfp4_sf_and_sf_inv(amax_values[i], sf, sf_inv, sf_bits);
-                            } else {
-                                // Reduce amax (warp-pair-level)
-                                const float2 wp_amax =
-                                    shared_storage.amax_reduction[epilogue_warp_idx ^ 1][i * (ATOM_M / 2) + lane_idx % 4];
-                                amax_values[i].x = cute::max(amax_values[i].x, wp_amax.x);
-                                amax_values[i].y = cute::max(amax_values[i].y, wp_amax.y);
-                                if constexpr (kIsMXFP4)
-                                    math::get_e2m1_sf_and_sf_inv(amax_values[i], sf, sf_inv);
-                                else
-                                    math::get_e4m3_sf_and_sf_inv(amax_values[i], sf, sf_inv);
-                                sf_bits = {*reinterpret_cast<const uint32_t*>(&sf.x) >> 23,
-                                           *reinterpret_cast<const uint32_t*>(&sf.y) >> 23};
-                            }
-
-                            // Cast
-                            const float2 first = __fmul2_rn(activation_values[i][0], sf_inv);
-                            const float2 second = __fmul2_rn(activation_values[i][1], sf_inv);
-
-                            const auto smem_base = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx])
-                                + i * ATOM_M * L1_OUT_BLOCK_N_BYTES;
-                            if constexpr (kIsFP4Acts) {
-                                const uint32_t packed = math::cast_into_e2m1x2_pairs(first, second);
-                                // Per-lane byte stores: a shuffle-packed STS.32 can save the bank conflicts, but its 4 shuffles
-                                // per atom cost more in this epilogue than the conflicts do
-                                const uint32_t byte_in_row = warp_idx_in_wg * (L1_OUT_BLOCK_N_BYTES / 4) + lane_idx / 4;
-                                #pragma unroll
-                                for (uint32_t t = 0; t < 2; ++ t) {
-                                    const uint32_t row = (lane_idx % 4) * 2 + t;
-                                    // 32B swizzle: 2 bank groups, XOR-ed by `row / 4`
-                                    const uint32_t swizzled_byte =
-                                        ((byte_in_row / kNumBankGroupBytes) ^ ((row / 4) & 1)) * kNumBankGroupBytes +
-                                        byte_in_row % kNumBankGroupBytes;
-                                    smem_base[row * L1_OUT_BLOCK_N_BYTES + swizzled_byte] =
-                                        static_cast<uint8_t>(packed >> (t * 8));
+                                    constexpr bool kIsOAISwiGLU = kSwiGLUAlpha != 0.0f;
+                                    auto gate = ptx::cvt_bf16x2_to_fp32x2(bf16_gate);
+                                    auto up = ptx::cvt_bf16x2_to_fp32x2(bf16_up);
+                                    if constexpr (kUseSitu) {
+                                        // Tanh-bounded gate and soft-clipped up branch.
+                                        gate = sm100_fp8_fp4_mega_moe_situ_gate<kFastMath, kSituBeta, kSituLinearBeta>(gate);
+                                        up = sm100_fp8_fp4_mega_moe_situ_up<kFastMath, kSituBeta, kSituLinearBeta>(up);
+                                    } else {
+                                        // SwiGLU: silu(gate) * up
+                                        const auto sigmoid_in = kIsOAISwiGLU ?
+                                            __fmul2_rn(gate, {kSwiGLUAlpha, kSwiGLUAlpha}) : gate;
+                                        const auto neg_gate_exp = kFastMath ?
+                                            math::fast_exp_ftz(make_float2(-sigmoid_in.x, -sigmoid_in.y)) :
+                                            make_float2(expf(-sigmoid_in.x), expf(-sigmoid_in.y));
+                                        const auto denom = __fadd2_rn({1.0f, 1.0f}, neg_gate_exp);
+                                        float2 sig;
+                                        if constexpr (kFastMath) {
+                                            sig = {math::fast_rcp(denom.x), math::fast_rcp(denom.y)};
+                                        } else {
+                                            sig = {1.0f / denom.x, 1.0f / denom.y};
+                                        }
+                                        gate = __fmul2_rn(gate, sig);
+                                        if constexpr (kIsOAISwiGLU)
+                                            up = __fadd2_rn(up, {1.0f, 1.0f});
+                                    }
+                                    act[k] = __fmul2_rn(__fmul2_rn(gate, up), weights);
                                 }
                             } else {
-                                const auto fp8x4_values = __nv_fp8x4_e4m3(make_float4(first.x, first.y, second.x, second.y));
+                                const auto raw = reinterpret_cast<const float2*>(store_block_raw_values[i]);
+                                #pragma unroll
+                                for (uint32_t k = 0; k < 4; ++ k) {
+                                    const float2 r = {fmaxf(raw[k].x, 0.0f), fmaxf(raw[k].y, 0.0f)};
+                                    act[k] = __fmul2_rn(__fmul2_rn(r, r), weights);
+                                }
+                            }
 
-                                // STSM
-                                uint32_t row = lane_idx;
-                                uint32_t col = warp_idx_in_wg;
-                                const auto smem_ptr = smem_base
-                                    + row * L1_OUT_BLOCK_N_BYTES
-                                    // Use 64B swizzle for SwiGLU, so divided by 2
-                                    + (col ^ (row / 2)) * kNumBankGroupBytes;
-                                ptx::SM100_U8x4_STSM_T<__nv_fp8x4_e4m3>::copy(fp8x4_values, smem_ptr);
+                            if constexpr (kTaskIsBF16) {
+                                activation_values[i][0] = act[0];
+                                activation_values[i][1] = act[1];
+                            } else {
+                                // Amax reduction (thread-level)
+                                float2 thread_local_amax = {0.f, 0.f};
+                                #pragma unroll
+                                for (uint32_t k = 0; k < (kIsGated ? 2 : 4); ++ k) {
+                                    thread_local_amax.x = fmaxf(thread_local_amax.x, fabsf(act[k].x));
+                                    thread_local_amax.y = fmaxf(thread_local_amax.y, fabsf(act[k].y));
+                                }
+
+                                // Amax reduction (warp-level)
+                                const float2 amax = {
+                                    math::warp_reduce<4, true>(thread_local_amax.x, math::ReduceMax<float>()),
+                                    math::warp_reduce<4, true>(thread_local_amax.y, math::ReduceMax<float>())
+                                };
+                                if constexpr (kIsGated) {
+                                    activation_values[i][0] = act[0];
+                                    activation_values[i][1] = act[1];
+                                    amax_values[i] = amax;
+                                    // Reduce amax (warp-pair-level)
+                                    if (not kTaskIsNVFP4 and lane_idx < 4)
+                                        shared_storage.amax_reduction[epilogue_warp_idx][i * (ATOM_M / 2) + lane_idx] = amax;
+                                } else {
+                                    float2 sf, sf_inv;
+                                    math::get_e4m3_sf_and_sf_inv(amax, sf, sf_inv);
+                                    #pragma unroll
+                                    for (uint32_t k = 0; k < 2; ++ k) {
+                                        const float2 first = __fmul2_rn(act[k * 2], sf_inv);
+                                        const float2 second = __fmul2_rn(act[k * 2 + 1], sf_inv);
+                                        const auto fp8x4 = __nv_fp8x4_e4m3(make_float4(first.x, first.y, second.x, second.y));
+                                        non_gated_fp8[i][k] = *reinterpret_cast<const uint32_t*>(&fp8x4);
+                                    }
+                                    non_gated_sf[i] = {*reinterpret_cast<const uint32_t*>(&sf.x) >> 23,
+                                                       *reinterpret_cast<const uint32_t*>(&sf.y) >> 23};
+                                }
+                            }
+                            __syncwarp();
+                        }
+
+                        // Wait shared memory release from previous TMA store
+                        // And fence `shared_storage.amax_reduction`
+                        const uint32_t tma_stage_idx = s % kNumTMAStoreStages;
+                        ptx::tma_store_wait_read<kNumTMAStoreStages - 1>();
+                        ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
+
+                        // Blockwise-128 quantizes the L2 activations over a 128-element K group spanning both CTAs
+                        // (64 columns each): merge this CTA's two warp pairs, then exchange with the peer for the cluster max
+                        if constexpr (kTaskL2AmaxPer128) {
+                            #pragma unroll
+                            for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
+                                #pragma unroll
+                                for (uint32_t w = 0; w < 4; ++ w) {
+                                    const float2 w_amax = shared_storage.amax_reduction[epilogue_wg_idx * 4 + w][i * (ATOM_M / 2) + lane_idx % 4];
+                                    amax_values[i].x = cute::max(amax_values[i].x, w_amax.x);
+                                    amax_values[i].y = cute::max(amax_values[i].y, w_amax.y);
+                                }
+                            }
+
+                            const uint32_t parity = amax_exchange_idx & 1;
+                            const uint32_t exchange_phase = (amax_exchange_idx >> 1) & 1;
+                            auto& exchange_barrier = shared_storage.amax_exchange_barriers[epilogue_wg_idx][parity];
+                            if (warp_idx_in_wg == 0) {
+                                if (lane_idx == 0)
+                                    exchange_barrier.arrive_and_expect_tx(
+                                        kNumAtomsPerStore * 4 * static_cast<uint32_t>(sizeof(float4)));
+                                if (lane_idx < 4) {
+                                    #pragma unroll
+                                    for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
+                                        const float4 shipped = {amax_values[i].x, amax_values[i].y, 0.0f, 0.0f};
+                                        ptx::st_async_cluster(shared_storage.amax_exchange[epilogue_wg_idx][parity][i] + lane_idx,
+                                                              shipped, is_leader_cta ? 1u : 0u, exchange_barrier);
+                                    }
+                                }
+                            }
+                            exchange_barrier.wait(exchange_phase);
+                            amax_exchange_idx += 1;
+
+                            #pragma unroll
+                            for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
+                                const float4 peer_amax = shared_storage.amax_exchange[epilogue_wg_idx][parity][i][lane_idx % 4];
+                                amax_values[i].x = cute::max(amax_values[i].x, peer_amax.x);
+                                amax_values[i].y = cute::max(amax_values[i].y, peer_amax.y);
                             }
                         }
 
-                        // These paths own all four SF bytes; the preceding barrier protects the previous flush.
-                        if constexpr (kIsNVFP4 or not kIsGated) {
-                            if (lane_idx < 4u) {
-                                auto* sf_smem = reinterpret_cast<uint8_t*>(
+                        uint8_t* const smem_d_stage = [&]() -> uint8_t* {
+                            if constexpr (kIsMixedSharedTask)
+                                return shared_storage.smem_d.shared_l1[epilogue_wg_idx][tma_stage_idx];
+                            else
+                                return shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx];
+                        }();
+
+                        // Cast into the L1 output dtype and store into shared memory
+                        #pragma unroll
+                        for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
+                            if constexpr (kTaskIsBF16) {
+                                const auto bf16_0 = __float22bfloat162_rn(activation_values[i][0]);
+                                const auto bf16_1 = __float22bfloat162_rn(activation_values[i][1]);
+                                const uint32_t row = lane_idx % 8u;
+                                const uint32_t col = warp_idx_in_wg * 2u + ((lane_idx / 8u) & 1u);
+                                auto* const smem_ptr = smem_d_stage
+                                    + (i * ATOM_M + row) * kTaskL1OutBlockNBytes
+                                    + (col ^ row) * kNumBankGroupBytes;
+                                ptx::SM90_U32x2_STSM_T<__nv_bfloat162>::copy(bf16_0, bf16_1, smem_ptr);
+                            } else {
+                                uint2 sf_bits;
+                                if constexpr (not kIsGated) {
+                                    const uint32_t row = lane_idx % 8;
+                                    const uint32_t col = warp_idx_in_wg * 2 + lane_idx / 8;
+                                    const auto smem_ptr = smem_d_stage + i * ATOM_M * kTaskL1OutBlockNBytes
+                                        + row * kTaskL1OutBlockNBytes + (col ^ row) * kNumBankGroupBytes;
+                                    ptx::SM100_U8x8_STSM_T<uint32_t>::copy(non_gated_fp8[i][0], non_gated_fp8[i][1], smem_ptr);
+                                    sf_bits = non_gated_sf[i];
+                                } else {
+                                    // Calculate SF
+                                    float2 sf, sf_inv;
+                                    if constexpr (kTaskIsNVFP4) {
+                                        math::get_nvfp4_sf_and_sf_inv(amax_values[i], sf, sf_inv, sf_bits);
+                                    } else {
+                                        // Reduce amax (warp-pair-level)
+                                        const float2 wp_amax =
+                                            shared_storage.amax_reduction[epilogue_warp_idx ^ 1][i * (ATOM_M / 2) + lane_idx % 4];
+                                        amax_values[i].x = cute::max(amax_values[i].x, wp_amax.x);
+                                        amax_values[i].y = cute::max(amax_values[i].y, wp_amax.y);
+                                        if constexpr (kTaskIsMXFP4)
+                                            math::get_e2m1_sf_and_sf_inv(amax_values[i], sf, sf_inv);
+                                        else
+                                            math::get_e4m3_sf_and_sf_inv(amax_values[i], sf, sf_inv);
+                                        sf_bits = {*reinterpret_cast<const uint32_t*>(&sf.x) >> 23,
+                                                   *reinterpret_cast<const uint32_t*>(&sf.y) >> 23};
+                                    }
+
+                                    // Cast
+                                    const float2 first = __fmul2_rn(activation_values[i][0], sf_inv);
+                                    const float2 second = __fmul2_rn(activation_values[i][1], sf_inv);
+
+                                    auto* const smem_base = smem_d_stage + i * ATOM_M * kTaskL1OutBlockNBytes;
+                                    if constexpr (kTaskIsFP4Acts) {
+                                        const uint32_t packed = math::cast_into_e2m1x2_pairs(first, second);
+                                        // Per-lane byte stores: a shuffle-packed STS.32 can save the bank conflicts, but its 4 shuffles
+                                        // per atom cost more in this epilogue than the conflicts do
+                                        const uint32_t byte_in_row = warp_idx_in_wg * (kTaskL1OutBlockNBytes / 4) + lane_idx / 4;
+                                        #pragma unroll
+                                        for (uint32_t t = 0; t < 2; ++ t) {
+                                            const uint32_t row = (lane_idx % 4) * 2 + t;
+                                            // 32B swizzle: 2 bank groups, XOR-ed by `row / 4`
+                                            const uint32_t swizzled_byte =
+                                                ((byte_in_row / kNumBankGroupBytes) ^ ((row / 4) & 1)) * kNumBankGroupBytes +
+                                                byte_in_row % kNumBankGroupBytes;
+                                            smem_base[row * kTaskL1OutBlockNBytes + swizzled_byte] =
+                                                static_cast<uint8_t>(packed >> (t * 8));
+                                        }
+                                    } else {
+                                        const auto fp8x4_values = __nv_fp8x4_e4m3(make_float4(first.x, first.y, second.x, second.y));
+
+                                        // STSM
+                                        uint32_t row = lane_idx;
+                                        uint32_t col = warp_idx_in_wg;
+                                        const auto smem_ptr = smem_base
+                                            + row * kTaskL1OutBlockNBytes
+                                            // Use 64B swizzle for SwiGLU, so divided by 2
+                                            + (col ^ (row / 2)) * kNumBankGroupBytes;
+                                        ptx::SM100_U8x4_STSM_T<__nv_fp8x4_e4m3>::copy(fp8x4_values, smem_ptr);
+                                    }
+                                }
+
+                                // These paths own all four SF bytes; the preceding barrier protects the previous flush.
+                                if constexpr (kTaskIsNVFP4 or not kIsGated) {
+                                    if (lane_idx < 4u) {
+                                        auto* sf_smem = reinterpret_cast<uint8_t*>(
+                                            shared_storage.amax_reduction[epilogue_wg_idx * 4]);
+                                        const uint32_t row0 = i * ATOM_M + lane_idx * 2u;
+                                        sf_smem[row0 * 4u + warp_idx_in_wg] = static_cast<uint8_t>(sf_bits.x);
+                                        sf_smem[(row0 + 1u) * 4u + warp_idx_in_wg] = static_cast<uint8_t>(sf_bits.y);
+                                    }
+                                } else if ((kTaskL2AmaxPer128 ? (is_leader_cta and warp_idx_in_wg == 0) :
+                                                                (warp_idx_in_wg % 2 == 0)) and lane_idx < 4) {
+                                    const uint32_t sf_group_idx =
+                                        kTaskL2AmaxPer128 ? task_info.n_cluster_idx
+                                                          : n_block_idx * 2 + warp_idx_in_wg / 2;
+                                    const uint32_t k_uint_idx = sf_group_idx / 4;
+                                    const uint32_t byte_idx = sf_group_idx % 4;
+                                    const uint64_t mn_stride = static_cast<uint64_t>(
+                                        (kIsMixedSharedTask or task_info.is_shared()) ? kNumSharedSFTokens : kNumSFRingTokens) * sizeof(uint32_t);
+                                    const auto sf_base_ptr = (kIsMixedSharedTask or task_info.is_shared()) ?
+                                        buffer.shared_l2_sf_buffer.get_base_ptr<uint8_t>() : buffer.l2_sf_buffer.get_base_ptr<uint8_t>();
+                                    const uint32_t token_base_idx = epilogue_wg_idx * WG_BLOCK_M + s * kTaskStoreBlockM + i * ATOM_M;
+                                    __builtin_assume(token_base_idx < BLOCK_M);
+                                    const auto sf_token_idx = block_idx * SF_BLOCK_M
+                                        + transform_sf_token_idx(token_base_idx) + (lane_idx * 2) * 4;
+                                    const uint64_t sf_addr = k_uint_idx * mn_stride
+                                        + static_cast<uint64_t>(sf_token_idx) * sizeof(uint32_t) + byte_idx;
+                                    sf_base_ptr[sf_addr] = static_cast<uint8_t>(sf_bits.x);
+                                    sf_base_ptr[sf_addr + 4 * sizeof(uint32_t)] =
+                                        static_cast<uint8_t>(sf_bits.y);
+                                }
+                            }
+                            __syncwarp();
+                        }
+                        ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
+
+                        if constexpr (not kTaskIsBF16 and (kTaskIsNVFP4 or not kIsGated)) {
+                            if (warp_idx_in_wg == 0u) {
+                                const auto* sf_smem_u32 = reinterpret_cast<const uint32_t*>(
                                     shared_storage.amax_reduction[epilogue_wg_idx * 4]);
-                                const uint32_t row0 = i * ATOM_M + lane_idx * 2u;
-                                sf_smem[row0 * 4u + warp_idx_in_wg] = static_cast<uint8_t>(sf_bits.x);
-                                sf_smem[(row0 + 1u) * 4u + warp_idx_in_wg] = static_cast<uint8_t>(sf_bits.y);
+                                const uint64_t mn_stride_u32 = task_info.is_shared() ? kNumSharedSFTokens : kNumSFRingTokens;
+                                auto* sf_u32_ptr = task_info.is_shared() ?
+                                    buffer.shared_l2_sf_buffer.get_base_ptr<uint32_t>() : buffer.l2_sf_buffer.get_base_ptr<uint32_t>();
+                                const uint32_t row_base = epilogue_wg_idx * WG_BLOCK_M + s * kTaskStoreBlockM;
+                                #pragma unroll
+                                for (uint32_t r = lane_idx; r < kTaskStoreBlockM; r += 32u) {
+                                    const uint32_t sf_token_idx = block_idx * SF_BLOCK_M + transform_sf_token_idx(row_base + r);
+                                    sf_u32_ptr[n_block_idx * mn_stride_u32 + sf_token_idx] = sf_smem_u32[r];
+                                }
                             }
-                        } else if ((kL2AmaxPer128 ? (is_leader_cta and warp_idx_in_wg == 0) :
-                                                    (warp_idx_in_wg % 2 == 0)) and lane_idx < 4) {
-                            const uint32_t sf_group_idx =
-                                kL2AmaxPer128 ? task_info.n_cluster_idx
-                                              : n_block_idx * 2 + warp_idx_in_wg / 2;
-                            const uint32_t k_uint_idx = sf_group_idx / 4;
-                            const uint32_t byte_idx = sf_group_idx % 4;
-                            const uint64_t mn_stride = static_cast<uint64_t>(
-                                task_info.is_shared() ? kNumSharedSFTokens : kNumSFRingTokens) * sizeof(uint32_t);
-                            const auto sf_base_ptr = task_info.is_shared() ?
-                                buffer.shared_l2_sf_buffer.get_base_ptr<uint8_t>() : buffer.l2_sf_buffer.get_base_ptr<uint8_t>();
-                            const uint32_t token_base_idx = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M_L1 + i * ATOM_M;
-                            __builtin_assume(token_base_idx < BLOCK_M);
-                            const auto sf_token_idx = block_idx * SF_BLOCK_M
-                                + transform_sf_token_idx(token_base_idx) + (lane_idx * 2) * 4;
-                            const uint64_t sf_addr = k_uint_idx * mn_stride
-                                + static_cast<uint64_t>(sf_token_idx) * sizeof(uint32_t) + byte_idx;
-                            sf_base_ptr[sf_addr] = static_cast<uint8_t>(sf_bits.x);
-                            sf_base_ptr[sf_addr + 4 * sizeof(uint32_t)] =
-                                static_cast<uint8_t>(sf_bits.y);
+                        }
+
+                        // Issue TMA store after all atoms in this store block
+                        if (warp_idx_in_wg == 0 and cute::elect_one_sync()) {
+                            uint32_t out_n_idx = n_block_idx * kTaskL1OutBlockNBytes;
+                            const auto tensor_map_l1_output_ptr = (kIsMixedSharedTask or task_info.is_shared())
+                                ? &tensor_map_shared_l1_output : &tensor_map_l1_output;
+                            cute::tma_store_fence();
+                            cute::SM90_TMA_STORE_2D::copy(
+                                tensor_map_l1_output_ptr,
+                                smem_d_stage,
+                                out_n_idx,
+                                m_idx + epilogue_wg_idx * WG_BLOCK_M + s * kTaskStoreBlockM);
+                            cute::tma_store_arrive();
                         }
                         __syncwarp();
                     }
-                    ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
+                };
 
-                    if constexpr (kIsNVFP4 or not kIsGated) {
-                        if (warp_idx_in_wg == 0u) {
-                            const auto* sf_smem_u32 = reinterpret_cast<const uint32_t*>(
-                                shared_storage.amax_reduction[epilogue_wg_idx * 4]);
-                            const uint64_t mn_stride_u32 = task_info.is_shared() ? kNumSharedSFTokens : kNumSFRingTokens;
-                            auto* sf_u32_ptr = task_info.is_shared() ?
-                                buffer.shared_l2_sf_buffer.get_base_ptr<uint32_t>() : buffer.l2_sf_buffer.get_base_ptr<uint32_t>();
-                            const uint32_t row_base = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M_L1;
-                            #pragma unroll
-                            for (uint32_t r = lane_idx; r < STORE_BLOCK_M_L1; r += 32u) {
-                                const uint32_t sf_token_idx = block_idx * SF_BLOCK_M + transform_sf_token_idx(row_base + r);
-                                sf_u32_ptr[n_block_idx * mn_stride_u32 + sf_token_idx] = sf_smem_u32[r];
-                            }
-                        }
+                if constexpr (kHasMixedShared) {
+                    if (task_info.is_shared()) {
+                        run_l1_epilogue.template operator()<kSharedMmaKind, STORE_BLOCK_M_SHL1, true>();
+                    } else {
+                        run_l1_epilogue.template operator()<kMmaKind, STORE_BLOCK_M_L1, false>();
                     }
-
-                    // Issue TMA store after all atoms in this store block
-                    if (warp_idx_in_wg == 0 and cute::elect_one_sync()) {
-                        uint32_t out_n_idx = n_block_idx * L1_OUT_BLOCK_N_BYTES;
-                        const auto tensor_map_l1_output_ptr = task_info.is_shared() ? &tensor_map_shared_l1_output : &tensor_map_l1_output;
-                        cute::tma_store_fence();
-                        cute::SM90_TMA_STORE_2D::copy(
-                            tensor_map_l1_output_ptr,
-                            shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx],
-                            out_n_idx,
-                            m_idx + epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M_L1);
-                        cute::tma_store_arrive();
-                    }
-                    __syncwarp();
+                } else {
+                    run_l1_epilogue.template operator()<kMmaKind, STORE_BLOCK_M_L1, false>();
                 }
 
                 // Notify L2 and increment L1 empty count
@@ -3869,6 +4069,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 workspace, sm_idx, epilogue_thread_idx,
                 [&]() { ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx); }
             );
+            // Make local generic L2 / SharedLinear2 stores visible to the TMA async proxy before Combine's
+            // `tma_load_1d`, even when `wait_slot_ready` early-returns for shared slot `kNumTopk` or all-masked tokens.
+            ptx::fence_async_global();
             if (notify_peer)
                 signal_peer(epilogue_thread_idx);
 

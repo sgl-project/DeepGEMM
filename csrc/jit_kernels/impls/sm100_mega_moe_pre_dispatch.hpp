@@ -13,7 +13,7 @@ namespace deep_gemm {
 
 // JIT runtime for `sm100_mega_moe_pre_dispatch` (see
 // `deep_gemm/include/deep_gemm/impls/sm100_mega_moe_pre_dispatch.cuh`).
-// Templated on (kGroupSize, kMmaKind, kUsePDL); host fn picks the
+// Templated on (kGroupSize, kMmaKind, kUsePDL, kVecElems, kSharedMode); host fn picks the
 // instantiation from explicit args.
 class SM100MegaMoEPreDispatchRuntime final {
 public:
@@ -22,6 +22,7 @@ public:
         MmaKind mma_kind;
         bool use_pdl;
         int vec_elems;
+        std::string shared_mode_name;
 
         // Runtime args (passed to the kernel via the params struct).
         const void* x;
@@ -33,11 +34,15 @@ public:
         void*       buf_x_scales;
         void*       buf_topk_idx;
         void*       buf_topk_weights;
+        void*       buf_shared_x;
+        void*       buf_shared_x_sf;
         uint32_t    num_tokens;
         uint32_t    padded_max;
         uint32_t    hidden;
         uint32_t    num_groups;
         uint32_t    top_k;
+        uint32_t    shared_block_m;
+        uint32_t    shared_sf_stride;
 
         deep_jit::cuda::LaunchOptions launch_args;
     };
@@ -50,13 +55,14 @@ using namespace deep_gemm;
 
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&mega_moe_pre_dispatch_kernel<
-        {}, {}, {}, {}
+        {}, {}, {}, {}, {}
     >);
 }};
 )", args.group_size,
     to_mma_kind_name(args.mma_kind),
     args.use_pdl ? "true" : "false",
-    args.vec_elems);
+    args.vec_elems,
+    args.shared_mode_name);
     }
 
     static void launch(const std::shared_ptr<deep_jit::cuda::Kernel>& kernel, const Args& args) {
@@ -64,7 +70,9 @@ static void __instantiate_kernel() {{
             args.x, args.topk_idx, args.topk_weights, args.expert_scales,
             args.buf_x, args.buf_x_sf, args.buf_x_scales,
             args.buf_topk_idx, args.buf_topk_weights,
-            args.num_tokens, args.padded_max, args.hidden, args.num_groups, args.top_k);
+            args.buf_shared_x, args.buf_shared_x_sf,
+            args.num_tokens, args.padded_max, args.hidden, args.num_groups, args.top_k,
+            args.shared_block_m, args.shared_sf_stride);
     }
 };
 
@@ -94,7 +102,10 @@ static void mega_moe_pre_dispatch(
     const int& group_size,
     const std::string& mma_type,
     const std::optional<torch::Tensor>& buf_x_scales,
-    const std::optional<torch::Tensor>& expert_scales) {
+    const std::optional<torch::Tensor>& expert_scales,
+    const std::optional<torch::Tensor>& buf_shared_x = std::nullopt,
+    const std::optional<torch::Tensor>& buf_shared_x_sf = std::nullopt,
+    const int& shared_block_m = 0) {
     const auto mma_kind = parse_mma_kind(mma_type);
     DG_HOST_ASSERT(mma_kind != MmaKind::BF16);
     const bool is_packed_fp4 = mma_kind == MmaKind::MXFP4 or mma_kind == MmaKind::NVFP4;
@@ -160,6 +171,41 @@ static void mega_moe_pre_dispatch(
         DG_HOST_ASSERT(static_cast<int>(buf_x.size(1)) == hidden);
     }
 
+    // Optional fused shared-expert input staging (MXFP8 or BF16)
+    std::string shared_mode_name = "PreDispatchSharedMode::None";
+    void* buf_shared_x_ptr = nullptr;
+    void* buf_shared_x_sf_ptr = nullptr;
+    uint32_t shared_sf_stride = 0;
+    if (buf_shared_x.has_value()) {
+        const auto& sx = buf_shared_x.value();
+        DG_HOST_ASSERT(sx.dim() == 2 and sx.is_contiguous());
+        DG_HOST_ASSERT(static_cast<int>(sx.size(0)) == padded_max);
+        DG_HOST_ASSERT(static_cast<int>(sx.size(1)) == hidden);
+        buf_shared_x_ptr = sx.data_ptr();
+        if (sx.scalar_type() == torch::kBFloat16) {
+            DG_HOST_ASSERT(not buf_shared_x_sf.has_value() or buf_shared_x_sf->numel() == 0);
+            shared_mode_name = "PreDispatchSharedMode::BF16";
+        } else {
+            DG_HOST_ASSERT(sx.scalar_type() == torch::kFloat8_e4m3fn);
+            DG_HOST_ASSERT(hidden % 128 == 0);
+            DG_HOST_ASSERT(buf_shared_x_sf.has_value() and buf_shared_x_sf->numel() > 0);
+            DG_HOST_ASSERT(shared_block_m > 0 and shared_block_m % 8 == 0);
+            const auto& ssf = buf_shared_x_sf.value();
+            DG_HOST_ASSERT(ssf.dim() == 2 and ssf.scalar_type() == torch::kInt);
+            DG_HOST_ASSERT(static_cast<int>(ssf.size(1)) == hidden / 128);
+            DG_HOST_ASSERT(ssf.stride(0) == 1);
+            DG_HOST_ASSERT(ssf.stride(1) >= ssf.size(0));
+            const int required_sf_rows = num_tokens > 0
+                ? math::ceil_div(num_tokens, shared_block_m) * math::align(shared_block_m, 128) : 0;
+            DG_HOST_ASSERT(static_cast<int>(ssf.size(0)) >= required_sf_rows);
+            buf_shared_x_sf_ptr = ssf.data_ptr();
+            shared_sf_stride = static_cast<uint32_t>(ssf.stride(1));
+            shared_mode_name = "PreDispatchSharedMode::MXFP8";
+        }
+    } else {
+        DG_HOST_ASSERT(not buf_shared_x_sf.has_value() and shared_block_m == 0);
+    }
+
     DG_HOST_ASSERT(hidden % 8 == 0);
     // Use 1-group/thread (16 BF16 elements per thread) for NVFP4 when hidden
     // divides into full 32-lane warps and fits within the 1024-thread CTA cap;
@@ -184,6 +230,7 @@ static void mega_moe_pre_dispatch(
         .mma_kind = mma_kind,
         .use_pdl = use_pdl,
         .vec_elems = vec_elems,
+        .shared_mode_name = shared_mode_name,
         .x = x.const_data_ptr(),
         .topk_idx = topk_idx.const_data_ptr(),
         .topk_weights = topk_weights.const_data_ptr(),
@@ -195,11 +242,15 @@ static void mega_moe_pre_dispatch(
             ? buf_x_scales->data_ptr() : nullptr,
         .buf_topk_idx = buf_topk_idx.data_ptr(),
         .buf_topk_weights = buf_topk_weights.data_ptr(),
+        .buf_shared_x = buf_shared_x_ptr,
+        .buf_shared_x_sf = buf_shared_x_sf_ptr,
         .num_tokens = static_cast<uint32_t>(num_tokens),
         .padded_max = static_cast<uint32_t>(padded_max),
         .hidden = static_cast<uint32_t>(hidden),
         .num_groups = static_cast<uint32_t>(num_groups),
         .top_k = static_cast<uint32_t>(top_k),
+        .shared_block_m = static_cast<uint32_t>(shared_block_m),
+        .shared_sf_stride = shared_sf_stride,
         .launch_args = make_launch_options(num_total_blocks, num_threads, /*smem_size=*/0,
                                   /*cluster_dim=*/1, /*enable_pdl=*/use_pdl)
     };

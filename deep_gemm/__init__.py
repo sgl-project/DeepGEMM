@@ -411,7 +411,8 @@ def get_symm_buffer_for_mega_moe(group,
                                  use_fp8_dispatch: Union[bool, None] = None,
                                  mma_type: str = 'fp8xfp4',
                                  activation: str = 'swiglu',
-                                 recipe=None, recipe_a=None, recipe_b=None):
+                                 recipe=None, recipe_a=None, recipe_b=None,
+                                 shared_mma_type: Optional[str] = None):
     if use_fp8_dispatch is not None:
         assert use_fp8_dispatch == (mma_type.split('x')[0] == 'fp8')
     if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9:
@@ -431,7 +432,8 @@ def get_symm_buffer_for_mega_moe(group,
         use_fp8_dispatch=use_fp8_dispatch,
         mma_type=mma_type,
         activation=activation,
-        recipe=recipe, recipe_a=recipe_a, recipe_b=recipe_b
+        recipe=recipe, recipe_a=recipe_a, recipe_b=recipe_b,
+        shared_mma_type=shared_mma_type
     )
 
 

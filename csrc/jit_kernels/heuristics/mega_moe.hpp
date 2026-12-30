@@ -46,7 +46,7 @@ struct MegaMoEConfig {
     // Block tiling
     int block_m, block_n, block_k;
     int load_block_m, load_block_n;
-    int store_block_m_l1, store_block_m_l2;
+    int store_block_m_l1, store_block_m_l2, store_block_m_shared_l1;
 
     // SF block sizes (UTCCP 128-aligned)
     int sf_block_m, sf_block_n;
@@ -92,6 +92,7 @@ struct MegaMoEConfig {
            << "block_m=" << config.block_m << ", block_n=" << config.block_n << ", block_k=" << config.block_k
            << ", load_block_m=" << config.load_block_m << ", load_block_n=" << config.load_block_n
            << ", store_block_m_l1=" << config.store_block_m_l1 << ", store_block_m_l2=" << config.store_block_m_l2
+           << ", store_block_m_shared_l1=" << config.store_block_m_shared_l1
            << ", sf_block_m=" << config.sf_block_m << ", sf_block_n=" << config.sf_block_n
            << ", gran_k=" << config.gran_k
            << ", num_ring_tokens=" << config.num_ring_tokens
@@ -138,6 +139,7 @@ struct MegaMoEConfigParams {
     bool with_post_expert_norm = false;
     bool allow_in_kernel_combine = false;
     bool native_weight_layout = false;
+    std::optional<MmaKind> shared_mma_kind = std::nullopt;
 };
 
 // Architecture-specific MegaMoE policy (SM100 / SM103 / SM107)
@@ -172,7 +174,8 @@ static MegaMoEArchPolicy get_mega_moe_arch_policy(
     };
     switch (arch) {
         case SM10xArch::SM107: {
-            const bool packed_tile = tile.block_k == 128 or (cfg.native_weight_layout and not cfg.has_shared);
+            const bool has_mixed_shared = cfg.has_shared and cfg.shared_mma_kind.has_value() and *cfg.shared_mma_kind != cfg.mma_kind;
+            const bool packed_tile = not has_mixed_shared and (tile.block_k == 128 or (cfg.native_weight_layout and not cfg.has_shared));
             const auto mainloop = packed_tile and use(MegaMoEMainloop::SM107PackedK64, "DG_MEGA_MOE_SM107_K64") ? MegaMoEMainloop::SM107PackedK64 :
                                   use(MegaMoEMainloop::SM107K128, "DG_MEGA_MOE_SM107_K128") ? MegaMoEMainloop::SM107K128 :
                                   MegaMoEMainloop::Default;
@@ -442,21 +445,27 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const MmaKind& mma_kind,
     const bool& use_packed_fp4_k64 = false, const bool& use_simt_pull = false,
     const int& num_pull_tokens = 1, int* capped_pull_tokens = nullptr,
-    const int& min_stages = 2, const bool& is_gated = true) {
+    const int& min_stages = 2, const bool& is_gated = true,
+    const std::optional<MmaKind>& shared_mma_kind_opt = std::nullopt,
+    const int& store_block_m_shared_l1_opt = 0) {
     constexpr int kSmemAlignment = 1024;
     constexpr int kNumEpilogueStages = 2;
     constexpr int kNumTMAStoreStages = 2;
     const int elem_bits = get_element_bits(mma_kind);
+    const int store_block_m_shared_l1 = store_block_m_shared_l1_opt > 0 ? store_block_m_shared_l1_opt : store_block_m_l1;
+    const bool has_mixed_shared = shared_mma_kind_opt.has_value() and *shared_mma_kind_opt != mma_kind;
 
     // Always multicast on A
     const int load_block_m = block_m / 2;
 
-    // C/D output region: max of L1 output staging and L2 BF16 staging.
+    // C/D output region: max of L1 output staging, mixed shared L1 staging, and L2 BF16 staging.
     const auto num_epilogue_warpgroups = num_epilogue_warps / 4;
     const int l1_out_block_n = is_gated ? (block_n / 2) : block_n;
     const int smem_cd_l1 = num_epilogue_warpgroups * store_block_m_l1 * l1_out_block_n * kNumTMAStoreStages * elem_bits / 8;
+    const int smem_cd_shared_l1 = has_mixed_shared ?
+        num_epilogue_warpgroups * store_block_m_shared_l1 * l1_out_block_n * kNumTMAStoreStages * get_element_bits(*shared_mma_kind_opt) / 8 : 0;
     const int smem_cd_l2 = num_epilogue_warpgroups * store_block_m_l2 * block_n * static_cast<int>(sizeof(nv_bfloat16));
-    const int smem_cd = align(std::max(smem_cd_l1, smem_cd_l2), kSmemAlignment);
+    const int smem_cd = align(std::max({smem_cd_l1, smem_cd_shared_l1, smem_cd_l2}), kSmemAlignment);
 
     // Schedule task payloads
     constexpr int kNumScheduleStages = 2;
@@ -467,8 +476,9 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const int smem_barriers = (num_dispatch_warps + kNumEpilogueStages * 2 + num_epilogue_warps * 2 + kNumScheduleStages * 2) * 8;
 
     // Amax warp-pair reduction buffer for SwiGLU's cross-warp amax exchange.
+    const int max_store_block_m_l1 = std::max(store_block_m_l1, store_block_m_shared_l1);
     const int smem_amax_reduction = is_mma_with_sf(mma_kind) ?
-        store_block_m_l1 * num_epilogue_warps * static_cast<int>(sizeof(float)) : 0;
+        max_store_block_m_l1 * num_epilogue_warps * static_cast<int>(sizeof(float)) : 0;
     // Blockwise-128 merges the L2-activation amax across both CTAs of the cluster.
     const bool l2_amax_128 = mma_kind == MmaKind::MXFP8FP4 and gran_k == 128;
     const int smem_amax_exchange = l2_amax_128 ?
@@ -536,7 +546,10 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
                  mma_kind, global_num_tokens,
                  fp4_weights, gran_k, has_shared, is_gated,
                  use_fp8_combine, with_post_expert_norm,
-                 allow_in_kernel_combine, native_weight_layout] = cfg;
+                 allow_in_kernel_combine, native_weight_layout,
+                 shared_mma_kind_opt] = cfg;
+    const MmaKind eff_shared_mma_kind = (has_shared and shared_mma_kind_opt.has_value()) ? *shared_mma_kind_opt : mma_kind;
+    const bool has_mixed_shared = has_shared and eff_shared_mma_kind != mma_kind;
 
     // Block config: SM103 240-row and SM107 256-row NVFP4 tiles only with intermediates of 4096 or more (narrower ones
     // measured flat or slower on SM107), and without shared experts
@@ -636,6 +649,26 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         sm10x_arch != SM10xArch::SM100 and ring_covers_full_pool and hidden <= 6144 and
         num_total_tokens * num_topk >= int64_t{192} * num_experts);
 
+    // Size mixed-precision shared L1 store tiles to fit inside the routed C/D SMEM budget
+    // without costing pipeline stages.
+    int store_block_m_shared_l1 = policy.store_block_m_l1;
+    if (has_mixed_shared) {
+        const int wg_block_m = block_m / (num_epilogue_threads / 128);
+        const int l1_out_block_n = is_gated ? (block_n / 2) : block_n;
+        const int smem_cd_budget = std::max(
+            policy.store_block_m_l1 * l1_out_block_n * 2 * get_element_bits(mma_kind) / 8,
+            policy.store_block_m_l2 * block_n * static_cast<int>(sizeof(nv_bfloat16)));
+        const int shared_row_bytes = l1_out_block_n * 2 * get_element_bits(eff_shared_mma_kind) / 8;
+        const int max_shl1 = std::min(policy.store_block_m_l1, std::max(8, smem_cd_budget / shared_row_bytes));
+        store_block_m_shared_l1 = 8;
+        for (int cand = max_shl1; cand >= 8; --cand) {
+            if (cand % 8 == 0 and wg_block_m % cand == 0) {
+                store_block_m_shared_l1 = cand;
+                break;
+            }
+        }
+    }
+
     // Pipeline
     const int min_stages = policy.mainloop == MegaMoEMainloop::SM103UltraK96 ? 3 : 2;
     auto [num_stages, smem_size] = get_pipeline_config_for_mega_moe(
@@ -646,7 +679,9 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         sf_block_m, sf_block_n, gran_k,
         num_dispatch_threads / 32, num_epilogue_threads / 32,
         mma_kind, uses_packed_fp4_weights(policy.mainloop), policy.use_simt_pull,
-        num_pull_tokens, &num_pull_tokens, min_stages, is_gated);
+        num_pull_tokens, &num_pull_tokens, min_stages, is_gated,
+        has_mixed_shared ? std::make_optional(eff_shared_mma_kind) : std::nullopt,
+        store_block_m_shared_l1);
 
     // Fall back to `Default` if the pipeline has too few stages for the selected mainloop (e.g. `DG_MEGA_MOE_TILES`
     // with large store tiles on SM103 K=96, which groups 3 stages at a time)
@@ -671,7 +706,7 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
 
     const auto config = MegaMoEConfig {
         block_m, block_n, block_k,
-        load_block_m, load_block_n, store_block_m_l1, store_block_m_l2,
+        load_block_m, load_block_n, store_block_m_l1, store_block_m_l2, store_block_m_shared_l1,
         sf_block_m, sf_block_n, gran_k,
         num_ring_tokens, is_mma_with_sf(mma_kind) ? num_sf_ring_tokens : 0,
         swizzle_acts_mode, swizzle_weights_mode,
