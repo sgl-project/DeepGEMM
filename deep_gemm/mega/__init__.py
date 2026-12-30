@@ -304,6 +304,9 @@ def transform_scales_for_mega_moe(
             _transpose_sf_for_utccp(l2_scales))
 
 
+# Native MegaMoE accepts domain-major weights from any allocator.
+SUPPORTS_DOMAIN_MAJOR_WEIGHTS = True
+
 # Weight layout names, and the source names (DeepGEMM, TRT-LLM) that map to them
 _WEIGHT_LAYOUTS = {
     'gate_up_block8': 'gate_up_block8', 'megamoe': 'gate_up_block8',
