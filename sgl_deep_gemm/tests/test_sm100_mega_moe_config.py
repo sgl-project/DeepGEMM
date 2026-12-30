@@ -405,6 +405,10 @@ static void check_illegal_configs_rejected() {
         p_bad_hidden_sf.gran_k = 128;
         p_bad_hidden_sf.hidden = 4352;
         expect_rejected(SM10xArch::SM107, p_bad_hidden_sf, "2,64,16,128,2");  // hidden % (4 * gran_k) != 0
+        auto p_bad_inter_sf = p_fp8;
+        p_bad_inter_sf.gran_k = 128;
+        p_bad_inter_sf.intermediate_hidden = 640;
+        expect_rejected(SM10xArch::SM107, p_bad_inter_sf, "2,64,16,128,2");   // intermediate_hidden % (4 * gran_k) != 0
         expect_rejected(SM10xArch::SM107, p_fp8, "2,64,8,128,4");  // 512 epilogue threads exceeds register budget
 
         const auto p_bf16 = make_params(8, 64, 128, 16, 4, 4096, 1536, MmaKind::BF16, false, 0,
@@ -419,6 +423,43 @@ static void check_illegal_configs_rejected() {
                                              false, true, false, false, true, true, ring_256, std::nullopt, SM10xArch::SM100);
         expect_rejected(SM10xArch::SM103, p_fp8_103, "2,256,32,16,128,2");    // scaled MMA BM256 > 512 TMEM cols
         expect_rejected(SM10xArch::SM100, p_nvfp4_100, "2,256,32,16,128,2");  // scaled MMA BM256 > 512 TMEM cols
+    }
+    // Config fields must match cfg/legal, pipeline stages <= 32, smem_size > 0, and dispatch_mode bounds.
+    {
+        auto bad = good; bad.gran_k = 16;
+        DG_HOST_ASSERT(not is_mega_moe_config_legal(SM10xArch::SM107, p, bad));
+    }
+    {
+        auto bad = good; bad.num_bytes_per_pull = 1;
+        DG_HOST_ASSERT(not is_mega_moe_config_legal(SM10xArch::SM107, p, bad));
+    }
+    {
+        auto bad = good; bad.num_ring_tokens = bad.block_m;
+        DG_HOST_ASSERT(not is_mega_moe_config_legal(SM10xArch::SM107, p, bad));
+    }
+    {
+        auto bad = good; bad.num_stages = 33;
+        DG_HOST_ASSERT(not is_mega_moe_config_legal(SM10xArch::SM107, p, bad));
+    }
+    {
+        auto bad = good; bad.smem_size = 0;
+        DG_HOST_ASSERT(not is_mega_moe_config_legal(SM10xArch::SM107, p, bad));
+    }
+    {
+        auto p_large = p; p_large.num_tokens = 512;
+        const auto c_large = select_mega_moe_config(SM10xArch::SM107, p_large, env);
+        DG_HOST_ASSERT(c_large.dispatch_mode == MegaMoEDispatchMode::General);
+        auto bad = c_large; bad.dispatch_mode = MegaMoEDispatchMode::SingleRound;
+        DG_HOST_ASSERT(not is_mega_moe_config_legal(SM10xArch::SM107, p_large, bad));
+        bad.dispatch_mode = MegaMoEDispatchMode::MultiRound;
+        DG_HOST_ASSERT(not is_mega_moe_config_legal(SM10xArch::SM107, p_large, bad));
+    }
+    {
+        auto p_multi = p; p_multi.num_tokens = 32;  // 32 * 8 = 256 > 128 dispatch threads
+        const auto c_multi = select_mega_moe_config(SM10xArch::SM107, p_multi, env);
+        DG_HOST_ASSERT(c_multi.dispatch_mode == MegaMoEDispatchMode::MultiRound);
+        auto bad = c_multi; bad.dispatch_mode = MegaMoEDispatchMode::SingleRound;
+        DG_HOST_ASSERT(not is_mega_moe_config_legal(SM10xArch::SM107, p_multi, bad));
     }
 }
 

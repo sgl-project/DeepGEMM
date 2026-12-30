@@ -362,19 +362,35 @@ static bool is_mega_moe_config_legal(
         ? (config.sf_block_m == 0 and config.sf_block_n == 0 and config.num_sf_ring_tokens == 0)
         : (cfg.gran_k > 0 and config.block_k > 0 and
            cfg.hidden % (cfg.gran_k * 4) == 0 and
+           cfg.intermediate_hidden % (cfg.gran_k * 4) == 0 and
            (cfg.gran_k * 4 % config.block_k == 0 or config.block_k % (cfg.gran_k * 4) == 0) and
            (cfg.gran_k == get_sf_gran_k(cfg.mma_kind) or config.block_k == 128) and
            config.sf_block_m == math::constexpr_align(config.block_m, 128) and
            config.sf_block_n == config.block_n and
            config.num_sf_ring_tokens >= layout::get_num_sf_ring_tokens(config.num_ring_tokens, config.block_m));
+    const bool sentinel_eligible =
+        legal.can_use_sentinel_peers and not config.allow_atomic_peers and
+        cfg.num_tokens <= legal.max_sentinel_tokens;
+    const bool fast_dispatch_legal =
+        sentinel_eligible or
+        (cfg.num_ranks > 1 and cfg.num_tokens <= layout::kMaxFastDispatchTokens and not cfg.with_post_expert_norm);
+    const bool valid_dispatch_mode =
+        config.dispatch_mode == MegaMoEDispatchMode::General or
+        (fast_dispatch_legal and
+         (config.dispatch_mode != MegaMoEDispatchMode::SingleRound or
+          cfg.num_tokens * cfg.num_topk <= config.num_dispatch_threads));
     const int min_stages = config.mainloop == MegaMoEMainloop::SM103UltraK96 ? 3 : 2;
     const int smem_capacity = get_smem_capacity_for_mega_moe(
         arch, cfg.mma_kind, config.block_m, config.use_simt_pull);
     return valid_block_m and
            config.block_m % 16 == 0 and
            valid_block_k and
+           config.gran_k == cfg.gran_k and
+           config.num_ring_tokens == cfg.num_ring_tokens and
            config.num_ring_tokens % config.block_m == 0 and
+           config.num_bytes_per_pull == legal.num_bytes_per_pull and
            valid_sf_layout and
+           valid_dispatch_mode and
            (config.block_m != 256 or legal.is_block_m_256_legal) and
            config.block_n == 128 and
            config.load_block_m == config.block_m / 2 and
@@ -394,8 +410,8 @@ static bool is_mega_moe_config_legal(
            config.num_pull_tokens >= 1 and config.num_pull_tokens <= 32 and
            (config.num_pull_tokens == 1 or
             is_batched_tma_pull_legal(legal, cfg, config.use_simt_pull, config.block_k)) and
-           config.num_stages >= min_stages and
-           config.smem_size <= smem_capacity;
+           config.num_stages >= min_stages and config.num_stages <= 32 and
+           config.smem_size > 0 and config.smem_size <= smem_capacity;
 }
 
 // -----------------------------------------------------------------------------
