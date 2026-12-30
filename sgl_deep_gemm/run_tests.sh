@@ -316,12 +316,24 @@ elif [ "${ARCH_MAJOR}" -ge 10 ]; then
     run_test test_mega_moe_global_tokens.py --num-processes "${L1_NPROC}" --mma-type mxf4xmxf4 \
       --num-tokens 4096 --num-max-tokens-per-rank 4096
     run_test test_mega_moe_global_tokens.py --num-processes "${L1_NPROC}" --x-scales
-    # SM103 decode optimizations next to shared experts: switchless bitwise equality
+    # SM103 decode optimizations next to shared experts: switchless bitwise equality at H=1024 and H=5120
     run_test test_mega_moe_decode_opt.py --num-processes "${NPROC}" \
       --num-experts "$((NPROC <= 8 && 64 % NPROC == 0 ? 64 : 8 * NPROC))"
     if [ "${L1_NPROC}" -ne "${NPROC}" ]; then
       run_test test_mega_moe_decode_opt.py --num-processes "${L1_NPROC}" \
         --num-experts "$((L1_NPROC <= 8 && 64 % L1_NPROC == 0 ? 64 : 8 * L1_NPROC))"
+    fi
+    if [ "${NPROC}" -le 8 ]; then
+      run_test test_mega_moe_decode_opt.py --num-processes "${NPROC}" --hidden 5120 --intermediate-hidden 2304 \
+        --num-experts "$((48 * NPROC))" --num-max-tokens-per-rank 4096 --num-steps 1
+    fi
+    if [ "${L1_NPROC}" -eq 2 ] && [ "${NPROC}" -ne 2 ]; then
+      run_test test_mega_moe_decode_opt.py --num-processes 2 --hidden 5120 --intermediate-hidden 2304 \
+        --num-experts 384 --num-max-tokens-per-rank 16384 --num-steps 1
+    fi
+    if [ "${NPROC}" -gt 4 ]; then
+      run_test test_mega_moe_decode_opt.py --num-processes 4 --hidden 5120 --intermediate-hidden 2304 \
+        --num-experts 384 --num-max-tokens-per-rank 16384 --num-steps 1
     fi
     run_test test_mega_moe_relu2.py --num-processes "${NPROC}"
     run_test test_mega_moe_combine_epilogue.py --num-processes "${L1_NPROC}"

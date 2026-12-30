@@ -184,6 +184,7 @@ static void sm100_fp8_fp4_mega_moe(
         .fp4_weights = l1_weights.scalar_type() == kPackedFP4,
         .gran_k = gran_k,
         .has_shared = num_shared_experts > 0,
+        .num_shared_experts = num_shared_experts,
         .is_gated = is_gated,
         .use_fp8_combine = use_fp8_combine,
         .with_post_expert_norm = with_post_expert_norm,
@@ -398,7 +399,7 @@ static void __instantiate_kernel() {{
         {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, {}, {}, {},
-        {}, {}, {}, {}, {}
+        {}, {}, {}, {}, {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -450,7 +451,8 @@ static void __instantiate_kernel() {{
     config.num_split_act_stages,
     config.shared_sentinel ? "true" : "false",
     config.use_shared_sentinel ? "true" : "false",
-    config.early_dispatch ? "true" : "false"));
+    config.early_dispatch ? "true" : "false",
+    config.sender_push ? "true" : "false"));
     // Launch
     launch_with_shared_memory_mode(
         get_smem_mode_for_mega_moe(config.smem_size), kernel, {

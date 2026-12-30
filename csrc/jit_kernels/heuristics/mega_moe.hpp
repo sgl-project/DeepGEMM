@@ -97,6 +97,8 @@ struct MegaMoEConfig {
     bool use_shared_sentinel;
     // Publish decode routes before the 2-CTA cluster sync next to shared experts
     bool early_dispatch;
+    // Fence-free lossless sentinel sender-push capability (equal on every rank)
+    bool sender_push;
 
     friend std::ostream& operator << (std::ostream& os, const MegaMoEConfig& config) {
         os << "MegaMoEConfig("
@@ -111,7 +113,8 @@ struct MegaMoEConfig {
            << ", num_stages=" << config.num_stages << ", num_split_act_stages=" << config.num_split_act_stages
            << ", shared_sentinel=" << config.shared_sentinel
            << ", use_shared_sentinel=" << config.use_shared_sentinel
-           << ", early_dispatch=" << config.early_dispatch << ", smem_size=" << config.smem_size
+           << ", early_dispatch=" << config.early_dispatch
+           << ", sender_push=" << config.sender_push << ", smem_size=" << config.smem_size
            << ", num_dispatch_threads=" << config.num_dispatch_threads
            << ", num_non_epilogue_threads=" << config.num_non_epilogue_threads
            << ", num_epilogue_threads=" << config.num_epilogue_threads
@@ -148,6 +151,7 @@ struct MegaMoEConfigParams {
     bool fp4_weights = false;
     int gran_k = 32;
     bool has_shared = false;
+    int num_shared_experts = 0;
     bool is_gated = true;
     bool use_fp8_combine = false;
     bool with_post_expert_norm = false;
@@ -591,7 +595,7 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
                  hidden, intermediate_hidden,
                  num_ring_tokens, num_sf_ring_tokens,
                  mma_kind, global_num_tokens,
-                 fp4_weights, gran_k, has_shared, is_gated,
+                 fp4_weights, gran_k, has_shared, num_shared_experts, is_gated,
                  use_fp8_combine, with_post_expert_norm,
                  allow_in_kernel_combine, native_weight_layout] = cfg;
 
@@ -757,6 +761,24 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         (num_tokens * num_topk <= num_dispatch_threads) ? MegaMoEDispatchMode::SingleRound :
                                                           MegaMoEDispatchMode::MultiRound;
 
+    // Fence-free lossless 3-word-per-`uint4` sentinel sender-push for up to 48 tokens.
+    // Strictly depends on rank-invariant shape and workspace parameters (never local `num_sms`), so every rank agrees
+    // on the receive/cleanup protocol even if `set_num_sms` differs across ranks; each sender gates emission on `kNumSMs`.
+    constexpr int kMaxPushTokensCap = 48;
+    const int max_push_tokens = std::min(kMaxPushTokensCap, num_experts_per_rank);
+    const int push_data_u4_per_lane = num_token_bytes / (16 * 32);
+    const int push_sf_words = hidden / (gran_k * 4);
+    const int push_raw_words_per_lane = push_data_u4_per_lane * 4 + math::ceil_div(push_sf_words, 32) + 1;
+    const int push_encoded_u4_per_lane = math::ceil_div(push_raw_words_per_lane, 3);
+    const int push_packet_u32 = push_encoded_u4_per_lane * 32 * 4;
+    const bool sender_push =
+        shared_sentinel and has_shared and num_ranks > 1 and num_ranks <= 16 and
+        mma_kind == MmaKind::MXFP8FP4 and sm10x_arch == SM10xArch::SM103 and
+        not with_post_expert_norm and
+        max_push_tokens > 0 and num_token_bytes >= 512 and num_token_bytes <= 8192 and num_token_bytes % 512 == 0 and
+        hidden % (gran_k * 4) == 0 and push_sf_words <= 64 and num_topk + 1 <= 32 and
+        num_max_tokens_per_rank >= max_push_tokens * num_topk + push_packet_u32 and num_max_tokens_per_rank % 4 == 0;
+
     // Shared-expert L2 tasks after the routed tasks: borrows the idle cluster pairs during the final routed L1 -> L2
     // drain window on 16-row tiles and on 64-row tiles with non-blocking sentinel combine.
     const bool shared_l2_last =
@@ -775,18 +797,18 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         policy.mainloop, policy.use_simt_pull, use_l1_lead,
         use_async_l2_release, dispatch_mode, allow_atomic_peers, use_in_kernel_combine,
         shared_l2_last, num_split_act_stages, shared_sentinel, use_shared_sentinel,
-        early_dispatch
+        early_dispatch, sender_push
     };
 
     // Print configs for the first time
     if (deep_jit::get_env<int>("DG_PRINT_CONFIGS")) {
         const auto key = std::format(
-            "MegaMoEConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, global_num_tokens={}, num_topk={}, mma_kind={}, fp4_weights={}, gran_k={}, is_gated={}, use_fp8_combine={}, has_shared={}, num_sms={}, allow_in_kernel_combine={}, with_post_expert_norm={}, shared_l2_last={}, block_m={}, num_split_act_stages={}, shared_sentinel={}, use_shared_sentinel={}, early_dispatch={}, mainloop={}, use_simt_pull={})",
+            "MegaMoEConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, global_num_tokens={}, num_topk={}, mma_kind={}, fp4_weights={}, gran_k={}, is_gated={}, use_fp8_combine={}, has_shared={}, num_sms={}, allow_in_kernel_combine={}, with_post_expert_norm={}, shared_l2_last={}, block_m={}, num_split_act_stages={}, shared_sentinel={}, use_shared_sentinel={}, early_dispatch={}, sender_push={}, mainloop={}, use_simt_pull={})",
             num_ranks, num_experts, hidden, intermediate_hidden, num_max_tokens_per_rank, num_tokens,
             global_num_tokens.value_or(-1), num_topk, static_cast<int>(mma_kind), fp4_weights, gran_k,
             is_gated, use_fp8_combine, has_shared, get_num_sms_for_mega_moe(),
             allow_in_kernel_combine, with_post_expert_norm, config.shared_l2_last, config.block_m,
-            config.num_split_act_stages, config.shared_sentinel, config.use_shared_sentinel, config.early_dispatch,
+            config.num_split_act_stages, config.shared_sentinel, config.use_shared_sentinel, config.early_dispatch, config.sender_push,
             to_mainloop_name(config.mainloop), config.use_simt_pull);
         static std::unordered_set<std::string> printed;
         if (printed.count(key) == 0) {
