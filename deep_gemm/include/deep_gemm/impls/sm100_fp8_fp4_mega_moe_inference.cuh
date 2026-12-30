@@ -273,6 +273,10 @@ template <
     bool kSharedL2Last = false,
     // Activation stages when the activations cycle through their own TMA ring (0 = one ring shared with the weights)
     uint32_t kNumSplitActStages = 0,
+    // Sentinel combine next to shared experts: their output takes one more sentinel row per token
+    bool kSharedSentinel = false,
+    // This launch combines by sentinel rows next to shared experts, whatever its dispatch mode
+    bool kUseSharedSentinel = false,
     // 2-parity workspace metadata eliminates the trailing cross-rank nvlink_barrier
     bool kDropTrailingBarrier = (kNumRanks > 1) and (not kBroadcastY),
     bool kHasShared = (kNumSharedExperts > 0),
@@ -417,26 +421,50 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t kNumHiddenTokenBytes = kHidden * (kIsFP4Acts ? 4u : 8u) / 8u;
     constexpr uint32_t kSFChunkK = kGranK * 4u;
     constexpr bool kEligibleForSentinel =
-        not kHasShared and not kUsePowLU and not kBroadcastY and
+        (not kHasShared or kSharedSentinel) and not kUsePowLU and not kBroadcastY and
         not kWithPostExpertNorm and not kUseFp8Combine and not kIsOutputFP32 and
         not kIsOutputMXFP8 and not kWithResidual and not kWithRMSNorm and not kAllowAtomicPeers;
+    // Sentinel rows per token: one per selection, plus one for the shared experts' output
+    constexpr uint32_t kNumSentinelSlots = kNumTopk + (kHasShared ? 1u : 0u);
+    constexpr uint32_t kCombineUint4PerSlot = kHidden / 8u;
+    constexpr uint32_t kCombineUint4PerToken = kNumSentinelSlots * kCombineUint4PerSlot;
+    constexpr uint32_t kMaxSharedSentinelTokens = layout::get_max_shared_sentinel_tokens(
+        kNumRanks, kNumTopk, kHidden, kNumRingTokens, kHasShared ? 1u : 0u);
     constexpr bool kCanUseSentinel = kEligibleForSentinel and
-        layout::can_use_sentinel_combine(kNumRanks, kNumTopk, kHidden, kNumRingTokens);
+        (kHasShared ? (kMaxSharedSentinelTokens >= static_cast<uint32_t>(layout::kMaxFastDispatchTokens)) :
+                      layout::can_use_sentinel_combine(kNumRanks, kNumTopk, kHidden, kNumRingTokens));
+    DG_STATIC_ASSERT(not (kHasShared and kCanUseSentinel and layout::can_use_extended_sentinel(kNumRanks, kNumTopk)),
+                     "Inline routes are not supported next to shared experts");
+    DG_STATIC_ASSERT(not kUseSharedSentinel or (kHasShared and kSharedSentinel), "Invalid shared sentinel launch");
+    constexpr bool kMultiBankSharedSentinel = kCanUseSentinel and kHasShared and kSharedSentinel;
+    DG_STATIC_ASSERT(not kMultiBankSharedSentinel or
+                     (offsetof(layout::MegaMoESignals, l1_full_count) % 16 == 0 and
+                      offsetof(layout::MegaMoESignals, l1_empty_count) % 16 == 0 and
+                      offsetof(layout::MegaMoESignals, l2_full_mask) % 16 == 0 and
+                      offsetof(layout::MegaMoESignals, l2_empty_count) % 16 == 0),
+                     "Multi-bank sentinel combine requires 16-byte aligned signal arrays");
+    constexpr uint32_t kBank0Tokens = layout::get_sentinel_bank0_tokens(kNumRingTokens, kNumSentinelSlots, kHidden);
+    constexpr uint32_t kBank123Tokens = layout::get_sentinel_bank123_tokens(kNumRingTokens, kNumSentinelSlots, kHidden);
+    // Rows of tokens past `kMaxFastDispatchTokens` on >16-rank decode live in the two L1 signal tails
+    constexpr bool kExtendedSentinelRows = kCanUseSentinel and not kMultiBankSharedSentinel and
+        layout::can_use_extended_sentinel(kNumRanks, kNumTopk);
     constexpr bool kInlineRoutes = kCanUseSentinel and layout::can_use_extended_sentinel(kNumRanks, kNumTopk);
-    constexpr bool kUseSentinel = kCanUseSentinel and kDispatchMode != MegaMoEDispatchMode::General and not kUseInKernelCombine;
+    constexpr bool kUseSentinel = kCanUseSentinel and not kUseInKernelCombine and
+        ((not kHasShared and kDispatchMode != MegaMoEDispatchMode::General) or kUseSharedSentinel);
     constexpr auto kCombineMode = kUseInKernelCombine ? MegaMoECombineMode::Atomic :
                                   kUseSentinel        ? MegaMoECombineMode::Sentinel :
                                                         MegaMoECombineMode::Normal;
     // Sender CTA partitioning and low-latency path gate.
     constexpr bool kSingleRound = (kDispatchMode == MegaMoEDispatchMode::SingleRound);
-    constexpr bool kSplitSender = kUseSentinel and kDropTrailingBarrier and
+    constexpr bool kSplitSender = kUseSentinel and not kHasShared and kDropTrailingBarrier and
         kSingleRound and BLOCK_M <= 32u and kNumExperts % 2u == 0u and
         kNumExperts > 4u * kNumDispatchThreads and (kNumSMs - 2u) * kNumDispatchWarps >= kNumExperts;
     constexpr uint32_t kSendSMs = kSplitSender ? 2u :
         (kSingleRound or kNumExperts <= 2u * kNumDispatchThreads) ? 1u :
         (kNumRanks > 16u and kNumRanks % 4u == 0u and 4u * kNumExpertsPerRank <= kNumDispatchThreads) ? (kNumRanks / 4u) :
         kNumRanks;
-    constexpr bool kUseLowLatencyPath = kUseSentinel and kDropTrailingBarrier and kNumSMs > kSendSMs + 1u;
+    // Shared-expert launches keep the general SM layout and task loops
+    constexpr bool kUseLowLatencyPath = kUseSentinel and not kHasShared and kDropTrailingBarrier and kNumSMs > kSendSMs + 1u;
     constexpr uint32_t kNumPullSMs = kUseLowLatencyPath ? (kNumSMs - kSendSMs) : kNumSMs;
     // Pull warp layout and mode.
     constexpr bool kSplitPull = kUseLowLatencyPath or (kCanUseSentinel and kNumRanks > 16u and BLOCK_M == 128u);
@@ -475,7 +503,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     // The source advertises its choice in the high word of each count, including zero counts. Peers
     // can run different dispatch modes (e.g. 1 and 65 tokens) and still reply in the requested format.
     constexpr uint32_t kMaxRingBlocks = layout::MegaMoESignals::kNumMaxRingBlocks;
-    constexpr uint32_t kCombineRows = layout::kMaxFastDispatchTokens * kNumTopk;
+    constexpr uint32_t kCombineRows = layout::kMaxFastDispatchTokens * kNumSentinelSlots;
     constexpr uint64_t kCombineBlocks = layout::combine_mask_words(kCombineRows, kHidden);
     // On inline-routing launches, let TMA warps fetch descriptors on demand so dispatch starts immediately.
     if (warp_idx == 0 and not kInlineRoutes) {
@@ -515,21 +543,35 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                                        kNormalCountTag;
     constexpr uint32_t kSentinelBit = kCanUseSentinel ? 1u << 31 : 0u;
     const auto combine_slots = reinterpret_cast<uint4*>(workspace.get_l2_full_mask_ptr(
-        kCanUseSentinel ? kMaxRingBlocks - kCombineBlocks : 0));
+        kCanUseSentinel ? (kMultiBankSharedSentinel ? kMaxRingBlocks - 2ull * kBank0Tokens * kCombineUint4PerToken :
+                                                      kMaxRingBlocks - kCombineBlocks) : 0));
     const auto combine_slot = [&](uint32_t token, uint32_t slot) {
         // The destination's batch can differ from ours. Use the same mapping
         // on every sender, including general-path senders. Each L1 array has
         // half the bytes of the L2 array at the same ring block offset.
-        if constexpr (kCanUseSentinel and layout::can_use_extended_sentinel(kNumRanks, kNumTopk)) {
+        if constexpr (kMultiBankSharedSentinel) {
+            uint4* tok_base = combine_slots + token * kCombineUint4PerToken;
+            if (token >= kBank0Tokens + 2u * kBank123Tokens)
+                tok_base = reinterpret_cast<uint4*>(workspace.get_l2_empty_count_ptr(kMaxRingBlocks)) -
+                    (kBank123Tokens - (token - (kBank0Tokens + 2u * kBank123Tokens))) * kCombineUint4PerToken;
+            else if (token >= kBank0Tokens + kBank123Tokens)
+                tok_base = reinterpret_cast<uint4*>(workspace.get_l1_empty_count_ptr(kMaxRingBlocks)) -
+                    (kBank123Tokens - (token - (kBank0Tokens + kBank123Tokens))) * kCombineUint4PerToken;
+            else if (token >= kBank0Tokens)
+                tok_base = reinterpret_cast<uint4*>(workspace.get_l1_full_count_ptr(kMaxRingBlocks)) -
+                    (kBank123Tokens - (token - kBank0Tokens)) * kCombineUint4PerToken;
+            return tok_base + slot * kCombineUint4PerSlot;
+        }
+        if constexpr (kExtendedSentinelRows) {
             constexpr auto rows = layout::kMaxFastDispatchTokens / 2;
             constexpr auto start = kMaxRingBlocks - kCombineBlocks;
             if (token >= layout::kMaxFastDispatchTokens) {
                 const auto ptr = token < layout::kMaxFastDispatchTokens + rows ?
                     workspace.get_l1_full_count_ptr(start) : workspace.get_l1_empty_count_ptr(start);
-                return reinterpret_cast<uint4*>(ptr) + (token % rows * kNumTopk + slot) * (kHidden / 8);
+                return reinterpret_cast<uint4*>(ptr) + (token % rows * kNumSentinelSlots + slot) * (kHidden / 8);
             }
         }
-        return combine_slots + (token * kNumTopk + slot) * (kHidden / 8);
+        return combine_slots + (token * kNumSentinelSlots + slot) * (kHidden / 8);
     };
 
     // Ordinary top-k slots retain partials after prefill. Keep both atomic
@@ -1159,24 +1201,35 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 const uint32_t token = stripe / kStripes;
                 const uint32_t base = stripe % kStripes * (32 * kVectors) + lane_idx;
                 const auto ids = buffer.input_topk_idx_buffer.get_base_ptr<int64_t>() + token * kNumTopk;
-                const uint32_t mask = __ballot_sync(0xffffffff, lane_idx < kNumTopk and ids[lane_idx] >= 0);
+                // The shared experts' row always arrives
+                const uint32_t mask = __ballot_sync(0xffffffff, lane_idx < kNumTopk and ids[lane_idx] >= 0) |
+                    (kHasShared ? 1u << kNumTopk : 0u);
 
-                uint4 values[kNumTopk][kVectors];
+                uint4* tok_slots = nullptr;
+                if constexpr (kMultiBankSharedSentinel)
+                    tok_slots = combine_slot(token, 0) + base;
+                uint4 values[kNumSentinelSlots][kVectors];
                 comm::wait_until([&]() {
                     #pragma unroll
-                    for (uint32_t s = 0; s < kNumTopk; ++ s) {
+                    for (uint32_t s = 0; s < kNumSentinelSlots; ++ s) {
                         #pragma unroll
                         for (uint32_t i = 0; i < kVectors; ++ i) {
                             auto& v = values[s][i];
-                            asm volatile("ld.relaxed.sys.global.v4.u32 {%0, %1, %2, %3}, [%4];"
-                                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                                         : "l"(combine_slot(token, s) + base + i * 32) : "memory");
+                            if constexpr (kMultiBankSharedSentinel) {
+                                asm volatile("ld.relaxed.sys.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+                                             : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                                             : "l"(tok_slots + s * kCombineUint4PerSlot + i * 32) : "memory");
+                            } else {
+                                asm volatile("ld.relaxed.sys.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+                                             : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                                             : "l"(combine_slot(token, s) + base + i * 32) : "memory");
+                            }
                         }
                     }
                     // Each encoded word is unsigned and nonzero when present.
                     uint32_t ready = 0;
                     #pragma unroll
-                    for (uint32_t s = 0; s < kNumTopk; ++ s) {
+                    for (uint32_t s = 0; s < kNumSentinelSlots; ++ s) {
                         bool complete = true;
                         #pragma unroll
                         for (uint32_t i = 0; i < kVectors; ++ i) {
@@ -1193,10 +1246,15 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 for (uint32_t i = 0; i < kVectors; ++ i) {
                     const uint32_t col = base + i * 32;
                     float2 acc[4] = {};
+                    // Same order as the ordinary combine: the shared row first, then the selections in top-k order
                     #pragma unroll
-                    for (uint32_t s = 0; s < kNumTopk; ++ s) {
+                    for (uint32_t t = 0; t < kNumSentinelSlots; ++ t) {
+                        const uint32_t s = not kHasShared ? t : (t == 0 ? kNumTopk : t - 1);
                         if (mask & (1u << s)) {
-                            combine_slot(token, s)[col] = make_uint4(0, 0, 0, 0);
+                            if constexpr (kMultiBankSharedSentinel)
+                                tok_slots[s * kCombineUint4PerSlot + i * 32] = make_uint4(0, 0, 0, 0);
+                            else
+                                combine_slot(token, s)[col] = make_uint4(0, 0, 0, 0);
                             const auto v = values[s][i];
                             const uint4 decoded = make_uint4(v.x ^ kSentinelXor, v.y ^ kSentinelXor,
                                                              v.z ^ kSentinelXor, v.w ^ kSentinelXor);
@@ -2102,8 +2160,17 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         // Every CTA hands off its FC2 stores to dispatch. Decode epilogues can
         // start polling individual slots as soon as they arrive at this barrier.
         DG_STATIC_ASSERT(kNumSMs > 1, "Invalid SM count");
-        const bool notify_peer = kUseLowLatencyPath and needs_combine_signal(thread_idx);
+        constexpr bool kNonBlockingSharedSentinel =
+            kSharedSentinel and kCombineMode == MegaMoECombineMode::Sentinel and not kUseLowLatencyPath;
+        const bool notify_peer = (kUseLowLatencyPath or kNonBlockingSharedSentinel) and needs_combine_signal(thread_idx);
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+        if constexpr (kNonBlockingSharedSentinel) {
+            // Epilogue warps already poll sentinel rows: only cleanup and peers on ordinary combine need the grid sync
+            comm::grid_sync<kNumSMs, kEpilogueGridSyncIndex>(workspace, sm_idx, thread_idx, []() {});
+            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+            if (notify_peer)
+                signal_peer(thread_idx);
+        }
         if constexpr (kUseLowLatencyPath) {
             // CTA 0 resets the scheduler and ring. Use a few more CTAs to clear
             // source indices, with 4 lanes per (expert, rank) instead of a warp.
@@ -3652,7 +3719,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         const uint32_t m_idx_in_block = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M_L2 + j * ATOM_M + warp_idx_in_wg * 2 + lane_idx / 16;
                         if (m_idx_in_block < valid_m)
                             metadata[j] = task_info.is_shared() ?
-                                layout::TokenSrcMetadata(sym_buffer.rank_idx, pool_m_idx + m_idx_in_block, kNumTopk) :
+                                layout::TokenSrcMetadata(sym_buffer.rank_idx, pool_m_idx + m_idx_in_block,
+                                                         kNumTopk | (kUseSentinel ? kSentinelBit : 0u)) :
                                 kSrcMetadataAhead ? block_src_metadata[m_idx_in_block] :
                                                     *workspace.get_token_src_metadata_ptr(pool_m_idx + m_idx_in_block);
                     }
@@ -3967,7 +4035,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         }
         DG_STATIC_ASSERT(kNumRanks <= kNumEpilogueThreads, "Insufficient threads for combine readiness");
 
-        if constexpr (kUseLowLatencyPath) {
+        if constexpr (kUseLowLatencyPath or (kSharedSentinel and kCombineMode == MegaMoECombineMode::Sentinel)) {
             ptx::arrive_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
         } else {
             const bool notify_peer = needs_combine_signal(epilogue_thread_idx);

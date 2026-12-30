@@ -24,6 +24,9 @@ static constexpr int kMaxFastDispatchTokens = 64;
 static constexpr int kMaxSentinelRanks = 32;
 // The two 32-bit L1 signal tails together hold as many rows as the 64-bit L2 tail.
 static constexpr int kMaxExtendedDispatchTokens = 2 * kMaxFastDispatchTokens;
+// Concatenating all four unused ring-signal tails (`l2_full_mask`, `l1_full_count`, `l1_empty_count`, `l2_empty_count`)
+// fits up to 256 tokens of `top-k + 1` BF16 sentinel combine rows with zero extra workspace memory.
+static constexpr int kMaxSharedSentinelTokens = 256;
 static constexpr int kMaxAtomicCombineTokens = 128;
 
 // Routed L1/L2 activation maps with fewer rows than `LOAD_BLOCK_M`, indexed `[phase - 1][rows / kRowStep - 1]`
@@ -122,7 +125,7 @@ struct alignas(128) MegaMoESignals {
     alignas(16) uint32_t l1_empty_count[kNumMaxRingBlocks];
     // Sentinel and atomic combine reuse the unused tail. Keep vector stores aligned.
     alignas(16) uint64_t l2_full_mask[kNumMaxRingBlocks];
-    uint32_t l2_empty_count[kNumMaxRingBlocks];
+    alignas(16) uint32_t l2_empty_count[kNumMaxRingBlocks];
 
     // Shared-expert signals
     uint32_t shared_l2_full_count[kNumMaxSharedL2Blocks];
@@ -143,10 +146,43 @@ CUTLASS_HOST_DEVICE constexpr bool is_sentinel_shape(uint32_t num_ranks, uint32_
     return num_ranks > 1 and num_ranks <= static_cast<uint32_t>(kMaxSentinelRanks) and num_topk <= 16;
 }
 
+// `num_shared_slots`: one more row per token for the shared experts' output
 CUTLASS_HOST_DEVICE constexpr bool can_use_sentinel_combine(
-    uint32_t num_ranks, uint32_t num_topk, uint32_t hidden, uint32_t num_ring_tokens) {
+    uint32_t num_ranks, uint32_t num_topk, uint32_t hidden, uint32_t num_ring_tokens, uint32_t num_shared_slots = 0) {
     return is_sentinel_shape(num_ranks, num_topk) and hidden % 256 == 0 and
-           has_combine_space(num_ring_tokens, static_cast<uint32_t>(kMaxFastDispatchTokens) * num_topk, hidden);
+           has_combine_space(num_ring_tokens,
+                             static_cast<uint32_t>(kMaxFastDispatchTokens) * (num_topk + num_shared_slots), hidden);
+}
+
+CUTLASS_HOST_DEVICE constexpr uint32_t get_sentinel_reserved_ring_blocks(uint32_t ring_tokens) {
+    return math::constexpr_align(
+        math::constexpr_ceil_div(ring_tokens, static_cast<uint32_t>(kMinCandidateBlockM)), 4u);
+}
+
+CUTLASS_HOST_DEVICE constexpr uint32_t get_sentinel_bank0_tokens(
+    uint32_t ring_tokens, uint32_t combine_slots, uint32_t hidden) {
+    const uint32_t reserved = get_sentinel_reserved_ring_blocks(ring_tokens);
+    if (reserved >= MegaMoESignals::kNumMaxRingBlocks or combine_slots == 0 or hidden == 0 or hidden % 8 != 0)
+        return 0u;
+    return ((MegaMoESignals::kNumMaxRingBlocks - reserved) / 2u) / (combine_slots * (hidden / 8u));
+}
+
+CUTLASS_HOST_DEVICE constexpr uint32_t get_sentinel_bank123_tokens(
+    uint32_t ring_tokens, uint32_t combine_slots, uint32_t hidden) {
+    const uint32_t reserved = get_sentinel_reserved_ring_blocks(ring_tokens);
+    if (reserved >= MegaMoESignals::kNumMaxRingBlocks or combine_slots == 0 or hidden == 0 or hidden % 8 != 0)
+        return 0u;
+    return ((MegaMoESignals::kNumMaxRingBlocks - reserved) / 4u) / (combine_slots * (hidden / 8u));
+}
+
+CUTLASS_HOST_DEVICE constexpr uint32_t get_max_shared_sentinel_tokens(
+    uint32_t num_ranks, uint32_t num_topk, uint32_t hidden, uint32_t num_ring_tokens, uint32_t num_shared_slots = 1) {
+    if (not is_sentinel_shape(num_ranks, num_topk) or hidden == 0 or hidden % 256 != 0)
+        return 0u;
+    const uint32_t slots = num_topk + num_shared_slots;
+    const uint32_t cap = get_sentinel_bank0_tokens(num_ring_tokens, slots, hidden) +
+                         3u * get_sentinel_bank123_tokens(num_ring_tokens, slots, hidden);
+    return cap < static_cast<uint32_t>(kMaxSharedSentinelTokens) ? cap : static_cast<uint32_t>(kMaxSharedSentinelTokens);
 }
 
 CUTLASS_HOST_DEVICE constexpr bool can_use_extended_sentinel(uint32_t num_ranks, uint32_t num_topk) {

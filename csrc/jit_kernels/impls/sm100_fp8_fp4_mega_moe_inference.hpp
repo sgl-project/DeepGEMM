@@ -150,7 +150,10 @@ static void sm100_fp8_fp4_mega_moe(
     const float& situ_linear_beta = 25.0f,
     const bool& broadcast_y = false,
     const bool& post_norm_per_expert_weight = false,
-    const layout::MegaMoECombineEpilogueArgs& combine_epilogue = {}
+    const layout::MegaMoECombineEpilogueArgs& combine_epilogue = {},
+    const bool& has_residual = false,
+    const bool& has_extra_residual = false,
+    const bool& write_residual_out = false
 ) {
     const bool use_shuffled_weights = weight_layout == MegaMoEWeightLayout::RowShuffled;
     const bool use_up_gate_block16 = weight_layout == MegaMoEWeightLayout::UpGateBlock16;
@@ -187,8 +190,7 @@ static void sm100_fp8_fp4_mega_moe(
         .allow_in_kernel_combine =
             (not broadcast_y) and (y.scalar_type() == torch::kBFloat16) and
             (combine_epilogue.rms_weights == nullptr) and
-            (combine_epilogue.residual == nullptr) and
-            (combine_epilogue.extra_residual == nullptr) and
+            (not has_residual) and (not has_extra_residual) and
             (activation != MegaMoEActivation::PowLU3p5),
         .native_weight_layout = weight_layout == MegaMoEWeightLayout::GateUpBlock8,
     });
@@ -396,7 +398,7 @@ static void __instantiate_kernel() {{
         {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, {}, {}, {},
-        {}, {}
+        {}, {}, {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -436,16 +438,18 @@ static void __instantiate_kernel() {{
     combine_epilogue.rms_weights != nullptr ? "true" : "false",
     y.scalar_type() == torch::kFloat ? "true" : "false",
     post_norm_per_expert_weight ? "true" : "false",
-    combine_epilogue.residual != nullptr ? "true" : "false",
-    combine_epilogue.extra_residual != nullptr ? "true" : "false",
-    combine_epilogue.residual_out != nullptr ? "true" : "false",
+    has_residual ? "true" : "false",
+    has_extra_residual ? "true" : "false",
+    write_residual_out ? "true" : "false",
     y.scalar_type() == torch::kFloat8_e4m3fn ? "true" : "false",
     config.use_async_l2_release ? "true" : "false",
     to_dispatch_mode_name(config.dispatch_mode),
     config.allow_atomic_peers ? "true" : "false",
     config.use_in_kernel_combine ? "true" : "false",
     config.shared_l2_last ? "true" : "false",
-    config.num_split_act_stages));
+    config.num_split_act_stages,
+    config.shared_sentinel ? "true" : "false",
+    config.use_shared_sentinel ? "true" : "false"));
     // Launch
     launch_with_shared_memory_mode(
         get_smem_mode_for_mega_moe(config.smem_size), kernel, {

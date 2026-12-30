@@ -580,7 +580,10 @@ static void fp8_fp4_mega_moe(
                                    .y_sf = y_sf.has_value() ? y_sf->data_ptr<int32_t>() : nullptr,
                                    .y_sf_stride_i32 = static_cast<uint32_t>(y_sf_stride_i32),
                                    .y_sf_swizzled = y_sf_swizzled,
-                               });
+                               },
+                               residual.has_value(),
+                               extra_residual.has_value(),
+                               residual_out.has_value());
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
