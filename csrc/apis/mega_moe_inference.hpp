@@ -392,9 +392,8 @@ static void fp8_fp4_mega_moe(
     const auto arch_major = jit->device.get_arch_major();
     const auto [num_experts_per_rank, l1_n, hidden] = check_weights_layout_3d(l1_weights);
     const auto [num_experts_per_rank_, hidden_, intermediate_hidden] = check_weights_layout_3d(l2_weights);
-    DG_HOST_ASSERT(is_localized(l1_weights) == is_localized(l2_weights));
-    DG_HOST_ASSERT(not use_shuffled_weights or not is_localized(l1_weights));
-    DG_HOST_ASSERT(not use_interleaved_weights or not is_localized(l1_weights));
+    DG_HOST_ASSERT(l1_weights.dim() == l2_weights.dim());
+    DG_HOST_ASSERT(l1_weights.dim() == 3 or weight_layout == MegaMoEWeightLayout::GateUpBlock8);
     const auto weight_dtype = l1_weights.scalar_type();
     DG_HOST_ASSERT(weight_dtype == torch::kFloat8_e4m3fn or weight_dtype == kPackedFP4);
     DG_HOST_ASSERT(activation_kind != MegaMoEActivation::PowLU3p5 or weight_dtype == kPackedFP4);
@@ -433,8 +432,8 @@ static void fp8_fp4_mega_moe(
         std::tie(shared_l2_weights, shared_l2_weights_sf) = shared_l2_weights_tuple_opt.value();
         const auto [shared_l1_n, shared_l1_k] = check_weights_layout_2d(shared_l1_weights);
         const auto [shared_l2_n, shared_l2_k] = check_weights_layout_2d(shared_l2_weights);
-        DG_HOST_ASSERT(is_localized(shared_l1_weights) == is_localized(l1_weights));
-        DG_HOST_ASSERT(is_localized(shared_l2_weights) == is_localized(l2_weights));
+        DG_HOST_ASSERT(shared_l1_weights.dim() + 1 == l1_weights.dim());
+        DG_HOST_ASSERT(shared_l2_weights.dim() + 1 == l2_weights.dim());
         shared_intermediate_hidden = shared_l2_k;
         num_shared_experts = shared_intermediate_hidden / intermediate_hidden;
 
@@ -614,7 +613,6 @@ static void bf16_mega_moe(
     const auto weight_layout = parse_weight_layout(weight_layout_str);
     DG_HOST_ASSERT(weight_layout != MegaMoEWeightLayout::GateUpInterleaved and
                    weight_layout != MegaMoEWeightLayout::UpGateBlock16);
-    const bool use_shuffled_weights = weight_layout == MegaMoEWeightLayout::RowShuffled;
     DG_HOST_ASSERT(parse_activation(activation) == MegaMoEActivation::SwiGLU);
     DG_HOST_ASSERT(shared_l1_weights_opt.has_value() == shared_l2_weights_opt.has_value());
 
@@ -627,8 +625,8 @@ static void bf16_mega_moe(
     const auto arch_major = jit->device.get_arch_major();
     const auto [num_experts_per_rank, intermediate_hidden_2, hidden] = check_weights_layout_3d(l1_weights);
     const auto [num_experts_per_rank_, hidden_, intermediate_hidden] = check_weights_layout_3d(l2_weights);
-    DG_HOST_ASSERT(is_localized(l1_weights) == is_localized(l2_weights));
-    DG_HOST_ASSERT(not use_shuffled_weights or not is_localized(l1_weights));
+    DG_HOST_ASSERT(l1_weights.dim() == l2_weights.dim());
+    DG_HOST_ASSERT(l1_weights.dim() == 3 or weight_layout == MegaMoEWeightLayout::GateUpBlock8);
     DG_HOST_ASSERT(l1_weights.scalar_type() == torch::kBFloat16);
     DG_HOST_ASSERT(l2_weights.scalar_type() == torch::kBFloat16);
     DG_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
@@ -644,8 +642,8 @@ static void bf16_mega_moe(
         shared_l2_weights = shared_l2_weights_opt.value();
         const auto [shared_l1_n, shared_l1_k] = check_weights_layout_2d(shared_l1_weights);
         const auto [shared_l2_n, shared_l2_k] = check_weights_layout_2d(shared_l2_weights);
-        DG_HOST_ASSERT(is_localized(shared_l1_weights) == is_localized(l1_weights));
-        DG_HOST_ASSERT(is_localized(shared_l2_weights) == is_localized(l2_weights));
+        DG_HOST_ASSERT(shared_l1_weights.dim() + 1 == l1_weights.dim());
+        DG_HOST_ASSERT(shared_l2_weights.dim() + 1 == l2_weights.dim());
         shared_intermediate_hidden = shared_l2_k;
         num_shared_experts = shared_intermediate_hidden / intermediate_hidden;
 

@@ -90,7 +90,7 @@ static void check_collective_invariance() {
         DG_HOST_ASSERT(l_small.can_use_extended_sentinel == l_large.can_use_extended_sentinel);
         DG_HOST_ASSERT(l_small.max_sentinel_tokens == l_large.max_sentinel_tokens);
         DG_HOST_ASSERT(l_small.ring_covers_full_pool == l_large.ring_covers_full_pool);
-        DG_HOST_ASSERT(l_small.can_use_block_m_256 == l_large.can_use_block_m_256);
+        DG_HOST_ASSERT(l_small.is_block_m_256_legal == l_large.is_block_m_256_legal);
 
         const auto c_small = select_mega_moe_config(arch, p_small, atomic_env);
         const auto c_large = select_mega_moe_config(arch, p_large, atomic_env);
@@ -156,13 +156,27 @@ static void check_legality_boundaries() {
         auto p = make_params(8, 128, 64, 4, 8, 768, 512, MmaKind::MXFP8FP4);
         DG_HOST_ASSERT(not get_mega_moe_legality(SM10xArch::SM107, p).can_use_simt_pull);
     }
-    // block_m == 256 only legal on SM107 NVFP4.
+    // Default policy / workspace reachability: only SM107 NVFP4.
     DG_HOST_ASSERT(can_use_block_m_256(SM10xArch::SM107, MmaKind::NVFP4));
     DG_HOST_ASSERT(not can_use_block_m_256(SM10xArch::SM103, MmaKind::NVFP4));
     DG_HOST_ASSERT(not can_use_block_m_256(SM10xArch::SM100, MmaKind::NVFP4));
     DG_HOST_ASSERT(not can_use_block_m_256(SM10xArch::SM107, MmaKind::MXFP8FP4));
     DG_HOST_ASSERT(not can_use_block_m_256(SM10xArch::SM107, MmaKind::MXFP4));
     DG_HOST_ASSERT(not can_use_block_m_256(SM10xArch::SM107, MmaKind::BF16));
+
+    // Hard TMEM legality: BF16 fits 512 cols on all SM10x; scaled MMA needs > 512 cols (SM107 only).
+    DG_HOST_ASSERT(is_block_m_256_legal(SM10xArch::SM100, MmaKind::BF16));
+    DG_HOST_ASSERT(is_block_m_256_legal(SM10xArch::SM103, MmaKind::BF16));
+    DG_HOST_ASSERT(is_block_m_256_legal(SM10xArch::SM107, MmaKind::BF16));
+    DG_HOST_ASSERT(is_block_m_256_legal(SM10xArch::SM107, MmaKind::MXFP8FP4));
+    DG_HOST_ASSERT(is_block_m_256_legal(SM10xArch::SM107, MmaKind::MXFP4));
+    DG_HOST_ASSERT(is_block_m_256_legal(SM10xArch::SM107, MmaKind::NVFP4));
+    DG_HOST_ASSERT(not is_block_m_256_legal(SM10xArch::SM100, MmaKind::MXFP8FP4));
+    DG_HOST_ASSERT(not is_block_m_256_legal(SM10xArch::SM103, MmaKind::MXFP8FP4));
+    DG_HOST_ASSERT(not is_block_m_256_legal(SM10xArch::SM100, MmaKind::MXFP4));
+    DG_HOST_ASSERT(not is_block_m_256_legal(SM10xArch::SM103, MmaKind::MXFP4));
+    DG_HOST_ASSERT(not is_block_m_256_legal(SM10xArch::SM100, MmaKind::NVFP4));
+    DG_HOST_ASSERT(not is_block_m_256_legal(SM10xArch::SM103, MmaKind::NVFP4));
 }
 
 static void check_arch_policies_and_fallbacks() {
@@ -254,6 +268,40 @@ static void check_arch_policies_and_fallbacks() {
         const auto c_batched = select_mega_moe_config(SM10xArch::SM100, p_batched, ov);
         DG_HOST_ASSERT(not c_batched.use_simt_pull);
         DG_HOST_ASSERT(c_batched.num_pull_tokens > 1 and c_batched.num_pull_tokens <= 32);
+    }
+    // SM107 BF16 keeps normal 228 KiB SMEM and uses 32-row store tiles at BM 192 (from #226).
+    // num_tokens=144 -> expected=144, covered=156 -> block_m=192.
+    {
+        const auto p = make_params(8, 64, 1024, 144, 8, 4096, 2048, MmaKind::BF16, false, 0,
+                                   false, true, false, false, false, true, 0, std::nullopt, SM10xArch::SM107);
+        MegaMoEEnvOverrides ov{};
+        ov.tiles_override = "";
+        const auto c_auto = select_mega_moe_config(SM10xArch::SM107, p, ov);
+        DG_HOST_ASSERT(c_auto.block_m == 192);
+        DG_HOST_ASSERT(c_auto.store_block_m_l1 == 32 and c_auto.store_block_m_l2 == 32);
+        DG_HOST_ASSERT(c_auto.smem_size <= SM100ArchSpec::smem_capacity);
+        // Even with a tile override, BF16 stays within normal SMEM on SM107.
+        ov.tiles_override = "2,192,32,128,2";
+        const auto c_ov = select_mega_moe_config(SM10xArch::SM107, p, ov);
+        DG_HOST_ASSERT(c_ov.smem_size <= SM100ArchSpec::smem_capacity);
+    }
+    // Explicit BM256 overrides permitted by hardware TMEM legality when ring_tokens % 256 == 0.
+    {
+        const int ring_256 = math::align(
+            layout::get_num_max_pool_tokens(8, 512, 8, 8), layout::kLCMCandidateBlockMWith256);
+        MegaMoEEnvOverrides ov{};
+        ov.tiles_override = "2,256,32,128,2";
+        for (const auto& arch : {SM10xArch::SM100, SM10xArch::SM103}) {
+            const auto p_bf16 = make_params(8, 64, 512, 256, 8, 4096, 2048, MmaKind::BF16, false, 0,
+                                            false, true, false, false, false, true, ring_256, std::nullopt, arch);
+            const auto c = select_mega_moe_config(arch, p_bf16, ov);
+            DG_HOST_ASSERT(c.block_m == 256 and is_mega_moe_config_legal(arch, p_bf16, c));
+        }
+        ov.tiles_override = "2,256,32,16,128,2";
+        const auto p_fp8_107 = make_params(8, 64, 512, 256, 8, 4096, 2048, MmaKind::MXFP8FP4, true, 32,
+                                           false, true, false, false, true, true, ring_256, std::nullopt, SM10xArch::SM107);
+        const auto c_fp8 = select_mega_moe_config(SM10xArch::SM107, p_fp8_107, ov);
+        DG_HOST_ASSERT(c_fp8.block_m == 256 and is_mega_moe_config_legal(SM10xArch::SM107, p_fp8_107, c_fp8));
     }
     // All 4 MMA kinds across all 3 archs pass `is_mega_moe_config_legal`.
     for (const auto& arch : {SM10xArch::SM100, SM10xArch::SM103, SM10xArch::SM107}) {
@@ -353,6 +401,24 @@ static void check_illegal_configs_rejected() {
         auto p_bad_inter = p_fp8;
         p_bad_inter.intermediate_hidden = 2176;
         expect_rejected(SM10xArch::SM107, p_bad_inter, "2,64,16,256,2");  // intermediate_hidden % block_k != 0
+        auto p_bad_hidden_sf = p_fp8;
+        p_bad_hidden_sf.gran_k = 128;
+        p_bad_hidden_sf.hidden = 4352;
+        expect_rejected(SM10xArch::SM107, p_bad_hidden_sf, "2,64,16,128,2");  // hidden % (4 * gran_k) != 0
+        expect_rejected(SM10xArch::SM107, p_fp8, "2,64,8,128,4");  // 512 epilogue threads exceeds register budget
+
+        const auto p_bf16 = make_params(8, 64, 128, 16, 4, 4096, 1536, MmaKind::BF16, false, 0,
+                                        false, true, false, false, false, true, 0, std::nullopt, SM10xArch::SM107);
+        expect_rejected(SM10xArch::SM107, p_bf16, "2,64,16,8,128,2");  // BF16 requires store_block_m_l1 == store_block_m_l2
+
+        const int ring_256 = math::align(
+            layout::get_num_max_pool_tokens(8, 512, 8, 8), layout::kLCMCandidateBlockMWith256);
+        const auto p_fp8_103 = make_params(8, 64, 512, 256, 8, 4096, 2048, MmaKind::MXFP8FP4, true, 32,
+                                           false, true, false, false, true, true, ring_256, std::nullopt, SM10xArch::SM103);
+        const auto p_nvfp4_100 = make_params(8, 64, 512, 256, 8, 4096, 2048, MmaKind::NVFP4, true, 16,
+                                             false, true, false, false, true, true, ring_256, std::nullopt, SM10xArch::SM100);
+        expect_rejected(SM10xArch::SM103, p_fp8_103, "2,256,32,16,128,2");    // scaled MMA BM256 > 512 TMEM cols
+        expect_rejected(SM10xArch::SM100, p_nvfp4_100, "2,256,32,16,128,2");  // scaled MMA BM256 > 512 TMEM cols
     }
 }
 

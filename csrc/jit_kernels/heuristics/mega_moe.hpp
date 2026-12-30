@@ -71,7 +71,7 @@ struct MegaMoEConfig {
     int num_bytes_per_pull;
     int num_pull_tokens;
 
-    // MMA mainloop and dispatch pull (`get_mega_moe_arch_policy`)
+    // MMA mainloop and dispatch pull (`select_mega_moe_arch_policy`)
     MegaMoEMainloop mainloop;
     bool use_simt_pull;
 
@@ -228,7 +228,8 @@ struct MegaMoEEnvOverrides {
 // Declarative legality (hardware, math, and workspace invariants)
 // -----------------------------------------------------------------------------
 
-// 256-row tiles need more than 512 tensor memory columns, i.e. SM107's exclusive allocation; NVFP4 only
+// Default-policy and workspace reachability for 256-row tiles (NVFP4 on SM107 only).
+// See `is_block_m_256_legal` for hard TMEM legality under explicit tile overrides.
 static bool can_use_block_m_256(const SM10xArch& arch, const MmaKind& mma_kind) {
     return mma_kind == MmaKind::NVFP4 and arch == SM10xArch::SM107;
 }
@@ -237,9 +238,18 @@ static bool can_use_block_m_256(const MmaKind& mma_kind) {
     return mma_kind == MmaKind::NVFP4 and can_use_block_m_256(get_sm10x_arch(), mma_kind);
 }
 
-static int get_smem_capacity_for_mega_moe(const SM10xArch& arch, const int& block_m, const bool& use_simt_pull) {
+// Hard TMEM legality for 256-row tiles: BF16 uses 2*256 = 512 TMEM columns (fits all SM10x);
+// scaled MMA needs additional SF columns (> 512), which only SM107's 576-column exclusive TMEM allows.
+static bool is_block_m_256_legal(const SM10xArch& arch, const MmaKind& mma_kind) {
+    return not is_mma_with_sf(mma_kind) or arch == SM10xArch::SM107;
+}
+
+static int get_smem_capacity_for_mega_moe(
+    const SM10xArch& arch, const MmaKind& mma_kind, const int& block_m, const bool& use_simt_pull) {
 #if CUDA_VERSION >= 13040
-    if (arch == SM10xArch::SM107 and not use_simt_pull and block_m != 240)
+    // Oversized SMEM (328 KiB) shrinks SM107 L1 cache to 8 KiB, hurting BF16's dispatch/combine
+    // and local spill traffic while normal SMEM (228 KiB) already fits 6-10 pipeline stages.
+    if (arch == SM10xArch::SM107 and not use_simt_pull and mma_kind != MmaKind::BF16 and block_m != 240)
         return SM107ArchSpec::oversized_smem_capacity;
 #endif
     return SM100ArchSpec::smem_capacity;
@@ -255,7 +265,9 @@ static bool is_packed_k64_block_k_256_legal(const MegaMoEConfigParams& cfg, cons
 }
 
 static bool is_store_block_m_legal(const int& block_m, const int& store_block_m, const int& num_epilogue_threads) {
-    if (num_epilogue_threads <= 0 or num_epilogue_threads % 128 != 0 or store_block_m <= 0)
+    // Both MegaMoE kernels enforce a 64,512-register budget that fits 1 or 2 epilogue warpgroups
+    // (128 or 256 threads) and is always exceeded at 3+ warpgroups.
+    if ((num_epilogue_threads != 128 and num_epilogue_threads != 256) or store_block_m <= 0)
         return false;
     const int num_epilogue_warpgroups = num_epilogue_threads / 128;
     if (block_m % num_epilogue_warpgroups != 0)
@@ -273,7 +285,7 @@ struct MegaMoELegality {
     bool can_use_extended_sentinel;
     int max_sentinel_tokens;
     bool ring_covers_full_pool;
-    bool can_use_block_m_256;
+    bool is_block_m_256_legal;
 
     // Rank-local hardware and shape legality.
     int num_token_bytes;
@@ -316,7 +328,7 @@ static MegaMoELegality get_mega_moe_legality(const SM10xArch& arch, const MegaMo
         .can_use_extended_sentinel = can_use_extended_sentinel,
         .max_sentinel_tokens = max_sentinel_tokens,
         .ring_covers_full_pool = ring_covers_full_pool,
-        .can_use_block_m_256 = can_use_block_m_256(arch, cfg.mma_kind),
+        .is_block_m_256_legal = is_block_m_256_legal(arch, cfg.mma_kind),
         .num_token_bytes = num_token_bytes,
         .num_bytes_per_pull = num_bytes_per_pull,
         .can_use_simt_pull = is_mma_with_sf(cfg.mma_kind) and num_token_bytes % 512 == 0,
@@ -349,22 +361,27 @@ static bool is_mega_moe_config_legal(
     const bool valid_sf_layout = not is_mma_with_sf(cfg.mma_kind)
         ? (config.sf_block_m == 0 and config.sf_block_n == 0 and config.num_sf_ring_tokens == 0)
         : (cfg.gran_k > 0 and config.block_k > 0 and
+           cfg.hidden % (cfg.gran_k * 4) == 0 and
            (cfg.gran_k * 4 % config.block_k == 0 or config.block_k % (cfg.gran_k * 4) == 0) and
            (cfg.gran_k == get_sf_gran_k(cfg.mma_kind) or config.block_k == 128) and
            config.sf_block_m == math::constexpr_align(config.block_m, 128) and
            config.sf_block_n == config.block_n and
            config.num_sf_ring_tokens >= layout::get_num_sf_ring_tokens(config.num_ring_tokens, config.block_m));
     const int min_stages = config.mainloop == MegaMoEMainloop::SM103UltraK96 ? 3 : 2;
-    const int smem_capacity = get_smem_capacity_for_mega_moe(arch, config.block_m, config.use_simt_pull);
+    const int smem_capacity = get_smem_capacity_for_mega_moe(
+        arch, cfg.mma_kind, config.block_m, config.use_simt_pull);
     return valid_block_m and
            config.block_m % 16 == 0 and
            valid_block_k and
            config.num_ring_tokens % config.block_m == 0 and
            valid_sf_layout and
-           (config.block_m != 256 or legal.can_use_block_m_256) and
+           (config.block_m != 256 or legal.is_block_m_256_legal) and
            config.block_n == 128 and
            config.load_block_m == config.block_m / 2 and
            config.load_block_n == config.block_n and
+           config.num_dispatch_threads == 128 and
+           config.num_non_epilogue_threads == 128 and
+           (cfg.mma_kind != MmaKind::BF16 or config.store_block_m_l1 == config.store_block_m_l2) and
            is_store_block_m_legal(config.block_m, config.store_block_m_l1, config.num_epilogue_threads) and
            is_store_block_m_legal(config.block_m, config.store_block_m_l2, config.num_epilogue_threads) and
            is_mega_moe_mainloop_valid(config.mainloop, arch, cfg.mma_kind, cfg.fp4_weights,
@@ -424,11 +441,14 @@ static MegaMoEArchPolicy select_mega_moe_arch_policy(
             // Packed FP4 weight stages fit the normal SMEM budget and take the SIMT pull. The TMA pull gets oversized SMEM,
             // which shrinks L1 to 8 KiB: too small for the SIMT pull's in-flight remote loads (5 KB per warp at hidden 5120)
             const bool use_simt_pull = simt_pull(uses_packed_fp4_weights(mainloop) or cfg.mma_kind != MmaKind::MXFP8FP4);
-            const int smem_capacity = get_smem_capacity_for_mega_moe(arch, tile.block_m, use_simt_pull);
-            // 32/16-row store tiles at BM 256 keep 5 stages (not with a `DG_MEGA_MOE_TILES` override)
+            const int smem_capacity = get_smem_capacity_for_mega_moe(arch, cfg.mma_kind, tile.block_m, use_simt_pull);
+            // 32/16-row store tiles at BM 256 keep 5 stages, and 32-row store tiles at BF16 BM 192 recover a 7th stage
+            // inside the normal 228 KiB SMEM budget for wide hidden dims (not with a `DG_MEGA_MOE_TILES` override).
             const bool bm256_stores = tile.block_m == 256 and not tile.has_tile_override;
-            return {mainloop, bm256_stores ? 32 : tile.store_block_m_l1, bm256_stores ? 16 : tile.store_block_m_l2,
-                    use_simt_pull, smem_capacity};
+            const bool bf16_bm192_stores = cfg.mma_kind == MmaKind::BF16 and tile.block_m == 192 and not tile.has_tile_override;
+            const int eff_store_l1 = bm256_stores ? 32 : bf16_bm192_stores ? 32 : tile.store_block_m_l1;
+            const int eff_store_l2 = bm256_stores ? 16 : bf16_bm192_stores ? 32 : tile.store_block_m_l2;
+            return {mainloop, eff_store_l1, eff_store_l2, use_simt_pull, smem_capacity};
         }
         case SM10xArch::SM103: {
             const bool use_k96 = use(MegaMoEMainloop::SM103UltraK96, [&] { return env.get_enable_sm103_k96(); });
@@ -467,12 +487,6 @@ static MegaMoEArchPolicy select_mega_moe_arch_policy(
                     simt_pull(false), SM100ArchSpec::smem_capacity};
     }
     DG_HOST_UNREACHABLE("Unknown SM10x arch");
-}
-
-static MegaMoEArchPolicy get_mega_moe_arch_policy(
-    const SM10xArch& arch, const MegaMoEConfigParams& cfg, const MegaMoETileParams& tile) {
-    return select_mega_moe_arch_policy(
-        arch, cfg, tile, get_mega_moe_legality(arch, cfg), MegaMoEEnvOverrides::from_env());
 }
 
 static std::optional<int> get_smem_mode_for_mega_moe(const int& smem_size) {
@@ -695,7 +709,7 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
     return select_mega_moe_block_config(
         std::nullopt, num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_tokens,
         mma_kind, global_num_tokens, allow_large_block_m, allow_small_decode_block_m,
-        deep_jit::get_env<std::string>("DG_MEGA_MOE_TILES"));
+        MegaMoEEnvOverrides::from_env().get_tiles_override());
 }
 
 static std::pair<int, int> get_pipeline_config_for_mega_moe(
