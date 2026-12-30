@@ -401,7 +401,9 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      broadcast_y: bool = False,
                      rms_weights: Optional[torch.Tensor] = None,
                      rms_eps: Optional[float] = None,
-                     combine_epilogue: Optional[MegaMoECombineEpilogue] = None):
+                     combine_epilogue: Optional[MegaMoECombineEpilogue] = None,
+                     *, use_fp32_activation_input: bool = False,
+                     apply_router_weight_after_fc2: bool = False):
     """Launch MegaMoE with the buffer's activation and activation-specific math by default.
 
     Set DG_MEGA_MOE_IN_KERNEL_COMBINE=1 on every rank to opt into BF16 atomic accumulation
@@ -412,6 +414,12 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     2D FP32 post-norm gains fuse before transport, with RMS computed from pre-gain values.
     Nonzero products must be normal finite FP32/BF16; FP8 tile scales and reciprocals must also be normal finite,
     and dequantized normalized results BF16-finite after rounding. Zero tiles are valid; ranges are caller-checked.
+
+    For NVFP4 SiTU only, `use_fp32_activation_input` skips rounding the gate/up inputs to BF16.
+    `apply_router_weight_after_fc2` moves router weighting from before FC2 into the combine and
+    requires BF16 transport, no shared experts and no post-expert normalization. It selects
+    the FP32 combine even when DG_MEGA_MOE_IN_KERNEL_COMBINE=1. Both options
+    default to False, preserving BF16 activation inputs and pre-FC2 weighting for plain routed experts.
     """
     buffer_activation = sym_buffer.activation
     if activation is None:
@@ -421,6 +429,11 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                                             'relu2' in (activation, buffer_activation)):
         raise ValueError(f'MegaMoE activation {activation!r} '
                          f'does not match buffer activation {buffer_activation!r}')
+    if use_fp32_activation_input or apply_router_weight_after_fc2:
+        if activation != 'situ' or sym_buffer.mma_type != 'nvfp4xnvfp4':
+            raise ValueError('Activation precision and router weight overrides require NVFP4 SiTU')
+        if apply_router_weight_after_fc2 and (post_expert_norm or shared_l1_weights is not None or shared_l2_weights is not None):
+            raise ValueError('Explicit post-FC2 routing requires routed experts without post-expert normalization')
     use_powlu = activation == 'powlu_3p5'
     if fast_math is None:
         fast_math = not use_powlu
@@ -509,7 +522,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         post_expert_norm_eps, post_expert_norm_weight_first,
         weight_layout, global_num_tokens, broadcast_y,
         rms_weights, rms_eps, rms_weight_offset,
-        residual, extra_residual, residual_out, y_sf
+        residual, extra_residual, residual_out, y_sf,
+        use_fp32_activation_input, apply_router_weight_after_fc2
     )
 
 def nvfp4_mega_moe(y: torch.Tensor,
@@ -534,7 +548,13 @@ def nvfp4_mega_moe(y: torch.Tensor,
                    post_expert_norm_weight_first: bool = False,
                    rms_weights: Optional[torch.Tensor] = None,
                    rms_eps: Optional[float] = None,
-                   combine_epilogue: Optional[MegaMoECombineEpilogue] = None):
+                   combine_epilogue: Optional[MegaMoECombineEpilogue] = None,
+                   *, use_fp32_activation_input: bool = False,
+                   apply_router_weight_after_fc2: bool = False):
+    """Launch NVFP4 MegaMoE; both numerical overrides are SiTU only.
+
+    By default, gate/up round to BF16 and plain routed experts are weighted before FC2.
+    """
     fp8_fp4_mega_moe(
         y, l1_weights, l2_weights, sym_buffer,
         shared_l1_weights, shared_l2_weights,
@@ -549,7 +569,9 @@ def nvfp4_mega_moe(y: torch.Tensor,
         post_expert_norm_weight_first=post_expert_norm_weight_first,
         weight_layout=weight_layout, global_num_tokens=global_num_tokens,
         rms_weights=rms_weights, rms_eps=rms_eps,
-        combine_epilogue=combine_epilogue
+        combine_epilogue=combine_epilogue,
+        use_fp32_activation_input=use_fp32_activation_input,
+        apply_router_weight_after_fc2=apply_router_weight_after_fc2
     )
 
 

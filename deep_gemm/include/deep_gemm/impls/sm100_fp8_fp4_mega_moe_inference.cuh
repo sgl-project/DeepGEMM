@@ -260,6 +260,8 @@ template <
     // Support atomic replies independently of this rank's receive protocol.
     bool kAllowAtomicPeers = false,
     bool kUseInKernelCombine = false,
+    bool kUseFP32ActivationInput = false,
+    bool kApplyRouterWeightAfterFC2 = false,
     // 2-parity workspace metadata eliminates the trailing cross-rank nvlink_barrier
     bool kDropTrailingBarrier = (kNumRanks > 1) and (not kBroadcastY),
     bool kHasShared = (kNumSharedExperts > 0),
@@ -317,6 +319,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr bool kUseConcatWeights = kWeightLayout == MegaMoEWeightLayout::GateUpConcat;
     constexpr bool kUseSitu = kActivation == MegaMoEActivation::SiTU;
     constexpr bool kUsePowLU = kActivation == MegaMoEActivation::PowLU3p5;
+    constexpr bool kWeightInCombine = kUsePowLU or kApplyRouterWeightAfterFC2;
     constexpr bool kUseReLU2 = kActivation == MegaMoEActivation::ReLU2;
     constexpr float kSwiGLUAlpha = kActivation == MegaMoEActivation::SwiGLUOAI ? 1.702f : 0.0f;
     constexpr uint32_t L1_OUT_BLOCK_N = kIsGated ? (BLOCK_N / 2) : BLOCK_N;
@@ -332,6 +335,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     DG_STATIC_ASSERT(kNumNonEpilogueThreads == 128, "Invalid number of MMA non-epilogue threads");
     DG_STATIC_ASSERT(kNumEpilogueThreads % 128 == 0, "Invalid number of MMA epilogue and combine threads");
     DG_STATIC_ASSERT(kNumExperts % kNumRanks == 0, "Invalid number of experts or ranks");
+    DG_STATIC_ASSERT(not (kUseFP32ActivationInput or kApplyRouterWeightAfterFC2) or
+                     (kUseSitu and kMmaKind == MmaKind::NVFP4),
+                     "Activation precision and router weight overrides require NVFP4 SiTU");
+    DG_STATIC_ASSERT(not kApplyRouterWeightAfterFC2 or
+                     (not kUseFp8Combine and not kWithPostExpertNorm and not kHasShared and not kAllowAtomicPeers),
+                     "Explicit post-FC2 routing requires BF16 transport and FP32 combine without post-expert norm or shared experts");
     DG_STATIC_ASSERT(not kWithPostExpertNorm or kNumSharedExperts == 0,
                      "Post-expert norm does not support shared experts");
     DG_STATIC_ASSERT(kWithPostExpertNorm or not kPostNormHasWeight,
@@ -401,7 +410,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t kNumHiddenTokenBytes = kHidden * (kIsFP4Acts ? 4u : 8u) / 8u;
     constexpr uint32_t kSFChunkK = kGranK * 4u;
     constexpr bool kEligibleForSentinel =
-        not kHasShared and not kUsePowLU and not kBroadcastY and
+        not kHasShared and not kWeightInCombine and not kBroadcastY and
         not kWithPostExpertNorm and not kUseFp8Combine and not kIsOutputFP32 and
         not kIsOutputMXFP8 and not kWithResidual and not kWithRMSNorm and not kAllowAtomicPeers;
     constexpr bool kCanUseSentinel = kEligibleForSentinel and
@@ -1474,7 +1483,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             __syncwarp();
 
             // Issue every remote load (weight, x_scale, SF) before any local store
-            const float weight = (not kUsePowLU and is_active) ? *sym_buffer.map(
+            const float weight = (not kWeightInCombine and is_active) ? *sym_buffer.map(
                 buffer.input_topk_weights_buffer.get_base_ptr<float>() + stored_src_token_topk_idx, stored_rank_idx) : 0.0f;
             float x_scale = 0.0f;
             if constexpr (kUseXScales) {
@@ -1509,7 +1518,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             }
             if (is_active) {
                 const uint32_t ring_token_idx = get_ring_token_idx(stored_pool_token_idx);
-                if constexpr (not kUsePowLU)
+                if constexpr (not kWeightInCombine)
                     *buffer.l1_topk_weights_buffer.get_data_buffer(ring_token_idx).template get_base_ptr<float>() = weight;
                 if constexpr (kUseXScales)
                     *buffer.l1_x_scales_buffer.get_data_buffer(ring_token_idx).template get_base_ptr<float>() = x_scale;
@@ -1859,7 +1868,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 }
                 float weight = 0.0f;
                 if (pull_part == 0) {
-                    if constexpr (not kUsePowLU)
+                    if constexpr (not kWeightInCombine)
                         weight = *sym_buffer.map(buffer.input_topk_weights_buffer.get_base_ptr<float>() + src_token_topk_idx,
                                                  current_rank_in_expert_idx);
                     if constexpr (kUseXScales)
@@ -1927,7 +1936,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 // part independently, including the padding credit on the last row.
                 if (cute::elect_one_sync()) {
                     if (pull_part == 0) {
-                        if constexpr (not kUsePowLU)
+                        if constexpr (not kWeightInCombine)
                             *buffer.l1_topk_weights_buffer.get_data_buffer(get_ring_token_idx(pool_token_idx)).template get_base_ptr<float>() = weight;
                         if constexpr (kUseXScales) {
                             *buffer.l1_x_scales_buffer.get_data_buffer(get_ring_token_idx(pool_token_idx)).template get_base_ptr<float>() = pulled_x_scale;
@@ -1977,7 +1986,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             __syncwarp();
 
             // Load weight and x_scale before the SF copy to overlap the remote reads.
-            const auto weight = kUsePowLU ? 0.0f : *sym_buffer.map(
+            const auto weight = kWeightInCombine ? 0.0f : *sym_buffer.map(
                 buffer.input_topk_weights_buffer.get_base_ptr<float>() + src_token_topk_idx,
                 current_rank_in_expert_idx);
             if constexpr (kUseXScales) {
@@ -2014,7 +2023,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
             // Store weights and metadata
             if (cute::elect_one_sync()) {
-                if constexpr (not kUsePowLU)
+                if constexpr (not kWeightInCombine)
                     *buffer.l1_topk_weights_buffer.get_data_buffer(get_ring_token_idx(pool_token_idx)).template get_base_ptr<float>() = weight;
 
                 if constexpr (kUseXScales) {
@@ -3155,7 +3164,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     prefetched_weights[w] = 1.0f, prefetched_x_scales[w] = 1.0f;
                     if (w * 32 + lane_idx < num_valid_wg_rows) {
                         const uint32_t row = epilogue_wg_idx * WG_BLOCK_M + w * 32 + lane_idx;
-                        if (not kWithPostExpertNorm and not task_info.is_shared())
+                        if (not kWeightInCombine and not kWithPostExpertNorm and not task_info.is_shared())
                             prefetched_weights[w] = *buffer.l1_topk_weights_buffer.get_data_buffer(ring_m_idx + row)
                                 .template get_base_ptr<float>();
                         if constexpr (kUseXScales) {
@@ -3186,7 +3195,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         // Load weights from global into register cache per 32 tokens
                         // NOTES: the post-expert norm applies the top-k weight in the combine
                         DG_STATIC_ASSERT(32 % ATOM_M == 0, "Invalid block size");
-                        if (not kUsePowLU and not kWithPostExpertNorm and not task_info.is_shared() and
+                        if (not kWeightInCombine and not kWithPostExpertNorm and not task_info.is_shared() and
                             (j * ATOM_M) % 32 == 0 and
                             (WG_BLOCK_M % 32 == 0 or j * ATOM_M + lane_idx < WG_BLOCK_M)) {
                             stored_cached_weight = prefetched_weights[(j * ATOM_M) / 32];
@@ -3212,7 +3221,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
                         // Load weights from register cache
                         float2 weights = {1.0f, 1.0f};
-                        if constexpr (not kUsePowLU and not kWithPostExpertNorm) {
+                        if constexpr (not kWeightInCombine and not kWithPostExpertNorm) {
                             weights = {
                                 ptx::exchange(stored_cached_weight, (j * ATOM_M) % 32 + (lane_idx % 4) * 2 + 0),
                                 ptx::exchange(stored_cached_weight, (j * ATOM_M) % 32 + (lane_idx % 4) * 2 + 1)
@@ -3263,8 +3272,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 }
 
                                 constexpr bool kIsOAISwiGLU = kSwiGLUAlpha != 0.0f;
-                                auto gate = ptx::cvt_bf16x2_to_fp32x2(bf16_gate);
-                                auto up = ptx::cvt_bf16x2_to_fp32x2(bf16_up);
+                                auto gate = kUseFP32ActivationInput ? fp32_values[k * 2 + kGateSlot] : ptx::cvt_bf16x2_to_fp32x2(bf16_gate);
+                                auto up = kUseFP32ActivationInput ? fp32_values[k * 2 + kUpSlot] : ptx::cvt_bf16x2_to_fp32x2(bf16_up);
                                 if constexpr (kUseSitu) {
                                     // Tanh-bounded gate and soft-clipped up branch.
                                     gate = sm100_fp8_fp4_mega_moe_situ_gate<kFastMath, kSituBeta, kSituLinearBeta>(gate);
@@ -3979,7 +3988,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             const uint64_t peer_rank_bit = (kNumRanks <= 64 and is_routed) ? (1ull << peer_rank) : 0ull;
             const auto peer_ready_ptr = workspace.get_combine_ready_count_ptr(peer_rank);
             float route_weight = 0.0f;
-            if constexpr (kUsePowLU) {
+            if constexpr (kWeightInCombine) {
                 if (is_routed)
                     route_weight = buffer.input_topk_weights_buffer.get_base_ptr<float>()[
                         token_idx * kNumTopk + lane_idx];
@@ -4184,7 +4193,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     combine_load_barriers[load_stage_idx]->wait(combine_phase);
 
                     float slot_scale = 1.0f;
-                    if constexpr (kUsePowLU)
+                    if constexpr (kWeightInCombine)
                         slot_scale = __shfl_sync(0xffffffff, route_weight, static_cast<uint32_t>(active_slot));
                     else if constexpr (kWithPostExpertNorm)
                         slot_scale = __shfl_sync(0xffffffff, slot_norm_scale,
@@ -4261,7 +4270,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 auto& acc = reduced[j * kNumElemsPerUint4 + l];
                                 if constexpr (kUsePowLU) {
                                     acc = __fadd2_rn(acc, __fmul2_rn(__bfloat1622float2(bf16_values[l]), {slot_scale, slot_scale}));
-                                } else if constexpr (kWithPostExpertNorm) {
+                                } else if constexpr (kWithPostExpertNorm or kApplyRouterWeightAfterFC2) {
                                     const uint32_t word = reinterpret_cast<const uint32_t*>(&uint4_values)[l];
                                     const float2 pair = make_float2(__uint_as_float(word << 16), __uint_as_float(word & 0xffff0000u));
                                     acc = __ffma2_rn(pair, make_float2(slot_scale, slot_scale), acc);

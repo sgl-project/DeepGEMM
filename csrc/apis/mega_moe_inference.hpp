@@ -272,7 +272,9 @@ static void fp8_fp4_mega_moe(
     const std::optional<torch::Tensor>& residual = std::nullopt,
     const std::optional<torch::Tensor>& extra_residual = std::nullopt,
     const std::optional<torch::Tensor>& residual_out = std::nullopt,
-    const std::optional<torch::Tensor>& y_sf = std::nullopt
+    const std::optional<torch::Tensor>& y_sf = std::nullopt,
+    const bool& use_fp32_activation_input = false,
+    const bool& apply_router_weight_after_fc2 = false
 ) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     // `y` is BF16, FP32, or FP8 E4M3 (MXFP8 with `y_sf`); RMSNorm weights match `y` (BF16 for FP8 `y`)
@@ -525,6 +527,10 @@ static void fp8_fp4_mega_moe(
                 shared_l1_acts, shared_l1_acts_sf, shared_l2_acts, shared_l2_acts_sf,
                 l1_acts, l1_acts_sf, l2_acts, l2_acts_sf, x_scales] = slice(sym_buffer);
     const bool use_fp8_combine = deep_jit::get_env<int>("DG_USE_FP8_COMBINE") != 0;
+    DG_HOST_ASSERT(not (use_fp32_activation_input or apply_router_weight_after_fc2) or
+                   (mma_kind == MmaKind::NVFP4 and activation_kind == MegaMoEActivation::SiTU));
+    DG_HOST_ASSERT(not apply_router_weight_after_fc2 or
+                   (not use_fp8_combine and not post_expert_norm and num_shared_experts == 0));
     DG_HOST_ASSERT(not use_fp8_combine or (not residual.has_value() and not is_y_mxfp8));
 
     // Dispatch into different architectures
@@ -573,7 +579,8 @@ static void fp8_fp4_mega_moe(
                                    .y_sf = y_sf.has_value() ? y_sf->data_ptr<int32_t>() : nullptr,
                                    .y_sf_stride_i32 = static_cast<uint32_t>(y_sf_stride_i32),
                                    .y_sf_swizzled = y_sf_swizzled,
-                               });
+                               },
+                               use_fp32_activation_input, apply_router_weight_after_fc2);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
