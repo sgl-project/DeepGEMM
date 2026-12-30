@@ -245,6 +245,7 @@ MEGA_MOE_BLACKWELL=(
   test_mega_moe.py
   test_mega_moe_sgl.py
   test_mega_moe_situ.py
+  test_mega_moe_nvfp4_numerics.py
   test_mega_moe_situ_equal_transform.py
   test_mega_moe_l1_fp4_accuracy.py
   test_mega_moe_l1_sentinel.py
@@ -298,6 +299,9 @@ elif [ "${ARCH_MAJOR}" -ge 10 ]; then
     run_test test_mega_moe_sgl.py --num-processes "${NPROC}"
   fi
   [ -f "${TESTS_DIR}/test_mega_moe_situ.py" ] && run_test test_mega_moe_situ.py --num-processes 1
+  if [ -f "${TESTS_DIR}/test_mega_moe_nvfp4_numerics.py" ]; then
+    DG_USE_FP8_COMBINE=0 run_test test_mega_moe_nvfp4_numerics.py
+  fi
   # Temporarily skip the CPU-only SiTU identity check while its FP32 numerical
   # discrepancy on CI is investigated. The test remains runnable directly.
   [ -f "${TESTS_DIR}/test_mega_moe_situ_equal_transform.py" ] && skip_test test_mega_moe_situ_equal_transform.py \
