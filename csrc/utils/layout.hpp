@@ -140,6 +140,14 @@ static torch::Tensor check_sf_layout(const torch::Tensor& sf,
     return sf;
 }
 
+// TMA uses dense slices and a separate domain stride, which may include padding.
+static bool is_domain_major(const torch::Tensor& t) {
+    const auto num_domains = LocalityDomainAllocator::get_num_locality_domains();
+    return t.dim() >= 2 and t.size(0) == num_domains and t.numel() > 0 and
+           t.strides().slice(1) == c10::IntArrayRef(c10::contiguous_strides(t.sizes().slice(1))) and
+           t.stride(0) >= t.numel() / num_domains and t.stride(0) * t.element_size() % 16 == 0;
+}
+
 static bool is_localized(const torch::Tensor& t) {
     const auto& allocator = locality_domain_allocator;
     const auto num_domains = LocalityDomainAllocator::get_num_locality_domains();
@@ -148,25 +156,29 @@ static bool is_localized(const torch::Tensor& t) {
     bool localized = t.size(0) == num_domains and t.strides().slice(1) == c10::IntArrayRef(c10::contiguous_strides(slice_sizes));
     for (int d = 0; localized and d < num_domains; ++ d)
         localized = allocator.get_locality_domain(static_cast<const char*>(t.data_ptr()) + d * t.stride(0) * t.element_size(), num_slice_bytes) == d;
-    DG_HOST_ASSERT(localized or t.is_contiguous());
+    DG_HOST_ASSERT(localized or t.is_contiguous() or is_domain_major(t));
     return localized;
 }
 
-// Accepts localized or unlocalized weights; returns the logical `(N, K)`
+// Returns the logical `(N, K)` for plain or domain-major weights.
 static std::tuple<int, int> check_weights_layout_2d(const torch::Tensor& t) {
-    if (is_localized(t)) {
+    if (t.dim() == 3) {
+        DG_HOST_ASSERT(is_domain_major(t));
         const auto [num_domains, n_per_domain, k] = get_logical_shape<3>(t);
         return std::make_tuple(num_domains * n_per_domain, k);
     }
+    DG_HOST_ASSERT(t.is_contiguous());
     return get_logical_shape<2>(t);
 }
 
-// Accepts localized or unlocalized weights; returns the logical `(B, N, K)`
+// Returns the logical `(B, N, K)` for plain or domain-major weights.
 static std::tuple<int, int, int> check_weights_layout_3d(const torch::Tensor& t) {
-    if (is_localized(t)) {
+    if (t.dim() == 4) {
+        DG_HOST_ASSERT(is_domain_major(t));
         const auto [num_domains, num_batches, n_per_domain, k] = get_logical_shape<4>(t);
         return std::make_tuple(num_batches, num_domains * n_per_domain, k);
     }
+    DG_HOST_ASSERT(t.is_contiguous());
     return get_logical_shape<3>(t);
 }
 
