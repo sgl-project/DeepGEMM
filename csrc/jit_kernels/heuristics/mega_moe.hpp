@@ -87,6 +87,9 @@ struct MegaMoEConfig {
     bool allow_atomic_peers;
     bool use_in_kernel_combine;
 
+    // Shared-expert L2 tasks scheduled after the routed tasks on small decode tiles
+    bool shared_l2_last;
+
     friend std::ostream& operator << (std::ostream& os, const MegaMoEConfig& config) {
         os << "MegaMoEConfig("
            << "block_m=" << config.block_m << ", block_n=" << config.block_n << ", block_k=" << config.block_k
@@ -108,7 +111,8 @@ struct MegaMoEConfig {
            << ", use_async_l2_release=" << config.use_async_l2_release
            << ", dispatch_mode=" << to_dispatch_mode_name(config.dispatch_mode)
            << ", allow_atomic_peers=" << config.allow_atomic_peers
-           << ", use_in_kernel_combine=" << config.use_in_kernel_combine << ")";
+           << ", use_in_kernel_combine=" << config.use_in_kernel_combine
+           << ", shared_l2_last=" << config.shared_l2_last << ")";
         return os;
     }
 };
@@ -677,6 +681,12 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         (num_tokens * num_topk <= num_dispatch_threads) ? MegaMoEDispatchMode::SingleRound :
                                                           MegaMoEDispatchMode::MultiRound;
 
+    // Shared-expert L2 tasks after the routed tasks: borrows the idle cluster pairs during the final routed L1 -> L2
+    // drain window on 16-row decode tiles.
+    const bool shared_l2_last =
+        has_shared and mma_kind == MmaKind::MXFP8FP4 and fp4_weights and sm10x_arch == SM10xArch::SM103 and
+        not use_fp8_combine and block_m <= 16 and num_tokens <= 16;
+
     const auto config = MegaMoEConfig {
         block_m, block_n, block_k,
         load_block_m, load_block_n, store_block_m_l1, store_block_m_l2,
@@ -687,16 +697,18 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads,
         num_bytes_per_pull, num_pull_tokens,
         policy.mainloop, policy.use_simt_pull, use_l1_lead,
-        use_async_l2_release, dispatch_mode, allow_atomic_peers, use_in_kernel_combine
+        use_async_l2_release, dispatch_mode, allow_atomic_peers, use_in_kernel_combine,
+        shared_l2_last
     };
 
     // Print configs for the first time
     if (deep_jit::get_env<int>("DG_PRINT_CONFIGS")) {
         const auto key = std::format(
-            "MegaMoEConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, global_num_tokens={}, num_topk={}, mma_kind={}, fp4_weights={}, gran_k={}, is_gated={}, use_fp8_combine={}, mainloop={}, use_simt_pull={})",
+            "MegaMoEConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, global_num_tokens={}, num_topk={}, mma_kind={}, fp4_weights={}, gran_k={}, is_gated={}, use_fp8_combine={}, has_shared={}, num_sms={}, allow_in_kernel_combine={}, with_post_expert_norm={}, shared_l2_last={}, block_m={}, mainloop={}, use_simt_pull={})",
             num_ranks, num_experts, hidden, intermediate_hidden, num_max_tokens_per_rank, num_tokens,
             global_num_tokens.value_or(-1), num_topk, static_cast<int>(mma_kind), fp4_weights, gran_k,
-            is_gated, use_fp8_combine,
+            is_gated, use_fp8_combine, has_shared, get_num_sms_for_mega_moe(),
+            allow_in_kernel_combine, with_post_expert_norm, config.shared_l2_last, config.block_m,
             to_mainloop_name(config.mainloop), config.use_simt_pull);
         static std::unordered_set<std::string> printed;
         if (printed.count(key) == 0) {

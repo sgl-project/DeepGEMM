@@ -229,6 +229,8 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           bool kUseLowLatencyPath = false,
           // BF16 contributes once per SM. FP8 dispatch aggregates on the sender.
           uint32_t kArrivalsPerRank = kNumSMs,
+          // Schedule the shared-expert L2 tasks after the routed tasks whatever the tile
+          bool kSharedL2Last = false,
           uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExpertsPerRank, 32u),
           uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N,
           uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N,
@@ -943,7 +945,9 @@ struct MegaMoEScheduler {
         // With 192- and 240-row tiles they go at the tail, where they fill the CTA pairs that idle during the
         // last routed M blocks' L1 -> L2 chain instead of waiting for the shared L1 ahead of the routed L1 tasks.
         constexpr uint32_t kNumSharedL2Clusters = SHARED_L2_SHAPE_N / BLOCK_N / 2;
-        constexpr bool kIsSharedL2EarlyTile = BLOCK_M < 192;
+        // `kSharedL2Last` also moves them to the tail on small decode tiles: claimed early, a shared L2 wave holds
+        // back the routed L1 tasks behind it.
+        constexpr bool kIsSharedL2EarlyTile = BLOCK_M < 192 and not kSharedL2Last;
         const bool is_shared_l2_early = kIsSharedL2EarlyTile and
             math::ceil_div(num_tokens, BLOCK_M) * kNumSharedL2Clusters <= kNumSMs / 2;
         if constexpr (kHasShared) {

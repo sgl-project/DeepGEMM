@@ -260,6 +260,8 @@ template <
     // Support atomic replies independently of this rank's receive protocol.
     bool kAllowAtomicPeers = false,
     bool kUseInKernelCombine = false,
+    // Shared-expert L2 tasks after the routed tasks (`get_mega_moe_config`)
+    bool kSharedL2Last = false,
     // 2-parity workspace metadata eliminates the trailing cross-rank nvlink_barrier
     bool kDropTrailingBarrier = (kNumRanks > 1) and (not kBroadcastY),
     bool kHasShared = (kNumSharedExperts > 0),
@@ -971,7 +973,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         /*kEnableLPTSwizzle=*/not kUseLowLatencyPath and not kHasShared and not kUseL1Lead,
         /*kL1Lead=*/kUseL1Lead,
         /*kUseLowLatencyPath=*/kUseLowLatencyPath,
-        /*kArrivalsPerRank=*/1>(
+        /*kArrivalsPerRank=*/1,
+        /*kSharedL2Last=*/kSharedL2Last>(
             workspace,
             shared_storage.task_info_full_barriers,
             shared_storage.task_info_empty_barriers,
