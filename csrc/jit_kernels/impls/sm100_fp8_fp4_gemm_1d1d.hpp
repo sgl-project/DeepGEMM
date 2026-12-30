@@ -58,6 +58,7 @@ static void __instantiate_kernel() {{
         {}, {},
         {}, {},
         {}, {}, {},
+        {}, {},
         {}, {}
     >);
 }};
@@ -77,7 +78,8 @@ static void __instantiate_kernel() {{
         args.gemm_config.layout.swap_ab, args.gemm_desc.ensure_zero_padding,
         to_string(args.gemm_desc.gemm_type), args.gemm_desc.with_accumulation,
         a_dtype, b_dtype, to_string(args.gemm_desc.cd_dtype),
-        args.epilogue_class->get_epilogue_operator_type(), args.use_padded_sf_layout), args.epilogue_class->compiler_options());
+        args.epilogue_class->get_epilogue_operator_type(), args.use_padded_sf_layout,
+        args.gemm_config.layout.num_1d_blocks_per_group, args.gemm_config.layout.evict_first_d), args.epilogue_class->compiler_options());
 
         // Launch
         jit->launch(

@@ -20,6 +20,7 @@ namespace deep_gemm {
 class Runtime {
 public:
     int num_sms = 0, tc_util = 0;
+    int64_t l2_cache_size = 0;
 
     // cuBLASLt utils
     // cuBLAS will select worse heuristics when workspace > 16 MiB with shape, e.g. m=128, n=7168, k=16384
@@ -97,6 +98,18 @@ public:
 
     int get_tc_util() const {
         return tc_util == 0 ? 100 : tc_util;
+    }
+
+    int64_t get_l2_cache_size() {
+        if (l2_cache_size == 0) {
+            int device = 0, l2_bytes = 0;
+            if (cudaGetDevice(&device) == cudaSuccess and
+                cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, device) == cudaSuccess and
+                l2_bytes > 0) {
+                l2_cache_size = static_cast<int64_t>(l2_bytes);
+            }
+        }
+        return l2_cache_size;
     }
 
 };
