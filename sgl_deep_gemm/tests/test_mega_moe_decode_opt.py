@@ -24,11 +24,13 @@ class PrintedConfig:
     num_split_act_stages: int
     shared_sentinel: bool
     use_shared_sentinel: bool
+    early_dispatch: bool
 
 
 _CONFIG_LINE = re.compile(
     r'shared_l2_last=(true|false),.*?\): MegaMoEConfig\(block_m=(\d+),.*?store_block_m_l1=(\d+),'
-    r'.*?num_split_act_stages=(\d+), shared_sentinel=(\d), use_shared_sentinel=(\d),')
+    r'.*?num_split_act_stages=(\d+), shared_sentinel=(\d), use_shared_sentinel=(\d),'
+    r' early_dispatch=(\d),')
 _ROUTINGS = ('uniform', 'masked', 'local', 'hot')
 _BASELINE_TILE_OVERRIDES = {
     'DG_MEGA_MOE_TILES': '2,64,32,32,128,2',
@@ -81,7 +83,8 @@ def capture_configs(fn) -> Tuple[torch.Tensor, Set[PrintedConfig]]:
         configs = {
             PrintedConfig(shared_l2_last=(m.group(1) == 'true'), block_m=int(m.group(2)),
                           store_block_m_l1=int(m.group(3)), num_split_act_stages=int(m.group(4)),
-                          shared_sentinel=(m.group(5) == '1'), use_shared_sentinel=(m.group(6) == '1'))
+                          shared_sentinel=(m.group(5) == '1'), use_shared_sentinel=(m.group(6) == '1'),
+                          early_dispatch=(m.group(7) == '1'))
             for m in _CONFIG_LINE.finditer(f.read())
         }
     return result, configs
@@ -166,8 +169,9 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     saw_shared_l2_last = False
     saw_bm128_split_rings = False
     saw_shared_sentinel = False
-    for load in (1, 2, 7, 16, 17, 32, 64, 65, 105, 128, 157, 192, 209, 255, 256, 257, 384, 512,
-                 (16, 0), (8, 33), (105, 106), (256, 257), (1, 300), (300, 1), (512, 64), (0, 0)):
+    saw_early_dispatch = False
+    for load in (1, 2, 7, 16, 17, 20, 21, 22, 48, 64, 65, 96, 97, 105, 128, 157, 192, 209, 255, 256, 257, 384, 512,
+                 (16, 0), (20, 21), (21, 22), (96, 97), (105, 106), (256, 257), (1, 300), (300, 1), (512, 64), (0, 0)):
         max_batch = max(load if isinstance(load, tuple) else (load, ))
         ref_rows = max(300, max_batch)
         if ref_rows > num_max_tokens_per_rank:
@@ -192,6 +196,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                     assert cfg.block_m == queried_bm
                     if is_sm103:
                         assert cfg.shared_sentinel and cfg.use_shared_sentinel == (num_rows <= 256)
+                        assert cfg.early_dispatch == (num_rows <= 256)
                         expected_l2_last = (cfg.block_m <= 16 and num_rows <= 16) or (
                             cfg.use_shared_sentinel and cfg.block_m <= 64)
                         assert cfg.shared_l2_last == expected_l2_last
@@ -200,10 +205,11 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                     saw_shared_l2_last |= cfg.shared_l2_last
                     saw_bm128_split_rings |= (cfg.block_m == 128 and cfg.num_split_act_stages == 8)
                     saw_shared_sentinel |= cfg.use_shared_sentinel
+                    saw_early_dispatch |= cfg.early_dispatch
                 assert torch.equal(y_opt.view(torch.int16), y_ref.view(torch.int16))
                 assert torch.equal(opt_stats, ref_stats)
     if is_sm103:
-        assert saw_shared_l2_last and saw_shared_sentinel
+        assert saw_shared_l2_last and saw_shared_sentinel and saw_early_dispatch
         if num_local_experts <= 64:
             assert saw_bm128_split_rings
     dist.barrier()

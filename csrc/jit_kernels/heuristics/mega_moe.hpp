@@ -95,6 +95,8 @@ struct MegaMoEConfig {
     bool shared_sentinel;
     // This launch combines by sentinel rows next to shared experts (up to `kMaxSharedSentinelTokens` tokens)
     bool use_shared_sentinel;
+    // Publish decode routes before the 2-CTA cluster sync next to shared experts
+    bool early_dispatch;
 
     friend std::ostream& operator << (std::ostream& os, const MegaMoEConfig& config) {
         os << "MegaMoEConfig("
@@ -108,7 +110,8 @@ struct MegaMoEConfig {
            << ", swizzle_acts_mode=" << config.swizzle_acts_mode << ", swizzle_weights_mode=" << config.swizzle_weights_mode
            << ", num_stages=" << config.num_stages << ", num_split_act_stages=" << config.num_split_act_stages
            << ", shared_sentinel=" << config.shared_sentinel
-           << ", use_shared_sentinel=" << config.use_shared_sentinel << ", smem_size=" << config.smem_size
+           << ", use_shared_sentinel=" << config.use_shared_sentinel
+           << ", early_dispatch=" << config.early_dispatch << ", smem_size=" << config.smem_size
            << ", num_dispatch_threads=" << config.num_dispatch_threads
            << ", num_non_epilogue_threads=" << config.num_non_epilogue_threads
            << ", num_epilogue_threads=" << config.num_epilogue_threads
@@ -725,13 +728,6 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
     const bool use_async_l2_release = async_l2_release_env >= 0 ? async_l2_release_env != 0 :
         sentinel_decode or hidden < 2 * intermediate_hidden or (hidden == 2 * intermediate_hidden and sm10x_arch != SM10xArch::SM107);
 
-    const bool use_fast_dispatch =
-        sentinel_decode or
-        (num_ranks > 1 and num_tokens <= layout::kMaxFastDispatchTokens and not with_post_expert_norm);
-    const auto dispatch_mode = not use_fast_dispatch ? MegaMoEDispatchMode::General :
-        (num_tokens * num_topk <= num_dispatch_threads) ? MegaMoEDispatchMode::SingleRound :
-                                                          MegaMoEDispatchMode::MultiRound;
-
     // Sentinel combine next to shared experts (SM103 FP8 x FP4): their output takes one more sentinel row per token
     // across all four unused ring-signal tails (up to 256 tokens). Peers reply in the format a source advertises, so
     // `shared_sentinel` only depends on values that are equal on every rank.
@@ -743,6 +739,23 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         not use_fp8_combine and not with_post_expert_norm and
         max_shared_sentinel_tokens >= static_cast<uint32_t>(layout::kMaxFastDispatchTokens);
     const bool use_shared_sentinel = shared_sentinel and static_cast<uint32_t>(num_tokens) <= max_shared_sentinel_tokens;
+
+    // Early pre-`cluster_sync` count publishing next to shared experts.
+    // Capped at `256` tokens: above 256 tokens `SharedLinear1` already saturates HBM bandwidth at kernel entry.
+    const int num_sms = get_num_sms_for_mega_moe();
+    const bool early_dispatch_allowed =
+        has_shared and num_ranks > 1 and mma_kind == MmaKind::MXFP8FP4 and fp4_weights and
+        sm10x_arch == SM10xArch::SM103 and not use_fp8_combine and not with_post_expert_norm and num_sms > num_ranks;
+    const int max_early_dispatch_tokens =
+        shared_sentinel ? static_cast<int>(max_shared_sentinel_tokens) : layout::kMaxSharedSentinelTokens;
+    const bool early_dispatch = early_dispatch_allowed and num_tokens <= max_early_dispatch_tokens;
+
+    const bool use_fast_dispatch =
+        sentinel_decode or early_dispatch or
+        (num_ranks > 1 and num_tokens <= layout::kMaxFastDispatchTokens and not with_post_expert_norm);
+    const auto dispatch_mode = not use_fast_dispatch ? MegaMoEDispatchMode::General :
+        (num_tokens * num_topk <= num_dispatch_threads) ? MegaMoEDispatchMode::SingleRound :
+                                                          MegaMoEDispatchMode::MultiRound;
 
     // Shared-expert L2 tasks after the routed tasks: borrows the idle cluster pairs during the final routed L1 -> L2
     // drain window on 16-row tiles and on 64-row tiles with non-blocking sentinel combine.
@@ -761,18 +774,19 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         num_bytes_per_pull, num_pull_tokens,
         policy.mainloop, policy.use_simt_pull, use_l1_lead,
         use_async_l2_release, dispatch_mode, allow_atomic_peers, use_in_kernel_combine,
-        shared_l2_last, num_split_act_stages, shared_sentinel, use_shared_sentinel
+        shared_l2_last, num_split_act_stages, shared_sentinel, use_shared_sentinel,
+        early_dispatch
     };
 
     // Print configs for the first time
     if (deep_jit::get_env<int>("DG_PRINT_CONFIGS")) {
         const auto key = std::format(
-            "MegaMoEConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, global_num_tokens={}, num_topk={}, mma_kind={}, fp4_weights={}, gran_k={}, is_gated={}, use_fp8_combine={}, has_shared={}, num_sms={}, allow_in_kernel_combine={}, with_post_expert_norm={}, shared_l2_last={}, block_m={}, num_split_act_stages={}, shared_sentinel={}, use_shared_sentinel={}, mainloop={}, use_simt_pull={})",
+            "MegaMoEConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, global_num_tokens={}, num_topk={}, mma_kind={}, fp4_weights={}, gran_k={}, is_gated={}, use_fp8_combine={}, has_shared={}, num_sms={}, allow_in_kernel_combine={}, with_post_expert_norm={}, shared_l2_last={}, block_m={}, num_split_act_stages={}, shared_sentinel={}, use_shared_sentinel={}, early_dispatch={}, mainloop={}, use_simt_pull={})",
             num_ranks, num_experts, hidden, intermediate_hidden, num_max_tokens_per_rank, num_tokens,
             global_num_tokens.value_or(-1), num_topk, static_cast<int>(mma_kind), fp4_weights, gran_k,
             is_gated, use_fp8_combine, has_shared, get_num_sms_for_mega_moe(),
             allow_in_kernel_combine, with_post_expert_norm, config.shared_l2_last, config.block_m,
-            config.num_split_act_stages, config.shared_sentinel, config.use_shared_sentinel,
+            config.num_split_act_stages, config.shared_sentinel, config.use_shared_sentinel, config.early_dispatch,
             to_mainloop_name(config.mainloop), config.use_simt_pull);
         static std::unordered_set<std::string> printed;
         if (printed.count(key) == 0) {
