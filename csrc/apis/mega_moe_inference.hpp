@@ -26,9 +26,14 @@ static int get_block_m_for_mega_moe(
     const std::optional<int64_t>& global_num_tokens = std::nullopt) {
     DG_HOST_ASSERT(num_tokens >= 0);
     const auto mma_kind = parse_mma_kind(mma_type);
+    const bool fp4_weights = mma_type == "fp8xfp4";
+    const bool use_fp8_combine = is_mma_with_sf(mma_kind) and deep_jit::get_env<int>("DG_USE_FP8_COMBINE") != 0;
     const auto [cluster_size, block_m, store_block_m_l1, store_block_m_l2, block_k, num_epilogue_threads] =
         get_block_config_for_mega_moe(num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_tokens,
-                                      mma_kind, global_num_tokens);
+                                      mma_kind, global_num_tokens,
+                                      /*allow_large_block_m=*/false, /*allow_small_decode_block_m=*/false,
+                                      allow_wide_decode_block_m_for_mega_moe(
+                                          num_ranks, num_experts, mma_kind, fp4_weights, use_fp8_combine));
     return block_m;
 }
 
@@ -398,6 +403,8 @@ static void fp8_fp4_mega_moe(
     DG_HOST_ASSERT(weight_dtype == torch::kFloat8_e4m3fn or weight_dtype == kPackedFP4);
     DG_HOST_ASSERT(activation_kind != MegaMoEActivation::PowLU3p5 or weight_dtype == kPackedFP4);
     const bool is_fp8x8 = mma_kind == MmaKind::MXFP8FP4 and weight_dtype == torch::kFloat8_e4m3fn;
+    DG_HOST_ASSERT(not shared_l1_weights_tuple_opt.has_value() or mma_kind != MmaKind::MXFP8FP4 or
+                   (mma_type == "fp8xfp8") == is_fp8x8);
     DG_HOST_ASSERT(not (use_interleaved_weights or use_shuffled_weights) or mma_kind == MmaKind::NVFP4 or is_fp8x8);
     DG_HOST_ASSERT(not use_concat_weights or is_fp8x8);
     const bool use_atom_sf = use_interleaved_weights or (use_shuffled_weights and mma_kind != MmaKind::NVFP4);

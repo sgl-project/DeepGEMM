@@ -88,6 +88,15 @@ __forceinline__ __device__ float2 sm100_fp8_fp4_mega_moe_situ_up(float2 up) {
     }
 }
 
+// Barriers of the separate activation TMA ring; empty (no shared memory) when activations and weights share one ring
+template <uint32_t kNumActStages>
+struct ActRingBarriers {
+    cutlass::arch::ClusterTransactionBarrier full[kNumActStages];
+    cutlass::arch::ClusterTransactionBarrier empty[kNumActStages];
+};
+template <>
+struct ActRingBarriers<0> {};
+
 struct MegaMoEMainloopPlan {
     uint32_t max_tmem_cols;
     uint32_t k128_chunks_per_mma;
@@ -262,6 +271,8 @@ template <
     bool kUseInKernelCombine = false,
     // Shared-expert L2 tasks after the routed tasks (`get_mega_moe_config`)
     bool kSharedL2Last = false,
+    // Activation stages when the activations cycle through their own TMA ring (0 = one ring shared with the weights)
+    uint32_t kNumSplitActStages = 0,
     // 2-parity workspace metadata eliminates the trailing cross-rank nvlink_barrier
     bool kDropTrailingBarrier = (kNumRanks > 1) and (not kBroadcastY),
     bool kHasShared = (kNumSharedExperts > 0),
@@ -313,6 +324,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             const __grid_constant__ layout::MegaMoEPartialActMaps partial_act_maps,
                             const __grid_constant__ layout::MegaMoECombineEpilogueArgs combine_epilogue) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
+    constexpr bool kSplitRings = kNumSplitActStages != 0;
+    constexpr uint32_t kNumActStages = kSplitRings ? kNumSplitActStages : kNumStages;
+    DG_STATIC_ASSERT(not kSplitRings or kMainloop == MegaMoEMainloop::Default, "Split rings need the default mainloop");
     constexpr bool kUseShuffledWeights = kWeightLayout == MegaMoEWeightLayout::RowShuffled;
     constexpr bool kUseUpGateBlock16 = kWeightLayout == MegaMoEWeightLayout::UpGateBlock16;
     constexpr bool kUseInterleavedWeights = kWeightLayout == MegaMoEWeightLayout::GateUpInterleaved or kUseUpGateBlock16;
@@ -699,15 +713,17 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             alignas(kSharedMemoryAlignment) uint8_t l1[kNumEpilogueWarpgroups][kNumTMAStoreStages][STORE_BLOCK_M_L1 * L1_OUT_BLOCK_N_BYTES];
             alignas(kSharedMemoryAlignment) nv_bfloat16 l2[kNumEpilogueWarpgroups][STORE_BLOCK_M_L2 * BLOCK_N];
         } smem_d;
-        alignas(kSharedMemoryAlignment) a_dtype_t smem_a[kNumStages][LOAD_BLOCK_M * BLOCK_K_BYTES];
+        alignas(kSharedMemoryAlignment) a_dtype_t smem_a[kNumActStages][LOAD_BLOCK_M * BLOCK_K_BYTES];
         alignas(kSharedMemoryAlignment) b_dtype_t smem_b[kNumStages][LOAD_BLOCK_N * WEIGHT_BLOCK_K_BYTES];
-        uint32_t smem_sfa[kNumStages][SF_BLOCK_M * kNumSFWordsPerStage];
+        uint32_t smem_sfa[kNumActStages][SF_BLOCK_M * kNumSFWordsPerStage];
         uint32_t smem_sfb[kNumStages][SF_BLOCK_N * kNumSFWordsPerStage];
         float2 amax_reduction[kNumEpilogueWarps][AMAX_REDUCTION_WARP_BUFFER_SIZE];
         task_info_t task_infos[kNumScheduleStages];
         Barrier dispatch_barriers[kNumDispatchWarps];
         Barrier full_barriers[kNumStages];
         Barrier empty_barriers[kNumStages];
+        // Only with split rings; takes no shared memory otherwise
+        [[no_unique_address]] ActRingBarriers<kSplitRings ? kNumActStages : 0> act_ring;
         Barrier tmem_full_barriers[kNumEpilogueStages];
         Barrier tmem_empty_barriers[kNumEpilogueStages];
         Barrier combine_barriers[kNumEpilogueWarps * 2];
@@ -922,8 +938,15 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             #pragma unroll
             for (uint32_t i = 0; i < kNumStages; ++ i) {
                 // Arrive at 2 CTAs, A + B
-                shared_storage.full_barriers[i].init(2 * 2);
+                shared_storage.full_barriers[i].init(kSplitRings ? 2 : 2 * 2);
                 shared_storage.empty_barriers[i].init(1);
+            }
+            if constexpr (kSplitRings) {
+                #pragma unroll
+                for (uint32_t i = 0; i < kNumActStages; ++ i) {
+                    shared_storage.act_ring.full[i].init(2);
+                    shared_storage.act_ring.empty[i].init(1);
+                }
             }
             #pragma unroll
             for (uint32_t i = 0; i < kNumEpilogueStages; ++ i) {
@@ -987,6 +1010,15 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         ++ k_block_idx;
         stage_idx = stage_idx == kNumStages - 1 ? 0 : stage_idx + 1;
         phase ^= stage_idx == 0;
+    };
+
+    // With split rings, the activations cycle through their own (shorter) ring: they come from L2 and their loads
+    // complete much earlier than the HBM reads of the weights, which get the shared memory saved.
+    // The MMA warp tracks both rings; the activation load warp only walks its own ring with `stage_idx` / `phase`
+    uint32_t act_stage_idx = 0, act_phase = 0;
+    auto advance_act_stage = [&]() {
+        act_stage_idx = act_stage_idx == kNumActStages - 1 ? 0 : act_stage_idx + 1;
+        act_phase ^= act_stage_idx == 0;
     };
 
     // Epilogue barrier indices
@@ -2219,6 +2251,15 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
         // GEMM TMA load warp for tokens with SFA
+        auto advance_act_pipeline = [&](uint32_t& k_block_idx) {
+            ++ k_block_idx;
+            stage_idx = stage_idx == kNumActStages - 1 ? 0 : stage_idx + 1;
+            phase ^= stage_idx == 0;
+        };
+        const auto act_full_barrier = [&](const uint32_t& idx) -> Barrier& {
+            if constexpr (kSplitRings) return shared_storage.act_ring.full[idx];
+            else return shared_storage.full_barriers[idx];
+        };
         [[maybe_unused]] bool first_task = true;
         for_each_tma_task([&](const task_info_t& task_info, sched::BlockPhase block_phase, uint32_t shape_k, uint32_t /*shape_n*/) {
             auto tensor_map_a_ptr = block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_acts :
@@ -2274,7 +2315,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             // Issue activation loads in pairs on decode. Each stage still waits
             // on its own FC1 dependency and on the consumer's empty barrier.
             #pragma unroll (kUseLowLatencyPath ? 2 : 1)
-            for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+            for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_act_pipeline(k_block_idx)) {
                 if (block_phase == sched::BlockPhase::Linear2) {
                     l2_k_block_dependency.wait(k_block_idx);
                     // Blockwise-128 reuses one SF word across `kNumSFStagesPerLoad` K blocks, but its later
@@ -2291,7 +2332,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 }
 
                 // Wait consumer release
-                shared_storage.empty_barriers[stage_idx].wait(phase ^ 1);
+                if constexpr (kSplitRings)
+                    shared_storage.act_ring.empty[stage_idx].wait(phase ^ 1);
+                else
+                    shared_storage.empty_barriers[stage_idx].wait(phase ^ 1);
 
                 // Compute token offsets from block index
                 // NOTES: split shared K blocks only exist with FP8 activations, so their K bytes equal elements
@@ -2311,23 +2355,23 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 if (cute::elect_one_sync()) {
                     if (is_split_k) {
                         tma::copy<SHARED_BLOCK_K, LOAD_BLOCK_M, kSwizzleK64Mode, a_dtype_t, false, kActsCacheHint>(
-                            tensor_map_a_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_a[stage_idx], k_idx, m_idx, 2);
+                            tensor_map_a_ptr, &act_full_barrier(stage_idx), shared_storage.smem_a[stage_idx], k_idx, m_idx, 2);
                     } else {
                         tma::copy<BLOCK_K_BYTES, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t, false, kActsCacheHint>(
-                            tensor_map_a_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_a[stage_idx], k_idx, m_idx, 2);
+                            tensor_map_a_ptr, &act_full_barrier(stage_idx), shared_storage.smem_a[stage_idx], k_idx, m_idx, 2);
                     }
                     if (load_sfa) {
                         tma::copy<SF_BLOCK_M, 1, 0>(
-                            tensor_map_sfa_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfa[stage_idx], sfa_m_idx, sfa_k_idx, 2);
+                            tensor_map_sfa_ptr, &act_full_barrier(stage_idx), shared_storage.smem_sfa[stage_idx], sfa_m_idx, sfa_k_idx, 2);
                     }
                     if (is_leader_cta) {
                         const uint32_t num_a_bytes = is_split_k ? LOAD_BLOCK_M * SHARED_BLOCK_K :
                                                      is_partial_load ? num_tma_rows * BLOCK_K_BYTES * static_cast<uint32_t>(sizeof(a_dtype_t)) :
                                                      sizeof(SharedStorage::smem_a[0]);
-                        shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(
+                        act_full_barrier(stage_idx).arrive_and_expect_tx(
                             num_a_bytes * 2 + (load_sfa ? sizeof(SharedStorage::smem_sfa[0]) * 2 : 0));
                     } else {
-                        shared_storage.full_barriers[stage_idx].arrive(0u);
+                        act_full_barrier(stage_idx).arrive(0u);
                     }
                 }
                 __syncwarp();
@@ -2851,13 +2895,20 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 // statically discarded for SM107K128)
                 if constexpr (kMainloopPlan.run_base_loop) {
                     const bool has_k64_tail = k_block_idx < num_k_blocks;
+                    DG_STATIC_ASSERT(not (kSplitRings and kStageBothScales), "Split rings stage one scale chunk at a time");
                     #pragma unroll (kStageBothScales ? 1 : 2)
                     for (; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
                         // Wait TMA load completion
                         shared_storage.full_barriers[stage_idx].wait(phase);
+                        if constexpr (kSplitRings)
+                            shared_storage.act_ring.full[act_stage_idx].wait(act_phase);
                         ptx::tcgen05_after_thread_sync();
 
-                        const uint32_t a_desc_base_lo = a_desc_lo + stage_idx * sizeof(SharedStorage::smem_a[0]) / 16;
+                        uint32_t a_desc_base_lo;
+                        if constexpr (kSplitRings)
+                            a_desc_base_lo = a_desc_lo + act_stage_idx * sizeof(SharedStorage::smem_a[0]) / 16;
+                        else
+                            a_desc_base_lo = a_desc_lo + stage_idx * sizeof(SharedStorage::smem_a[0]) / 16;
                         const uint32_t b_desc_base_lo = b_desc_lo + stage_idx * sizeof(SharedStorage::smem_b[0]) / 16;
                         const auto copy_scales = [&](uint32_t sf_chunk_idx, uint32_t sfa_tmem_col) {
                             const uint32_t sfb_tmem_col = sfa_tmem_col + kNumSFATmemCols;
@@ -2868,7 +2919,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 #pragma unroll
                                 for (uint32_t i = 0; i < SF_BLOCK_M / kNumUTCCPAlignedElems; ++ i) {
                                     if (i == 0u or i * kNumUTCCPAlignedElems < task_info.valid_m) {
-                                        sf_desc.lo = sfa_lo(stage_idx, sf_chunk_idx * SF_BLOCK_M + i * kNumUTCCPAlignedElems);
+                                        if constexpr (kSplitRings)
+                                            sf_desc.lo = sfa_lo(act_stage_idx, sf_chunk_idx * SF_BLOCK_M + i * kNumUTCCPAlignedElems);
+                                        else
+                                            sf_desc.lo = sfa_lo(stage_idx, sf_chunk_idx * SF_BLOCK_M + i * kNumUTCCPAlignedElems);
                                         if (cute::elect_one_sync()) cute_utccp_t::copy(sf_desc, sfa_tmem_col + i * 4);
                                     }
                                 }
@@ -2903,8 +2957,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 // Split shared: one K=64 UMMA over the 64-byte A and B rows,
                                 // with the two SFs of its half of the SF word
                                 auto task_a_desc = is_split_k ? k64_a_desc : a_desc;
-                                const uint32_t task_a_desc_base_lo = (is_split_k ? k64_a_desc_lo : a_desc_lo) +
-                                    stage_idx * sizeof(SharedStorage::smem_a[0]) / 16;
+                                uint32_t task_a_desc_base_lo;
+                                if constexpr (kSplitRings)
+                                    task_a_desc_base_lo = (is_split_k ? k64_a_desc_lo : a_desc_lo) + act_stage_idx * sizeof(SharedStorage::smem_a[0]) / 16;
+                                else
+                                    task_a_desc_base_lo = (is_split_k ? k64_a_desc_lo : a_desc_lo) + stage_idx * sizeof(SharedStorage::smem_a[0]) / 16;
                                 const uint32_t task_b_desc_base_lo = k64_b_desc_lo + stage_idx * sizeof(SharedStorage::smem_b[0]) / 16;
                                 #pragma unroll
                                 for (uint32_t k = 0; k < kNumMMAsPerSFChunk; ++ k) {
@@ -2964,6 +3021,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
                         // Commit to the mbarrier object
                         // No explicit `tcgen05.fence::before_thread_sync` is needed, as this is implicitly performed by `tcgen05.commit`
+                        if constexpr (kSplitRings) {
+                            cutlass::arch::umma_arrive_multicast_2x1SM(
+                                reinterpret_cast<uint64_t*>(&shared_storage.act_ring.empty[act_stage_idx]), static_cast<uint16_t>(3));
+                            advance_act_stage();
+                        }
                         empty_barrier_arrive_stage(stage_idx, k_block_idx == num_k_blocks - 1);
                     }
                     if constexpr (kMainloop == MegaMoEMainloop::SM103UltraK96) {

@@ -20,9 +20,13 @@ from deep_gemm.utils.dist import dist_print, init_dist
 class PrintedConfig:
     shared_l2_last: bool
     block_m: int
+    store_block_m_l1: int
+    num_split_act_stages: int
 
 
-_CONFIG_LINE = re.compile(r'shared_l2_last=(true|false),.*?\): MegaMoEConfig\(block_m=(\d+),')
+_CONFIG_LINE = re.compile(
+    r'shared_l2_last=(true|false),.*?\): MegaMoEConfig\(block_m=(\d+),.*?store_block_m_l1=(\d+),'
+    r'.*?num_split_act_stages=(\d+),')
 _ROUTINGS = ('uniform', 'masked', 'local', 'hot')
 _BASELINE_TILE_OVERRIDES = {
     'DG_MEGA_MOE_TILES': '2,64,32,32,128,2',
@@ -73,7 +77,8 @@ def capture_configs(fn) -> Tuple[torch.Tensor, Set[PrintedConfig]]:
             os.close(saved)
         f.seek(0)
         configs = {
-            PrintedConfig(shared_l2_last=(m.group(1) == 'true'), block_m=int(m.group(2)))
+            PrintedConfig(shared_l2_last=(m.group(1) == 'true'), block_m=int(m.group(2)),
+                          store_block_m_l1=int(m.group(3)), num_split_act_stages=int(m.group(4)))
             for m in _CONFIG_LINE.finditer(f.read())
         }
     return result, configs
@@ -156,7 +161,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         return y[:num_tokens]
 
     saw_shared_l2_last = False
-    for load in (1, 2, 7, 16, 17, 32, 64, (16, 0), (8, 33), (1, 300), (0, 0)):
+    saw_bm128_split_rings = False
+    for load in (1, 2, 7, 16, 17, 32, 64, 128, 192, 200, 256, 384, 512, (16, 0), (8, 33), (1, 300), (512, 64), (0, 0)):
         max_batch = max(load if isinstance(load, tuple) else (load, ))
         ref_rows = max(300, max_batch)
         if ref_rows > num_max_tokens_per_rank:
@@ -175,14 +181,22 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 dist.barrier()
                 y_opt, opt_configs = capture_configs(lambda: launch({}, x, topk_idx, topk_weights, opt_stats))
                 dist.barrier()
+                queried_bm = deep_gemm.get_block_m_for_mega_moe(
+                    num_ranks, num_experts, num_max_tokens_per_rank, num_rows, num_topk, mma_type)
                 for cfg in opt_configs:
+                    assert cfg.block_m == queried_bm
                     if is_sm103:
                         assert cfg.shared_l2_last == (cfg.block_m <= 16 and num_rows <= 16)
+                        if cfg.block_m == 128 and num_local_experts <= 64:
+                            assert cfg.store_block_m_l1 == 16 and cfg.num_split_act_stages == 8
                     saw_shared_l2_last |= cfg.shared_l2_last
+                    saw_bm128_split_rings |= (cfg.block_m == 128 and cfg.num_split_act_stages == 8)
                 assert torch.equal(y_opt.view(torch.int16), y_ref.view(torch.int16))
                 assert torch.equal(opt_stats, ref_stats)
     if is_sm103:
         assert saw_shared_l2_last
+        if num_local_experts <= 64:
+            assert saw_bm128_split_rings
     dist.barrier()
     buffer.destroy()
     dist_print('OK `shared_l2_last`', once_in_node=True)

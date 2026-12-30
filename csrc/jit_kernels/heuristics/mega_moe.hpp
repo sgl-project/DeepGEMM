@@ -89,6 +89,8 @@ struct MegaMoEConfig {
 
     // Shared-expert L2 tasks scheduled after the routed tasks on small decode tiles
     bool shared_l2_last;
+    // Activation stages of a separate activation ring (0 = one ring shared with the weights, `num_stages` deep)
+    int num_split_act_stages;
 
     friend std::ostream& operator << (std::ostream& os, const MegaMoEConfig& config) {
         os << "MegaMoEConfig("
@@ -100,7 +102,8 @@ struct MegaMoEConfig {
            << ", num_ring_tokens=" << config.num_ring_tokens
            << ", num_sf_ring_tokens=" << config.num_sf_ring_tokens
            << ", swizzle_acts_mode=" << config.swizzle_acts_mode << ", swizzle_weights_mode=" << config.swizzle_weights_mode
-           << ", num_stages=" << config.num_stages << ", smem_size=" << config.smem_size
+           << ", num_stages=" << config.num_stages << ", num_split_act_stages=" << config.num_split_act_stages
+           << ", smem_size=" << config.smem_size
            << ", num_dispatch_threads=" << config.num_dispatch_threads
            << ", num_non_epilogue_threads=" << config.num_non_epilogue_threads
            << ", num_epilogue_threads=" << config.num_epilogue_threads
@@ -202,7 +205,21 @@ static MegaMoEArchPolicy get_mega_moe_arch_policy(
             const bool use_k96 = use(MegaMoEMainloop::SM103UltraK96, "DG_MEGA_MOE_SM103_K96");
             // Smaller store tiles recover pipeline stages without a `DG_MEGA_MOE_TILES` override:
             // K=96 BM=192 -> 32/8 (6 stages), NVFP4 BM=240 -> 24/8, MXFP8FP4 BM=64 -> 8/8,
+            // MXFP8FP4 BM=128 with shared experts -> 16/8 with the SIMT pull,
             // and non-gated MXFP8FP4 BM=192 with wide pulls (>= 6 KiB) -> 32/16 (6 stages at H=8192).
+            // Wide MXFP8FP4 SIMT pull (H > 4096) takes 128 dispatch regs (leaving 168 epilogue regs), so gate to
+            // 4-chunk-aligned hidden sizes (`hidden % 1024/2048`), plus H=5120 (measured spill-free in 2-chunk FP8 combine).
+            const bool can_mxfp8fp4_simt_pull =
+                cfg.num_experts_per_rank <= 64 and tile.num_token_bytes <= 8192 and
+                (cfg.hidden <= 4096 or cfg.hidden == 5120 or
+                 cfg.hidden % (cfg.use_fp8_combine ? 2048 : 1024) == 0);
+            const bool bm128_simt_cand = cfg.mma_kind == MmaKind::MXFP8FP4 and cfg.fp4_weights and
+                not cfg.use_fp8_combine and cfg.num_experts_per_rank <= 64 and
+                tile.block_m == 128 and cfg.has_shared and not tile.has_tile_override;
+            const bool use_simt = simt_pull(
+                (cfg.mma_kind == MmaKind::NVFP4 and tile.block_m <= 128) or
+                (cfg.mma_kind == MmaKind::MXFP8FP4 and (tile.block_m <= 64 or bm128_simt_cand) and can_mxfp8fp4_simt_pull));
+            const bool bm128_simt = bm128_simt_cand and use_simt;
             int eff_store_l1 = tile.store_block_m_l1, eff_store_l2 = tile.store_block_m_l2;
             if (not tile.has_tile_override) {
                 if (use_k96 and tile.block_m == 192) {
@@ -212,23 +229,16 @@ static MegaMoEArchPolicy get_mega_moe_arch_policy(
                 } else if (cfg.mma_kind == MmaKind::MXFP8FP4) {
                     if (tile.block_m == 64) {
                         eff_store_l1 = 8, eff_store_l2 = 8;
+                    } else if (bm128_simt) {
+                        eff_store_l1 = 16, eff_store_l2 = 8;
                     } else if (tile.block_m == 192 and not cfg.is_gated and tile.num_bytes_per_pull >= 6144) {
                         eff_store_l1 = 32, eff_store_l2 = 16;
                     }
                 }
             }
-            // Wide MXFP8FP4 SIMT pull (H > 4096) takes 128 dispatch regs (leaving 168 epilogue regs), so gate to
-            // 4-chunk-aligned hidden sizes (`hidden % 1024/2048`), plus H=5120 (measured spill-free in 2-chunk FP8 combine).
-            const bool can_mxfp8fp4_simt_pull =
-                cfg.num_experts_per_rank <= 64 and tile.num_token_bytes <= 8192 and
-                (cfg.hidden <= 4096 or cfg.hidden == 5120 or
-                 cfg.hidden % (cfg.use_fp8_combine ? 2048 : 1024) == 0);
-            const bool default_simt_pull =
-                (cfg.mma_kind == MmaKind::NVFP4 and tile.block_m <= 128) or
-                (cfg.mma_kind == MmaKind::MXFP8FP4 and tile.block_m <= 64 and can_mxfp8fp4_simt_pull);
             return {use_k96 ? MegaMoEMainloop::SM103UltraK96 : MegaMoEMainloop::Default,
                     eff_store_l1, eff_store_l2,
-                    simt_pull(default_simt_pull), SM100ArchSpec::smem_capacity};
+                    use_simt, SM100ArchSpec::smem_capacity};
         }
         case SM10xArch::SM100:
             return {MegaMoEMainloop::Default, tile.store_block_m_l1, tile.store_block_m_l2,
@@ -345,6 +355,15 @@ static bool is_nvfp4_mma_kind(const MmaKind& mma_kind) {
     return mma_kind == MmaKind::NVFP4;
 }
 
+// SM103 FP8 x FP4 (BF16 combine) launches with shared experts move from 64-row to 128-row decode tiles once experts average 24 rows.
+// The shared scale layout depends on the tile, so the block query must apply the same rule
+static bool allow_wide_decode_block_m_for_mega_moe(
+    const int& num_ranks, const int& num_experts, const MmaKind& mma_kind,
+    const bool& fp4_weights, const bool& use_fp8_combine) {
+    return mma_kind == MmaKind::MXFP8FP4 and fp4_weights and not use_fp8_combine and
+        get_sm10x_arch() == SM10xArch::SM103 and num_experts / num_ranks <= 64;
+}
+
 static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
     const int& num_ranks, const int& num_experts,
     const int& num_max_tokens_per_rank, const int& num_topk,
@@ -352,7 +371,8 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
     const MmaKind& mma_kind,
     const std::optional<int64_t>& global_num_tokens,
     const bool& allow_large_block_m = false,
-    const bool& allow_small_decode_block_m = false) {
+    const bool& allow_small_decode_block_m = false,
+    const bool& allow_wide_decode_block_m = false) {
     // Experts receive tokens from every rank, so an idle or lightly loaded rank still computes remote load.
     // Without a caller hint, assume all ranks match the local count.
     DG_HOST_ASSERT(not global_num_tokens.has_value() or
@@ -408,6 +428,10 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
         if (allow_large_block_m and can_use_block_m_256(mma_kind) and num_expected_tokens >= 256)
             block_m = 256;
     }
+    // SM103 FP8 x FP4: 128-row tiles (16/8 stores, SIMT pull, split rings) beat 64-row tiles once experts average 24 rows:
+    // hot experts take half the M blocks, and `get_block_m_for_mega_moe` shares the same rule
+    if (allow_wide_decode_block_m and block_m == 64 and num_expected_tokens >= 24.0f)
+        block_m = 128;
 
     // Must divide `WG_BLOCK_M` (= block_m / 2), which pins each arm: 240 -> 120 and
     // 128 -> 64 cannot take 48, 192 -> 96 can and halves its store iterations.
@@ -454,7 +478,8 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const MmaKind& mma_kind,
     const bool& use_packed_fp4_k64 = false, const bool& use_simt_pull = false,
     const int& num_pull_tokens = 1, int* capped_pull_tokens = nullptr,
-    const int& min_stages = 2, const bool& is_gated = true) {
+    const int& min_stages = 2, const bool& is_gated = true,
+    int* num_split_act_stages = nullptr) {
     constexpr int kSmemAlignment = 1024;
     constexpr int kNumEpilogueStages = 2;
     constexpr int kNumTMAStoreStages = 2;
@@ -537,6 +562,18 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const int num_stages = (smem_capacity - smem_fixed) / smem_size_per_stage;
     DG_HOST_ASSERT(num_stages >= 2);
 
+    // Split rings: the activations come from L2 and need fewer stages in flight than the weights read from HBM.
+    // `*num_split_act_stages` requests the activation ring depth and is cleared unless the weights gain a stage
+    if (num_split_act_stages != nullptr and *num_split_act_stages > 0) {
+        const int smem_size_per_act_stage = smem_a_size_per_stage + smem_sfa_per_stage + smem_stage_barriers;
+        const int smem_size_per_weight_stage = smem_b_size_per_stage + smem_sfb_per_stage + smem_stage_barriers;
+        const int smem_acts = smem_fixed + *num_split_act_stages * smem_size_per_act_stage;
+        const int num_weight_stages = (smem_capacity - smem_acts) / smem_size_per_weight_stage;
+        if (*num_split_act_stages <= num_stages and num_weight_stages > num_stages)
+            return {num_weight_stages, smem_acts + num_weight_stages * smem_size_per_weight_stage};
+        *num_split_act_stages = 0;
+    }
+
     return {num_stages, smem_fixed + num_stages * smem_size_per_stage};
 }
 
@@ -554,9 +591,13 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
     // measured flat or slower on SM107), and without shared experts
     const bool allow_large_block_m = intermediate_hidden >= 4096 and not has_shared;
     const bool allow_small_decode_block_m = not has_shared;
+    const bool allow_wide_decode_block_m =
+        has_shared and allow_wide_decode_block_m_for_mega_moe(
+            num_ranks, num_experts, mma_kind, fp4_weights, use_fp8_combine);
     auto [cluster_size, block_m, store_block_m_l1, store_block_m_l2, block_k, num_epilogue_threads] =
         get_block_config_for_mega_moe(num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_tokens,
-                                      mma_kind, global_num_tokens, allow_large_block_m, allow_small_decode_block_m);
+                                      mma_kind, global_num_tokens, allow_large_block_m, allow_small_decode_block_m,
+                                      allow_wide_decode_block_m);
     DG_HOST_ASSERT(num_ring_tokens % block_m == 0);
     const int block_n = 128;
     const int load_block_m = block_m / 2;
@@ -650,6 +691,11 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
 
     // Pipeline
     const int min_stages = policy.mainloop == MegaMoEMainloop::SM103UltraK96 ? 3 : 2;
+    // SM103 FP8 x FP4 128-row tiles with shared experts and SIMT pull: 8 activation stages leave room for a ninth weight stage
+    int num_split_act_stages =
+        sm10x_arch == SM10xArch::SM103 and mma_kind == MmaKind::MXFP8FP4 and fp4_weights and not use_fp8_combine and
+        num_experts_per_rank <= 64 and policy.use_simt_pull and has_shared and not has_tile_override and
+        block_m == 128 and policy.mainloop == MegaMoEMainloop::Default and policy.store_block_m_l1 == 16 ? 8 : 0;
     auto [num_stages, smem_size] = get_pipeline_config_for_mega_moe(
         policy.smem_capacity,
         num_experts, hidden,
@@ -658,7 +704,7 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         sf_block_m, sf_block_n, gran_k,
         num_dispatch_threads / 32, num_epilogue_threads / 32,
         mma_kind, uses_packed_fp4_weights(policy.mainloop), policy.use_simt_pull,
-        num_pull_tokens, &num_pull_tokens, min_stages, is_gated);
+        num_pull_tokens, &num_pull_tokens, min_stages, is_gated, &num_split_act_stages);
 
     // Fall back to `Default` if the pipeline has too few stages for the selected mainloop (e.g. `DG_MEGA_MOE_TILES`
     // with large store tiles on SM103 K=96, which groups 3 stages at a time)
@@ -698,17 +744,18 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         num_bytes_per_pull, num_pull_tokens,
         policy.mainloop, policy.use_simt_pull, use_l1_lead,
         use_async_l2_release, dispatch_mode, allow_atomic_peers, use_in_kernel_combine,
-        shared_l2_last
+        shared_l2_last, num_split_act_stages
     };
 
     // Print configs for the first time
     if (deep_jit::get_env<int>("DG_PRINT_CONFIGS")) {
         const auto key = std::format(
-            "MegaMoEConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, global_num_tokens={}, num_topk={}, mma_kind={}, fp4_weights={}, gran_k={}, is_gated={}, use_fp8_combine={}, has_shared={}, num_sms={}, allow_in_kernel_combine={}, with_post_expert_norm={}, shared_l2_last={}, block_m={}, mainloop={}, use_simt_pull={})",
+            "MegaMoEConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, global_num_tokens={}, num_topk={}, mma_kind={}, fp4_weights={}, gran_k={}, is_gated={}, use_fp8_combine={}, has_shared={}, num_sms={}, allow_in_kernel_combine={}, with_post_expert_norm={}, shared_l2_last={}, block_m={}, num_split_act_stages={}, mainloop={}, use_simt_pull={})",
             num_ranks, num_experts, hidden, intermediate_hidden, num_max_tokens_per_rank, num_tokens,
             global_num_tokens.value_or(-1), num_topk, static_cast<int>(mma_kind), fp4_weights, gran_k,
             is_gated, use_fp8_combine, has_shared, get_num_sms_for_mega_moe(),
             allow_in_kernel_combine, with_post_expert_norm, config.shared_l2_last, config.block_m,
+            config.num_split_act_stages,
             to_mainloop_name(config.mainloop), config.use_simt_pull);
         static std::unordered_set<std::string> printed;
         if (printed.count(key) == 0) {
