@@ -217,6 +217,16 @@ struct L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K, L1_OUT_BLOCK_N, false> {
     }
 };
 
+// Rows per M block of one expert. An expert keeps `ceil(num_tokens / BLOCK_M)` blocks and spreads its rows evenly
+// over them (in UMMA-aligned steps): a short last block still reloads all weight tiles, so its rows are nearly free,
+// while a full block is bound by its own MMA and epilogue.
+template <uint32_t BLOCK_M>
+CUTLASS_DEVICE uint32_t get_expert_block_step(const uint32_t& num_tokens) {
+    DG_STATIC_ASSERT(BLOCK_M % 16 == 0, "The balanced step is UMMA-aligned and must not exceed BLOCK_M");
+    const uint32_t num_m_blocks = math::ceil_div(num_tokens, BLOCK_M);
+    return num_m_blocks <= 1 ? BLOCK_M : math::align(math::ceil_div(num_tokens, num_m_blocks), 16u);
+}
+
 template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t L1_SHAPE_N, uint32_t L1_SHAPE_K,
           uint32_t L2_SHAPE_N, uint32_t L2_SHAPE_K,
@@ -229,6 +239,8 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           bool kUseLowLatencyPath = false,
           // BF16 contributes once per SM. FP8 dispatch aggregates on the sender.
           uint32_t kArrivalsPerRank = kNumSMs,
+          // Spread an expert's rows evenly over its M blocks (the kernel's pull must place tokens with the same step)
+          bool kBalanceExpertBlocks = false,
           uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExpertsPerRank, 32u),
           uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N,
           uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N,
@@ -546,7 +558,7 @@ struct MegaMoEScheduler {
 
         task_info_t result(block_phase, 0, 0, base_n_cluster, linear_m_block, 0, shape_n, shape_k, 1);
         uint32_t chunk_end_block = linear_m_block + 1u;
-        uint32_t block_offset = 0;
+        uint32_t block_offset = 0, owner_num_tokens = 0;
         #pragma unroll
         for (uint32_t i = 0; i < kNumExpertsPerLane; ++ i) {
             // Reduce whether task falls in this (optionally LPT-sorted) expert slot
@@ -577,17 +589,29 @@ struct MegaMoEScheduler {
                     owner_pool_block_idx = lane_pool_block_offset + owner_m_block_idx;
                     owner_chunk_end = lane_pool_block_offset + chunk_m_start + chunk_m_size;
                 }
-                const uint32_t owner_valid_m = is_owner ? cute::min(num_tokens - owner_m_block_idx * BLOCK_M, BLOCK_M) : 0u;
+                // Balanced blocks derive the valid rows after the loop, from the owner's row count
+                const uint32_t owner_valid_m = (is_owner and not kBalanceExpertBlocks) ?
+                    cute::min(num_tokens - owner_m_block_idx * BLOCK_M, BLOCK_M) : 0u;
                 const uint32_t phys_expert = kEnableLPTSwizzle ? stored_expert_id[i] : slot_idx;
                 result.local_expert_idx = ptx::exchange(phys_expert, owner_lane_idx);
                 result.m_block_idx = static_cast<uint16_t>(ptx::exchange(owner_m_block_idx, owner_lane_idx));
                 result.num_m_blocks = static_cast<uint16_t>(ptx::exchange(num_m_blocks, owner_lane_idx));
                 result.n_cluster_idx = ptx::exchange(owner_n_cluster_idx, owner_lane_idx);
                 result.pool_block_idx = ptx::exchange(owner_pool_block_idx, owner_lane_idx);
-                result.valid_m = ptx::exchange(owner_valid_m, owner_lane_idx);
+                if constexpr (kBalanceExpertBlocks)
+                    owner_num_tokens = ptx::exchange(num_tokens, owner_lane_idx);
+                else
+                    result.valid_m = ptx::exchange(owner_valid_m, owner_lane_idx);
                 chunk_end_block = ptx::exchange(owner_chunk_end, owner_lane_idx);
             }
             block_offset += ptx::exchange(inclusive_num_m_blocks, 31);
+        }
+        // Valid rows of the task's block (warp-uniform, one step computation per task)
+        if constexpr (kBalanceExpertBlocks) {
+            if (owner_num_tokens > 0) {
+                const uint32_t block_step = get_expert_block_step<BLOCK_M>(owner_num_tokens);
+                result.valid_m = cute::min(owner_num_tokens - result.m_block_idx * block_step, block_step);
+            }
         }
         if (out_chunk_end_block != nullptr)
             *out_chunk_end_block = chunk_end_block;
