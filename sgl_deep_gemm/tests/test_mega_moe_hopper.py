@@ -591,6 +591,12 @@ def _accuracy_layer2_heuristic_branches(num_ranks: int) -> List[Tuple[str, Dict[
         cfg = dict(base)
         cfg.update(num_max_tokens_per_rank=tokens, num_tokens=tokens)
         out.append((f"L2.heur.{label}.t{tokens}", cfg))
+    # Five L1 N tiles: both small and large batches must use single-CTA clusters.
+    for tokens in (64, 2048):
+        out.append((f"L2.heur.odd_l1.t{tokens}", dict(
+            base, hidden=2560, intermediate_hidden=640,
+            num_max_tokens_per_rank=tokens, num_tokens=tokens,
+        )))
     # Long K at the M64/M128 boundary; the default tolerance misses FP22 loss.
     for tokens in (63, 64):
         out.append((f"L2.heur.accum.t{tokens}", dict(
@@ -1250,10 +1256,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     )
 
     # SM90 fused-kernel shape constraints from csrc/apis/sm90_mega.hpp::fp8_mega_moe:
-    #   * H and IH must be multiples of 128 (L1 input per-128-K SF and
-    #     block-(128,128) weight SF).
-    #   * H % 512 == 0 and IH % 256 == 0: the per-128-K L2 activation SF takes
-    #     the 256-wide tiles, whose L1 and L2 N block counts must be even.
+    #   * H must be a multiple of 512 for an even number of 256-wide L2 tiles.
+    #   * IH must be a multiple of 128. Odd L1 tile counts use single-CTA clusters.
     #   * IH / 64 <= 64, i.e. IH <= 4096. l2_arrival_mask is uint64 with one bit
     #     per L1 N block, i.e. per 128 post-SwiGLU columns at BLOCK_N = 256, so
     #     the mask alone would allow IH <= 8192.
