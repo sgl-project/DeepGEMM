@@ -649,13 +649,13 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         }
     } else if (warp_idx == 1) {
         // Init dispatch m-barriers
-        #pragma unroll
-        for (uint32_t i = lane_idx; i < kNumDispatchWarps; i += 32)
-            dispatch_barriers[i]->init(1);
-        if constexpr (kEarlyCombine) {
+        if (cute::elect_one_sync()) {
             #pragma unroll
-            for (uint32_t i = lane_idx; i < kNumDispatchWarps; i += 32)
-                ec_barriers[i]->init(1);
+            for (uint32_t i = 0; i < kNumDispatchWarps; ++ i) {
+                dispatch_barriers[i]->init(1);
+                if constexpr (kEarlyCombine)
+                    ec_barriers[i]->init(1);
+            }
         }
         cutlass::arch::fence_barrier_init();
     } else if (warp_idx == 2) {
@@ -747,7 +747,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t kMXFP4CDFreeBarrierIdx = kDispatchWithLoadersBarrierIdx + 1;
     DG_STATIC_ASSERT(not kMXFP4SplitCDFree or (not kMXFP4SplitM and kMXFP4CDFreeBarrierIdx < 16), "Out of named barriers");
     const auto mxfp4_splitm_bar_arrive = [](const uint32_t& barrier_idx) {
-        asm volatile("bar.arrive %0, %1;" :: "r"(barrier_idx), "r"(kNumEpilogueThreads) : "memory");
+        asm volatile("barrier.arrive %0, %1;" :: "r"(barrier_idx), "r"(kNumEpilogueThreads) : "memory");
     };
 
     // Cross-rank NVLink barrier tag (the head and the tail need no all-rank barrier: the head completes on per-source
@@ -875,7 +875,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
         for (uint32_t i = thread_idx; i < kNumTileTableEntries; i += kNumDispatchThreads)
             ptx::st_shared(tile_table + i, 0xffffffffu, 0xffffffffu);
-        ptx::sync_aligned(kNumDispatchWithLoadersThreads, kDispatchWithLoadersBarrierIdx);
+        ptx::sync_unaligned(kNumDispatchWithLoadersThreads, kDispatchWithLoadersBarrierIdx);
 
 #if defined(DG_SM90_ROUTED_HEADONLY)
         // CTA0's named barriers order all local source-index writes before
@@ -1374,7 +1374,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
     // =====================================================================
     } else if (warp_idx == kNumDispatchWarps) {
         // the tile table is initialised by the dispatch warps after routing (its head is the routing-count region)
-        ptx::sync_aligned(kNumDispatchWithLoadersThreads, kDispatchWithLoadersBarrierIdx);
+        ptx::sync_unaligned(kNumDispatchWithLoadersThreads, kDispatchWithLoadersBarrierIdx);
 
         auto process_a_sfa_block = [&](const auto& block_phase,
                                        const uint32_t& local_expert_idx,
@@ -1484,7 +1484,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
 
     } else if (warp_idx == kNumDispatchWarps + 1) {
         // publish only into the initialised table (see the A loader / the dispatch warps)
-        ptx::sync_aligned(kNumDispatchWithLoadersThreads, kDispatchWithLoadersBarrierIdx);
+        ptx::sync_unaligned(kNumDispatchWithLoadersThreads, kDispatchWithLoadersBarrierIdx);
         bool bfd_pending = kBFillDefer;   // deferred ring fill: the ring fill waits for the CTA's dispatch warps' first-row publishes
 
         // early combine: the previous tile was an L2 tile whose "scatter issued" signal is still owed (see smem_ec_tiles)
@@ -1669,7 +1669,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         const auto mxfp4_cd_free_sync = [&]() {
             if constexpr (kMXFP4SplitCDFree) {
                 if (mxfp4_cd_free_pending) {
-                    ptx::sync_aligned(kNumEpilogueThreads, kMXFP4CDFreeBarrierIdx);
+                    ptx::sync_unaligned(kNumEpilogueThreads, kMXFP4CDFreeBarrierIdx);
                     mxfp4_cd_free_pending = false;
                 }
             }
@@ -2470,9 +2470,9 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                     const uint32_t peer_wg_idx = epilogue_wg_idx ^ 1u;
                     // see kMXFP4SplitMReadyBarrierIdx: arrive on this warpgroup's barrier, sync on the peer's (256 threads each)
                     const auto ready_arrive = [&](const uint32_t& b) { mxfp4_splitm_bar_arrive(kMXFP4SplitMReadyBarrierIdx + epilogue_wg_idx * 2 + b); };
-                    const auto ready_wait   = [&](const uint32_t& b) { ptx::sync_aligned(kNumEpilogueThreads, kMXFP4SplitMReadyBarrierIdx + peer_wg_idx * 2 + b); };
+                    const auto ready_wait   = [&](const uint32_t& b) { ptx::sync_unaligned(kNumEpilogueThreads, kMXFP4SplitMReadyBarrierIdx + peer_wg_idx * 2 + b); };
                     const auto free_arrive  = [&](const uint32_t& b) { mxfp4_splitm_bar_arrive(kMXFP4SplitMFreeBarrierIdx + epilogue_wg_idx * 2 + b); };
-                    const auto free_wait    = [&](const uint32_t& b) { ptx::sync_aligned(kNumEpilogueThreads, kMXFP4SplitMFreeBarrierIdx + peer_wg_idx * 2 + b); };
+                    const auto free_wait    = [&](const uint32_t& b) { ptx::sync_unaligned(kNumEpilogueThreads, kMXFP4SplitMFreeBarrierIdx + peer_wg_idx * 2 + b); };
                     const auto desc_b_buf0 = mma::sm90::make_smem_desc(smem_expanded_b, 0, 128, 1024);
                     // warpgroup-wide OR of one predicate per thread, returned to every thread (the warpgroup's named barrier)
                     const auto mxfp4_wg_vote_or = [&](const bool& pred) {
@@ -2924,7 +2924,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                                     }
                                 }
                                 if (epilogue_wg_idx == 0) {
-                                    ptx::sync_aligned(kNumEpilogueThreads, kMXFP4SplitMSwapStagedBarrierIdx);
+                                    ptx::sync_unaligned(kNumEpilogueThreads, kMXFP4SplitMSwapStagedBarrierIdx);
                                     #pragma unroll
                                     for (uint32_t i = 0; i < kAccumPerThread / 4; ++ i) {
                                         // column c = 8 i + 2 col: warpgroup half c / 128, M64 half (c / 64) % 2, row c % 64
@@ -2944,7 +2944,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                                     mxfp4_splitm_bar_arrive(kMXFP4SplitMSwapReadBarrierIdx);
                                 } else {
                                     mxfp4_splitm_bar_arrive(kMXFP4SplitMSwapStagedBarrierIdx);
-                                    ptx::sync_aligned(kNumEpilogueThreads, kMXFP4SplitMSwapReadBarrierIdx);
+                                    ptx::sync_unaligned(kNumEpilogueThreads, kMXFP4SplitMSwapReadBarrierIdx);
                                 }
                             } else {
                                 // kSwapDual: one M64 half per pass, so a half's accumulators die while the receiving columns fill (live
@@ -2980,7 +2980,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                                         ptx::st_shared(stg + l0 * 64 + ((n0 + 8) ^ swz(t0)), swap_fin[p][i * 4 + 2]);
                                         ptx::st_shared(stg + l1 * 64 + ((n0 + 8) ^ swz(t1)), swap_fin[p][i * 4 + 3]);
                                     }
-                                    ptx::sync_aligned(kNumEpilogueThreads, kMXFP4SplitMSwapStagedBarrierIdx);
+                                    ptx::sync_unaligned(kNumEpilogueThreads, kMXFP4SplitMSwapStagedBarrierIdx);
                                     #pragma unroll
                                     for (uint32_t w = 0; w < kNumEpilogueWarpgroups; ++ w) {
                                         // M64 half p of warpgroup w's weight rows: columns c = 8 i + 2 col in [128 w + 64 p, + 64)
@@ -3008,7 +3008,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                                     }
                                     // the next pass rewrites the staging; after the last one the epilogue writes the CD tile and the next
                                     // tile's decode the tile halves
-                                    ptx::sync_aligned(kNumEpilogueThreads, kMXFP4SplitMSwapReadBarrierIdx);
+                                    ptx::sync_unaligned(kNumEpilogueThreads, kMXFP4SplitMSwapReadBarrierIdx);
                                 }
                             }
                         }
@@ -4254,7 +4254,7 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
                 // warpgroup so it cannot overwrite the joint smem tile in the next block until that store has drained.
                 if constexpr (kMXFP4SplitCDFree) {
                     if (epilogue_wg_n_idx == 0 and warp_idx_in_wg == 0)
-                        asm volatile("bar.arrive %0, %1;" :: "r"(kMXFP4CDFreeBarrierIdx), "r"(kNumEpilogueThreads) : "memory");
+                        asm volatile("barrier.arrive %0, %1;" :: "r"(kMXFP4CDFreeBarrierIdx), "r"(kNumEpilogueThreads) : "memory");
                     else
                         mxfp4_cd_free_pending = true;
                 } else if constexpr (kSplitNSharesSF) {
@@ -4624,8 +4624,8 @@ sm90_fp8_fp4_mega_moe_impl(void* y,
         mxfp4_flush_pub();
         // MXFP4 split-M: consume the peer's one free arrival per tile that no decode took (the initial ones, shifted to the end)
         if constexpr (kMXFP4SplitM) {
-            ptx::sync_aligned(kNumEpilogueThreads, kMXFP4SplitMFreeBarrierIdx + (epilogue_wg_idx ^ 1u) * 2 + 0);
-            ptx::sync_aligned(kNumEpilogueThreads, kMXFP4SplitMFreeBarrierIdx + (epilogue_wg_idx ^ 1u) * 2 + 1);
+            ptx::sync_unaligned(kNumEpilogueThreads, kMXFP4SplitMFreeBarrierIdx + (epilogue_wg_idx ^ 1u) * 2 + 0);
+            ptx::sync_unaligned(kNumEpilogueThreads, kMXFP4SplitMFreeBarrierIdx + (epilogue_wg_idx ^ 1u) * 2 + 1);
         }
 
         mxfp4_cd_free_sync();   // the combine reuses the CD region
