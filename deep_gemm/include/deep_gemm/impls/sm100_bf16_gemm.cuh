@@ -144,7 +144,7 @@ sm100_bf16_gemm_impl(int* grouped_layout,
         // Allocate tensor memory
         Allocator().allocate(kNumTmemCols, &smem.tmem_ptr);
     }
-    kNumMulticast > 1 ? comm::cluster_sync_with_relaxed_arrive() : __syncthreads();
+    kNumMulticast > 1 ? cute::cluster_sync() : __syncthreads();
     const uint32_t tmem_base = ptx::ld_shared(&smem.tmem_ptr);
 
     // Wait for primary kernel completion
@@ -430,7 +430,7 @@ sm100_bf16_gemm_impl(int* grouped_layout,
     }
 
     // TODO: Remove redundant synchronization
-    kNumMulticast > 1 ? comm::cluster_sync_with_relaxed_arrive() : __syncthreads();
+    kNumMulticast > 1 ? cute::cluster_sync() : __syncthreads();
 
     // Deallocate tensor memory
     if (warp_idx == 0)
