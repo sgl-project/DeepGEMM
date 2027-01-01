@@ -21,7 +21,7 @@ from utils import (
 )
 
 from generators import (
-    KernelType, QuantConfig, get_ue8m0_usage,
+    KernelType, MajorTypeAB, QuantConfig, get_ue8m0_usage,
     enumerate_normal, enumerate_m_grouped_contiguous, enumerate_m_grouped_masked, enumerate_k_grouped_contiguous,
     enumerate_k_grouped_contiguous_test_variants,
     generate_normal, generate_m_grouped_contiguous, generate_m_grouped_masked, generate_k_grouped_contiguous,
@@ -621,6 +621,26 @@ def test_sm90_k_block_tails() -> None:
     print('PASS SM90 1D2D K block tails')
 
 
+def test_sm120_split_k_sf_alignment() -> None:
+    # With few MN blocks SM120 splits K. Without a scale-tile check after the caps, the K-block cap left 10, 9 and 9
+    # K blocks per partition at K 2560, 3584 and 4608, across the 4-block packed scale tile, and the output was wrong
+    if get_arch_major() != 12:
+        return
+    torch.manual_seed(475)
+    quant_config = QuantConfig()
+    kernel_type = KernelType.Kernel1D1D
+    use_ue8m0 = get_ue8m0_usage(kernel_type)
+    for m, n in ((32, 64), (1, 512), (64, 2560)):
+        for k in (2560, 3584, 4608, 5632):
+            a, b, _, d, ref_d = generate_normal(m, n, k, MajorTypeAB.KMajor, MajorTypeAB.KMajor, False,
+                                                torch.bfloat16, kernel_type, use_ue8m0=use_ue8m0,
+                                                quant_config=quant_config)
+            deep_gemm.fp8_fp4_gemm_nt(a, b, d, disable_ue8m0_cast=not use_ue8m0)
+            diff = calc_diff(d, ref_d)
+            assert diff < quant_config.max_diff(), f'{m=}, {n=}, {k=}, {diff=:.5f}'
+    print('PASS SM120 split-K scale alignment')
+
+
 if __name__ == '__main__':
     torch.manual_seed(0)
     random.seed(0)
@@ -629,5 +649,6 @@ if __name__ == '__main__':
     print(f' > {deep_gemm.__path__}\n')
 
     for name in sys.argv[1:] or ['test_gemm', 'test_m_grouped_gemm_contiguous', 'test_m_grouped_gemm_masked',
-                                 'test_k_grouped_gemm_contiguous', 'test_sm90_block32', 'test_sm90_k_block_tails']:
+                                 'test_k_grouped_gemm_contiguous', 'test_sm90_block32', 'test_sm90_k_block_tails',
+                                 'test_sm120_split_k_sf_alignment']:
         globals()[name]()

@@ -347,6 +347,11 @@ struct SM120ArchSpec {
         if (mn_bytes > 0)
             split_k = std::min(split_k, std::max(static_cast<int>(kMaxWorkspaceBytes / mn_bytes), 1));
 
+        // A cap can leave a count whose splits start mid scale tile. The kernel starts split i at
+        // i * (num_k_blocks / split_k) and gives the remainder to the last split, so only that start must align
+        while (split_k > 1 and (num_k_blocks / split_k) % kSFTileKBlocks != 0)
+            --split_k;
+
         return std::max(split_k, 1);
     }
 };
