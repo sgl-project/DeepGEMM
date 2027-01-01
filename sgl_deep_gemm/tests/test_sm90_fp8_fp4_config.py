@@ -69,6 +69,27 @@ static void check_boundaries() {
     }
     DG_HOST_ASSERT(rejected);
 
+    // Check the actual schedule, including an idle rank with the same collective bound.
+    const auto nvfp4 = [](int hidden, int intermediate, int topk, int bound, bool split_n,
+                         int capacity = 128, int local_experts = 4) {
+        constexpr int ranks = 4;
+        const int experts = ranks * local_experts;
+        const auto [ring, lag] = get_num_ring_tokens_for_sm90_fp8_fp4_mega_moe(
+            ranks, experts, local_experts, capacity, topk, hidden, intermediate, 0, 128);
+        const int pool = ring ? ring : get_num_max_pool_tokens_sm90_fp8_fp4(ranks, capacity, topk, local_experts);
+        return get_mega_moe_config_sm90_fp8_fp4(
+            ranks, experts, local_experts, capacity, 0, topk, hidden, intermediate,
+            get_num_padded_sf_pool_tokens_sm90_fp8_fp4(pool), 128, ring, bound, lag,
+            true, true, false, false, true, false, split_n).block_m;
+    };
+    DG_HOST_ASSERT(nvfp4(1024, 512, 2, 64, true) == 64);
+    DG_HOST_ASSERT(nvfp4(1024, 512, 2, 64, false) == 128);
+    DG_HOST_ASSERT(nvfp4(1024, 512, 2, 65, true) == 128);
+    DG_HOST_ASSERT(nvfp4(512, 512, 4, 64, true) == 128);  // Four slices exceed the row.
+    DG_HOST_ASSERT(nvfp4(2048, 4096, 8, 32, true, 32768, 256) == 128);  // 30 vs 29 tag bits.
+    runtime->num_sms = 8;
+    DG_HOST_ASSERT(nvfp4(6144, 3072, 4, 64, true, 6144, 32) == 128);  // Only one split-N stage fits.
+
     // Keep the GPU output-contract fixture on the oversized-worklist fallback.
     runtime->num_sms = 78;
     const auto [ring, lag] = get_num_ring_tokens_for_sm90_fp8_fp4_mega_moe(

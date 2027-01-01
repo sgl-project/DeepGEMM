@@ -175,8 +175,9 @@ static torch::Tensor get_score_barriers(const torch::TensorOptions& options, con
  *     logical_count                  [E+S] int32 | None
  *     unmapped_topk_idx              [T,K] int64 | None
  *     force_random                   [T] bool | None
- *     out                            ([T,K'] int64, [T,K'] FP32) | None
+ *     out                            ([C,K'] int64, [C,K'] FP32) | None; C = T unless pre_dispatch_out is set
  *     pre_dispatch_out               ([C,H] FP8 E4M3, [C,H/128] FP32) | None; SM90, C >= T
+ *     kperm64                        bool; requires pre_dispatch_out and matching NVFP4 K64 weights
  *
  * Returns:
  *     (topk_idx, topk_weights)
@@ -184,9 +185,9 @@ static torch::Tensor get_score_barriers(const torch::TensorOptions& options, con
  * Notes:
  *     S = num_shared_experts when use_shared_as_routed, else 0; K' = K + S.
  *     pre_dispatch_out requires out with C rows and H <= 8192. Active rows are quantized per
- *     128 elements; routing rows [T,C) become (-1,0). Eligible persistent decode
- *     projections fuse this work. Eligible prefill calls fuse their two-warpgroup
- *     projection, routing and optional quantization; other SM90 calls use pre-dispatch afterward.
+ *     128 elements; routing rows [T,C) become (-1,0). Eligible persistent decode and
+ *     prefill kernels fuse quantization for the ordinary layout. K64 and other
+ *     non-fused paths run pre-dispatch after routing.
  *     The kernel ranks experts on score + bias, while the emitted weights are the
  *     unbiased scores normalized over the top-k sum and scaled by routed_scaling_factor.
  *     unmapped_topk_idx receives the logical top-k indices, and for tokens with fix_routing_mask
@@ -211,7 +212,9 @@ bf16_mega_gate(const torch::Tensor& x,
                const std::optional<torch::Tensor>& unmapped_topk_idx,
                const std::optional<torch::Tensor>& force_random,
                const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& out,
-               const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& pre_dispatch_out = std::nullopt) {
+               const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& pre_dispatch_out = std::nullopt,
+               bool kperm64 = false) {
+    DG_HOST_ASSERT(not kperm64 or pre_dispatch_out.has_value());
     constexpr int kNumMaxRoutedExperts = 512, kNumMaxTopk = 32;
     const auto arch_major = jit->device.get_arch_major();
     const int kHiddenAlignment = arch_major == 9 ? 256 : static_cast<int>(mega_gate_layout::BLOCK_K);
@@ -317,7 +320,7 @@ bf16_mega_gate(const torch::Tensor& x,
                 : topk_idx.narrow(0, 0, num_tokens);
             sm90_mega_moe_pre_dispatch(x, active_idx,
                 topk_weights.narrow(0, 0, num_tokens), qx, sf, topk_idx, topk_weights,
-                num_tokens, 128, 1.0f);
+                num_tokens, 128, 1.0f, kperm64);
         }
     };
     if (num_tokens == 0) {
@@ -329,17 +332,22 @@ bf16_mega_gate(const torch::Tensor& x,
     DG_HOST_ASSERT(arch_major == 9 or arch_major == 10);
     const auto num_aligned_experts = align(num_routed_experts, static_cast<int>(mega_gate_layout::kExpertAlignment));
     if (arch_major == 9) {
+        // Only the standalone quantizer writes K64. Keep the same routing
+        // kernel and skip its ordinary-layout activation stores in that case.
+        const auto fused_out = kperm64 ? std::nullopt : pre_dispatch_out;
         const auto config = get_sm90_bf16_mega_gate_config(num_tokens, hidden, num_routed_experts, runtime->get_num_sms());
         if (config.persistent and not config.swap_operands and
             effective_num_shared_experts == 0 and num_topk <= layout::mega_gate::Sm90PrefillTile::kMaxTopK and
             not to_physical_map and not fix_routing_mask and not unmapped_topk_idx and not force_random and
             use_sm90_bf16_mega_gate_prefill(num_tokens, hidden, num_routed_experts)) {
-            const auto [quant_x, quant_sf] = pre_dispatch_out.value_or(std::make_tuple(torch::Tensor{}, torch::Tensor{}));
+            const auto [quant_x, quant_sf] = fused_out.value_or(std::make_tuple(torch::Tensor{}, torch::Tensor{}));
             const auto score_barriers = get_score_barriers(x.options(),
                 ceil_div(num_tokens, static_cast<int>(layout::mega_gate::Sm90PrefillTile::kTokens)));
             sm90_bf16_mega_gate_prefill(x, weight, bias, image_bias, image_token_mask, mask,
                 topk_idx, topk_weights, quant_x, quant_sf, score_barriers, num_tokens, hidden, num_routed_experts,
                 num_topk, scoring_type, routed_scaling_factor);
+            if (kperm64)
+                finish_pre_dispatch();
             return {topk_idx, topk_weights};
         }
         const auto num_token_blocks = ceil_div(num_tokens, config.block_tokens);
@@ -353,8 +361,8 @@ bf16_mega_gate(const torch::Tensor& x,
                             to_physical_map, logical_count, topk_idx, unmapped_topk_idx, topk_weights,
                             force_random, num_tokens, hidden, num_routed_experts, num_topk,
                             effective_num_shared_experts, routed_scaling_factor, ep_rank, scoring_type,
-                            config, scratch, score_barriers, pre_dispatch_out);
-        if (not (config.persistent and config.swap_operands))
+                            config, scratch, score_barriers, fused_out);
+        if (kperm64 or not (config.persistent and config.swap_operands))
             finish_pre_dispatch();
         return {topk_idx, topk_weights};
     }
@@ -463,7 +471,8 @@ static void register_apis(pybind11::module_& m) {
           py::arg("logical_count") = std::nullopt,
           py::arg("unmapped_topk_idx") = std::nullopt,
           py::arg("force_random") = std::nullopt,
-          py::arg("out") = std::nullopt, py::arg("pre_dispatch_out") = std::nullopt);
+          py::arg("out") = std::nullopt, py::arg("pre_dispatch_out") = std::nullopt,
+          py::arg("kperm64") = false);
 }
 
 #endif

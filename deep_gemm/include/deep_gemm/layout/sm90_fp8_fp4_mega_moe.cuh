@@ -49,6 +49,12 @@ CUTLASS_HOST_DEVICE constexpr uint32_t get_sm90_fp8_fp4_split_k_max_pool_blocks(
                                                    kSM90FP8FP4SplitKTileSlots / ((l1_n + l2_n) / block_n)));
 }
 
+// One scale byte per group in each packed FP4 row. Expanded weights need no SFB.
+CUTLASS_HOST_DEVICE constexpr uint32_t sm90_fp4_sfb_bytes(
+    uint32_t block_n, uint32_t block_k, bool nvfp4) {
+    return block_n * (block_k / (nvfp4 ? 16u : 32u));
+}
+
 // Combine staging ladder of `impls/sm90_fp8_fp4_mega_moe.cuh`, shared with the host so a hidden size the
 // vectorization cannot serve is reported before JIT compilation. Three whole-row slots per combine
 // warp; the row is combined in chunks when they do not fit the shared memory in front of the barriers.
