@@ -27,7 +27,8 @@ get_symm_buffer_layout_for_sm90_fp8_fp4_mega_moe(
     const int& num_max_tokens_per_rank, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
     const bool& use_fp8_dispatch, const std::string& activation,
-    const int& num_ring_tokens, const int& l2_act_sf_gran_k) {
+    const int& num_ring_tokens, const int& l2_act_sf_gran_k,
+    int num_borrowed_slots = 0, int native_ring_tokens = 0) {
     DG_HOST_ASSERT(num_ranks > 0);
     DG_HOST_ASSERT(num_experts % num_ranks == 0);
     if (not use_fp8_dispatch)
@@ -45,11 +46,12 @@ get_symm_buffer_layout_for_sm90_fp8_fp4_mega_moe(
     DG_HOST_ASSERT(num_ring_tokens >= 0);
 
     // Workspace bytes
-    const int num_experts_per_rank = num_experts / num_ranks;
+    DG_HOST_ASSERT(num_borrowed_slots == 0 || num_borrowed_slots == 2 || num_borrowed_slots == 4);
+    const int num_experts_per_rank = num_experts / num_ranks + num_borrowed_slots;
     const int num_max_pool_tokens = get_num_max_pool_tokens_sm90_fp8_fp4(
         num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
     const auto workspace_end_ptr = layout::SM90FP8FP4Workspace(
-        nullptr, num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_ring_tokens).get_end_ptr();
+        nullptr, num_ranks, num_experts, num_max_tokens_per_rank, num_topk, num_ring_tokens, num_borrowed_slots).get_end_ptr();
 
     // Layouts
     const auto fp8_token_layout = layout::Data(hidden);
@@ -63,16 +65,16 @@ get_symm_buffer_layout_for_sm90_fp8_fp4_mega_moe(
     const auto l1_topk_weights_layout = layout::Data(sizeof(float), false);
 
     // Input buffers
-    const auto input_token_buffer = layout::Buffer(
+    auto input_token_buffer = layout::Buffer(
         fp8_token_layout, 1, num_max_tokens_per_rank,
         workspace_end_ptr);
-    const auto input_sf_buffer = layout::Buffer(
+    auto input_sf_buffer = layout::Buffer(
         fp8_sf_layout, 1, num_max_tokens_per_rank,
         input_token_buffer.get_end_ptr());
-    const auto input_topk_idx_buffer = layout::Buffer(
+    auto input_topk_idx_buffer = layout::Buffer(
         input_topk_idx_layout, 1, num_max_tokens_per_rank,
         input_sf_buffer.get_end_ptr());
-    const auto input_topk_weights_buffer = layout::Buffer(
+    auto input_topk_weights_buffer = layout::Buffer(
         input_topk_weights_layout, 1, num_max_tokens_per_rank,
         input_topk_idx_buffer.get_end_ptr());
 
@@ -81,10 +83,10 @@ get_symm_buffer_layout_for_sm90_fp8_fp4_mega_moe(
     const int num_max_padded_sf_pool_tokens = get_num_padded_sf_pool_tokens_sm90_fp8_fp4(num_data_pool_tokens);
 
     // L1 input buffer
-    const auto l1_token_buffer = layout::Buffer(
+    auto l1_token_buffer = layout::Buffer(
         fp8_token_layout, 1, num_data_pool_tokens,
         input_topk_weights_buffer.get_end_ptr());
-    const auto l1_sf_buffer = layout::Buffer(
+    auto l1_sf_buffer = layout::Buffer(
         fp8_sf_layout, 1, num_max_padded_sf_pool_tokens,
         l1_token_buffer.get_end_ptr());
     const auto l1_topk_weights_buffer = layout::Buffer(
@@ -92,10 +94,10 @@ get_symm_buffer_layout_for_sm90_fp8_fp4_mega_moe(
         l1_sf_buffer.get_end_ptr());
 
     // L2 input buffer
-    const auto l2_token_buffer = layout::Buffer(
+    auto l2_token_buffer = layout::Buffer(
         fp8_intermediate_token_layout, 1, num_data_pool_tokens,
         l1_topk_weights_buffer.get_end_ptr());
-    const auto l2_sf_buffer = layout::Buffer(
+    auto l2_sf_buffer = layout::Buffer(
         fp8_intermediate_sf_layout, 1, num_max_padded_sf_pool_tokens,
         l2_token_buffer.get_end_ptr());
 
@@ -103,6 +105,24 @@ get_symm_buffer_layout_for_sm90_fp8_fp4_mega_moe(
     const auto combine_token_buffer = layout::Buffer(
         bf16_token_layout, num_topk, num_max_tokens_per_rank,
         l2_sf_buffer.get_end_ptr());
+
+    int64_t total_bytes = reinterpret_cast<int64_t>(combine_token_buffer.get_end_ptr()) +
+                          static_cast<int64_t>(layout::kSM90FP8FP4SplitKBytes);
+    if (num_borrowed_slots) {
+        DG_HOST_ASSERT((num_ranks == 2 || num_ranks == 4 || num_ranks == 8) && native_ring_tokens >= 0);
+        const layout::SM90FP8FP4SharedMigrationLayout shared(
+            num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
+            native_ring_tokens, num_ring_tokens, l2_act_sf_gran_k, num_borrowed_slots);
+        total_bytes = static_cast<int64_t>(shared.total_bytes);
+        input_token_buffer.base = reinterpret_cast<void*>(shared.input_token);
+        input_sf_buffer.base = reinterpret_cast<void*>(shared.input_sf);
+        input_topk_idx_buffer.base = reinterpret_cast<void*>(shared.input_topk_idx);
+        input_topk_weights_buffer.base = reinterpret_cast<void*>(shared.input_topk_weights);
+        l1_token_buffer.base = reinterpret_cast<void*>(shared.l1_token);
+        l1_sf_buffer.base = reinterpret_cast<void*>(shared.l1_sf);
+        l2_token_buffer.base = reinterpret_cast<void*>(shared.l2_token);
+        l2_sf_buffer.base = reinterpret_cast<void*>(shared.l2_sf);
+    }
 
     // `x_sf` is K-major; pool scale factors are M-major.
     auto slice_input_buffers = [=](const torch::Tensor& buffer) {
@@ -142,9 +162,7 @@ get_symm_buffer_layout_for_sm90_fp8_fp4_mega_moe(
             torch::TensorOptions().dtype(torch::kFloat32).device(buffer.device()));
         return std::make_tuple(x, x_sf, topk_idx, topk_weights, l1_acts, l1_acts_sf, l2_acts, l2_acts_sf);
     };
-    // + the split-K region (ready flags + fp32 partials, layout::kSM90FP8FP4SplitKBytes; zero at allocation, reset by every launch)
-    return {reinterpret_cast<int64_t>(combine_token_buffer.get_end_ptr()) + static_cast<int64_t>(layout::kSM90FP8FP4SplitKBytes),
-            slice_input_buffers};
+    return {total_bytes, slice_input_buffers};
 }
 
 // Returns (num_bytes, slicer, num_ring_tokens, l2_lag_encoded). The ring capacity and the encoded L2-lag schedule are
@@ -156,11 +174,12 @@ get_symm_buffer_size_for_sm90_fp8_fp4_mega_moe(
     const int& num_max_tokens_per_rank, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
     const bool& use_fp8_dispatch, const std::string& activation,
-    const int& num_experts_per_wave, const int& l2_act_sf_gran_k) {
+    const int& num_experts_per_wave, const int& l2_act_sf_gran_k,
+    int num_borrowed_slots = 0, int native_ring_tokens = 0) {
     DG_HOST_ASSERT(num_ranks > 0);
     DG_HOST_ASSERT(num_experts % num_ranks == 0);
     const auto [num_ring_tokens, l2_lag_encoded] = get_num_ring_tokens_for_sm90_fp8_fp4_mega_moe(
-        num_ranks, num_experts, num_experts / num_ranks,
+        num_ranks, num_experts, num_experts / num_ranks + num_borrowed_slots,
         num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden,
         num_experts_per_wave, l2_act_sf_gran_k);
@@ -169,7 +188,7 @@ get_symm_buffer_size_for_sm90_fp8_fp4_mega_moe(
         num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden,
         use_fp8_dispatch, activation,
-        num_ring_tokens, l2_act_sf_gran_k);
+        num_ring_tokens, l2_act_sf_gran_k, num_borrowed_slots, native_ring_tokens);
     return {num_bytes, slice_input_buffers, num_ring_tokens, l2_lag_encoded};
 }
 
@@ -193,7 +212,8 @@ static void sm90_fp8_fp4_mega_moe(
     const int& num_ring_tokens,
     const int& num_tokens_bound,
     const int& l2_lag_encoded,
-    const int& l2_act_sf_gran_k
+    const int& l2_act_sf_gran_k,
+    const SM90MigrationLaunch* migration = nullptr
 ) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
@@ -270,7 +290,8 @@ static void sm90_fp8_fp4_mega_moe(
         num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden,
         true, activation,
-        num_ring_tokens, l2_act_sf_gran_k);
+        num_ring_tokens, l2_act_sf_gran_k, migration ? migration->slots : 0,
+        migration ? migration->native_ring_tokens : 0);
     DG_HOST_ASSERT(sym_buffer.nbytes() >= static_cast<size_t>(num_required_bytes));
 
     // Already registered tensors
@@ -289,7 +310,7 @@ static void sm90_fp8_fp4_mega_moe(
                             hidden, intermediate_hidden,
                             num_ring_tokens, l2_act_sf_gran_k,
                             activation_clamp, fast_math,
-                            num_tokens_bound, l2_lag_encoded);
+                            num_tokens_bound, l2_lag_encoded, std::nullopt, false, false, migration);
 
     if (deep_jit::get_env<int>("DG_COMM_KERNEL_DEBUG"))
         sym_buffer.zero_();
@@ -317,7 +338,8 @@ static void sm90_fp8_mxfp4_mega_moe(
     const int& l2_lag_encoded,
     const int& l2_act_sf_gran_k,
     // the caller's hint that this call is a decode step of one global token (selects the split-K instance; any routing stays correct)
-    const bool& split_k_hint
+    const bool& split_k_hint,
+    const SM90MigrationLaunch* migration = nullptr
 ) {
     const auto [l1_weights, l1_sfb, l1_secondary] = l1_weights_tuple;
     const auto [l2_weights, l2_sfb, l2_secondary] = l2_weights_tuple;
@@ -341,6 +363,7 @@ static void sm90_fp8_mxfp4_mega_moe(
     // [E, N/256, K/128, 16384], or preexpanded FP8 [E, N/256, K/128, 32768].
     const bool tiled = l1_weights.dim() == 4;
     const bool preexpanded = l1_weights.scalar_type() == torch::kFloat8_e4m3fn;
+    DG_HOST_ASSERT(!migration || (!preexpanded && !split_k_hint));
     DG_HOST_ASSERT(not preexpanded or tiled);
     for (const auto* w: {&l1_weights, &l2_weights}) {
         DG_HOST_ASSERT(w->is_cuda() and w->device() == y.device());
@@ -400,7 +423,8 @@ static void sm90_fp8_mxfp4_mega_moe(
         num_max_tokens_per_rank, num_topk,
         hidden, intermediate_hidden,
         true, activation,
-        num_ring_tokens, l2_act_sf_gran_k);
+        num_ring_tokens, l2_act_sf_gran_k, migration ? migration->slots : 0,
+        migration ? migration->native_ring_tokens : 0);
     DG_HOST_ASSERT(sym_buffer.nbytes() >= static_cast<size_t>(num_required_bytes));
     const auto [x, x_sf, topk_idx, topk_weights, l1_acts, l1_acts_sf, l2_acts, l2_acts_sf] = slice(sym_buffer);
 
@@ -420,7 +444,7 @@ static void sm90_fp8_mxfp4_mega_moe(
                             num_ring_tokens, l2_act_sf_gran_k,
                             activation_clamp, fast_math,
                             num_tokens_bound, l2_lag_encoded,
-                            std::make_tuple(l1_sfb, l1_secondary, l2_sfb, l2_secondary), split_k_hint, preexpanded);
+                            std::make_tuple(l1_sfb, l1_secondary, l2_sfb, l2_secondary), split_k_hint, preexpanded, migration);
 
     if (deep_jit::get_env<int>("DG_COMM_KERNEL_DEBUG"))
         sym_buffer.zero_();

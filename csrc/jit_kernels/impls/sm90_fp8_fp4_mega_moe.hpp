@@ -7,6 +7,7 @@
 #include "../../utils/exception.hpp"
 #include "runtime_utils.hpp"
 
+#include <deep_gemm/comm/dynamic_migration.cuh>
 #include <deep_gemm/layout/mega_moe_inference.cuh>
 #include <deep_gemm/layout/sm90_fp8_fp4_mega_moe.cuh>
 #include <deep_gemm/layout/sym_buffer.cuh>
@@ -30,6 +31,11 @@ namespace deep_gemm {
 //   * No tensor memory: WGMMA accumulators are register-resident.
 //   * Cluster size is at most 2 (TMA multicast on B); no 2-CTA UMMA.
 // ============================================================================
+
+struct SM90MigrationLaunch {
+    comm::DynamicMigrationParams<> params{};
+    int slots, block_m, native_ring_tokens;
+};
 
 class SM90FP8FP4MegaMoERuntime final {
 public:
@@ -83,6 +89,8 @@ public:
 
         // Launch configuration
         deep_jit::cuda::LaunchOptions options;
+        const SM90MigrationLaunch* migration;
+        const CUtensorMap* borrowed_maps;
     };
 
     static void compile_and_launch(const std::string& tag, const Args& args) {
@@ -134,7 +142,7 @@ static void __instantiate_kernel() {{
         {},
         {},
         {},
-        {}
+        {}{}
     >);
 }};
 )",
@@ -179,13 +187,16 @@ static void __instantiate_kernel() {{
     args.config.mxfp4_swap_ab ? "true" : "false",
     args.config.split_k_max_tokens,
     args.config.split_k_half1_sixteenths,
-    args.config.mxfp4_preexpanded ? "true" : "false");
+    args.config.mxfp4_preexpanded ? "true" : "false",
+    args.migration ? std::format(", {}, {}", args.migration->slots, args.migration->native_ring_tokens) : "");
+        if (args.migration)
+            code = "#define DG_SM90_DYNAMIC_MIGRATION 1\n" + code;
         // Metadata collection by CTA0 is validated for this bounded EP8 Flash shape.
         // num_tokens_bound must cover the local row count on every peer.
         const int dispatch_cta_rows = (args.config.num_dispatch_threads / 32) * (32 / args.num_topk);
         const bool head_shape = args.num_tokens == 1 or args.num_tokens == 2 or
             args.num_tokens == 4 or args.num_tokens == 8;
-        const bool head_only = args.num_max_tokens_per_rank == 4096 and
+        const bool head_only = !args.migration && args.num_max_tokens_per_rank == 4096 and
             args.options.grid_dim->x == 78 and args.num_tokens_bound > 0 and
             args.num_tokens_bound == args.num_tokens and head_shape and
             args.num_tokens <= dispatch_cta_rows and
@@ -199,7 +210,8 @@ static void __instantiate_kernel() {{
         const auto kernel = jit->compile(tag, code);
 
         // Match the device entry point argument order.
-        jit->launch(
+        const auto launch = [&](const auto&... extra) {
+            jit->launch(
             kernel, args.options,
             args.y,
             args.cumulative_local_expert_recv_stats,
@@ -219,8 +231,14 @@ static void __instantiate_kernel() {{
             args.l2_mxfp4_sfb,
             args.l2_mxfp4_secondary,
             args.l1_mxfp4_tiled_w,
-            args.l2_mxfp4_tiled_w
-        );
+            args.l2_mxfp4_tiled_w, extra...);
+        };
+        if (args.migration) {
+            const auto* maps = args.borrowed_maps;
+            launch(args.migration->params, maps[0], maps[1], maps[2], maps[3]);
+        } else {
+            launch();
+        }
     }
 };
 
@@ -246,15 +264,18 @@ static void sm90_fp8_fp4_mega_moe(
     const std::optional<std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>>& mxfp4_scales = std::nullopt,
     // MXFP4: the caller's split-K hint (one global token; heuristics get_mega_moe_config_sm90_fp8_fp4)
     const bool& split_k_hint = false,
-    const bool& mxfp4_preexpanded = false
+    const bool& mxfp4_preexpanded = false,
+    const SM90MigrationLaunch* migration = nullptr
 ) {
     const bool mxfp4_weights = mxfp4_scales.has_value();
     // Tiled MXFP4 weights select decode modes 3..7; row-major weights keep modes 0..2.
     const bool mxfp4_tiled = mxfp4_weights and l1_weights.dim() == 4;
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
+    const int q = migration ? migration->slots : 0;
+    const int local_slots = num_experts_per_rank + q;
     const auto num_max_pool_tokens_h = get_num_max_pool_tokens_sm90_fp8_fp4(
-        num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
+        num_ranks, num_max_tokens_per_rank, num_topk, local_slots);
     // SF pools are sized by the data pool (ring capacity when ringing), so the
     // padded token count must be derived from the same base as the allocation
     // side in `get_symm_buffer_size_for_sm90_fp8_fp4_mega_moe`.
@@ -265,10 +286,11 @@ static void sm90_fp8_fp4_mega_moe(
 
     // Heuristics
     const auto config = get_mega_moe_config_sm90_fp8_fp4(
-        num_ranks, num_experts, num_experts_per_rank,
+        num_ranks, num_experts, local_slots,
         num_max_tokens_per_rank, num_tokens, num_topk,
         hidden, intermediate_hidden, num_padded_sf_pool_tokens, l2_act_sf_gran_k,
-        num_ring_tokens, num_tokens_bound, l2_lag_encoded, mxfp4_weights, mxfp4_tiled, split_k_hint, mxfp4_preexpanded);
+        num_ring_tokens, num_tokens_bound, l2_lag_encoded, mxfp4_weights, mxfp4_tiled, split_k_hint, mxfp4_preexpanded, q);
+    DG_HOST_ASSERT(!q || config.block_m == migration->block_m);
     // Register-A instances declare the compile-time stage loop for both GEMMs.
     // Reject an empty round before JIT kernel instantiation hits its static assertion.
     if (mxfp4_weights and config.mxfp4_swap_ab and config.mxfp4_decode_mode >= 4 and
@@ -342,6 +364,25 @@ static void sm90_fp8_fp4_mega_moe(
         return make_tma_2d_desc(w, shape_k, shape_n, config.block_k, weight_tma_block_n,
                                 static_cast<int>(w.stride(-2)), config.swizzle_weights_mode);
     };
+    CUtensorMap borrowed_maps[4];
+    if (migration) {
+        const auto& p = migration->params;
+        for (int layer = 0; layer < 2; ++layer) {
+            const int shape_k = layer ? intermediate_hidden : hidden;
+            const int shape_n = layer ? hidden : 2 * intermediate_hidden;
+            for (int bank = 0; bank < 2; ++bank) {
+                auto* base = static_cast<uint8_t*>(p.peer_banks[rank_idx]) + bank * p.bank_stride_bytes;
+                auto& map = borrowed_maps[2 * layer + bank];
+                if (mxfp4_tiled) {
+                    map = {};
+                } else {
+                    auto w = torch::from_blob(base + p.plane_offsets[2 * layer],
+                        {q * shape_n, shape_k / (mxfp4_weights ? 2 : 1)}, l1_weights.options());
+                    map = make_weight_desc(w, shape_k, q * shape_n);
+                }
+            }
+        }
+    }
     const auto tensor_map_l1_weights = make_weight_desc(l1_weights, hidden, num_experts_per_rank * intermediate_hidden * 2);
     // L1 output (post-SwiGLU FP8): N is halved. The correctness path stages
     // this tile in plain row-major SMEM before the TMA store. Later L2 TMA
@@ -433,7 +474,7 @@ static void sm90_fp8_fp4_mega_moe(
     // kSm90FP8FP4PdlMaxTokens tokens per rank take the attribute on their own.
     const int rule_tokens_per_rank = sm90_fp8_fp4_rule_tokens_per_rank(num_tokens, num_tokens_bound);
     // Honour the global PDL setting from DeepJIT.
-    const bool pdl = jit->default_launch_options.enable_pdl.value_or(false) or rule_tokens_per_rank <= kSm90FP8FP4PdlMaxTokens;
+    const bool pdl = !q && (jit->default_launch_options.enable_pdl.value_or(false) or rule_tokens_per_rank <= kSm90FP8FP4PdlMaxTokens);
 
     const bool pull_eager_publish = config.pull_publish_batch == 1 and rule_tokens_per_rank <= kSm90FP8FP4PullEagerMaxTokens;
 
@@ -483,7 +524,9 @@ static void sm90_fp8_fp4_mega_moe(
             .block_dim = dim3(config.num_dispatch_threads + config.num_non_epilogue_threads + config.num_epilogue_threads, 1, 1),
             .cluster_dim = dim3(config.cluster_size, 1, 1),
             .enable_pdl = pdl,
-        }
+        },
+        .migration = migration,
+        .borrowed_maps = migration ? borrowed_maps : nullptr,
     };
     SM90FP8FP4MegaMoERuntime::compile_and_launch("sm90_fp8_fp4_mega_moe", args);
 }

@@ -16,6 +16,8 @@ namespace deep_gemm::sched {
 template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t L1_SHAPE_N, uint32_t L1_SHAPE_K,
           uint32_t L2_SHAPE_N, uint32_t L2_SHAPE_K,
+          // Local slots are ordered: native prefix, then the optional borrowed suffix.
+          // Both wave and lag walkers traverse this same range.
           uint32_t kNumExpertsPerRank,
           uint32_t kNumExpertsPerWave,
           uint32_t kNumSMs, uint32_t kNumRanks,

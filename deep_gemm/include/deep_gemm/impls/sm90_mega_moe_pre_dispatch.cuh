@@ -7,9 +7,18 @@
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/common/utils.cuh>
 
+#ifdef DG_SM90_MIGRATION_HIST
+#include <deep_gemm/comm/dynamic_migration.cuh>
+#endif
+
 namespace deep_gemm {
 
-template <uint32_t kGroupSize, bool kUsePDL, bool kCopyTopk>
+// Keep the native specialization's mangled name and launch ABI intact.
+template <uint32_t kGroupSize, bool kUsePDL, bool kCopyTopk
+#ifdef DG_SM90_MIGRATION_HIST
+          , bool kWriteHist = false
+#endif
+          >
 __launch_bounds__(1024, 2)
 __global__ void sm90_mega_moe_pre_dispatch_kernel(
     const __nv_bfloat16* __restrict__ x,
@@ -24,7 +33,14 @@ __global__ void sm90_mega_moe_pre_dispatch_kernel(
     const uint32_t hidden,
     const uint32_t num_groups,
     const uint32_t top_k,
-    const float routed_scaling_factor) {
+    const float routed_scaling_factor
+#ifdef DG_SM90_MIGRATION_HIST
+    , const __grid_constant__ comm::MigrationHistogram histogram
+#endif
+    ) {
+#ifdef DG_SM90_MIGRATION_HIST
+    static_assert(!kWriteHist || !kUsePDL, "Planner requires complete pre-dispatch histograms");
+#endif
     static_assert(kGroupSize == 128, "SM90 mega-moe pre-dispatch requires per-128 SF");
     constexpr uint32_t kVecElems = 8;  // 16-byte BF16 load per thread
     static_assert(kGroupSize % kVecElems == 0, "kGroupSize must be a multiple of 8");
@@ -84,9 +100,33 @@ __global__ void sm90_mega_moe_pre_dispatch_kernel(
         if constexpr (kCopyTopk) {
             if (tid < top_k) {
                 const uint32_t off = token_id * top_k + tid;
-                buf_topk_idx[off] = static_cast<int64_t>(topk_idx[off]);
+                const int expert = topk_idx[off];
+                buf_topk_idx[off] = static_cast<int64_t>(expert);
                 buf_topk_weights[off] = topk_weights[off] * routed_scaling_factor;
+#ifdef DG_SM90_MIGRATION_HIST
+                if constexpr (kWriteHist) {
+                    if (expert >= 0 && expert < histogram.experts) {
+                        const unsigned peers = __match_any_sync(__activemask(), expert);
+                        if ((tid & 31) == __ffs(peers) - 1)
+                            atomicAdd(histogram.local + expert, __popc(peers));
+                    }
+                }
+#endif
             }
+        }
+#ifdef DG_SM90_MIGRATION_HIST
+        else if constexpr (kWriteHist) {
+            if (tid < top_k) {
+                const uint32_t off = token_id * top_k + tid;
+                const int expert = static_cast<int>(buf_topk_idx[off]);
+                if (expert >= 0 && expert < histogram.experts) {
+                    const unsigned peers = __match_any_sync(__activemask(), expert);
+                    if ((tid & 31) == __ffs(peers) - 1)
+                        atomicAdd(histogram.local + expert, __popc(peers));
+                }
+            }
+        }
+#endif
         }
     } else {
         const uint32_t copy_bid = bid - num_tokens;

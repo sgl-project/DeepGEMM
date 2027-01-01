@@ -346,6 +346,7 @@ from .mega import (
     SymmBuffer,
     MegaMoECombineEpilogue,
     SM90FP8FP4SymmBuffer,
+    SM90DynamicMigrationState,
     transform_weights_for_mega_moe,
     transform_scales_for_mega_moe,
     transform_weights_for_fp8_mxfp4_mega_moe_sm90,
@@ -411,7 +412,8 @@ def get_symm_buffer_for_sm90_mega_moe(group,
                                       activation: str = 'swiglu',
                                       use_fp8_fp4: bool = False,
                                       num_experts_per_wave: Optional[int] = None,
-                                      l2_act_sf_gran_k: Optional[int] = None) -> Union[SM90SymmBuffer, SM90FP8FP4SymmBuffer]:
+                                      l2_act_sf_gran_k: Optional[int] = None,
+                                      num_borrowed_slots: int = 0) -> Union[SM90SymmBuffer, SM90FP8FP4SymmBuffer]:
     from .utils.math import align
     if use_fp8_fp4:
         num_max_tokens_per_rank = align(
@@ -419,7 +421,9 @@ def get_symm_buffer_for_sm90_mega_moe(group,
         return SM90FP8FP4SymmBuffer(
             group, num_experts, num_max_tokens_per_rank, num_topk,
             hidden, intermediate_hidden, use_fp8_dispatch, activation,
-            num_experts_per_wave, l2_act_sf_gran_k)
+            num_experts_per_wave, l2_act_sf_gran_k, num_borrowed_slots)
+    if num_borrowed_slots:
+        raise ValueError("Migration requires use_fp8_fp4=True")
     if num_experts_per_wave is not None or l2_act_sf_gran_k is not None:
         raise ValueError('Wave and L2 SF options require use_fp8_fp4=True')
     num_max_tokens_per_rank = align(
@@ -486,10 +490,16 @@ def fp8_mega_moe(y: torch.Tensor,
                  activation: str = 'swiglu',
                  activation_clamp: Optional[float] = None,
                  fast_math: bool = True,
-                 num_tokens_bound: Optional[int] = None):
+                 num_tokens_bound: Optional[int] = None, *, migration=None):
     """`num_tokens_bound`: upper bound on this call's per-rank token count on every rank (e.g. the maximum over a DP step);
     lets the launch pick its schedule by the call instead of by the buffer capacity. None = the buffer capacity, and a
     bound above it is rejected."""
+    if migration is not None:
+        if not isinstance(sym_buffer, SM90FP8FP4SymmBuffer):
+            raise TypeError("FP8 migration requires use_fp8_fp4=True")
+        if migration.active(num_tokens_bound, y.size(0)):
+            return migration.launch(y, l1_weights, l2_weights, sym_buffer, cumulative_local_expert_recv_stats,
+                                    recipe, activation, activation_clamp, fast_math, num_tokens_bound)
     if isinstance(sym_buffer, SM90FP8FP4SymmBuffer):
         _C.sm90_fp8_fp4_mega_moe(
             y, *l1_weights, *l2_weights, cumulative_local_expert_recv_stats,
@@ -526,7 +536,11 @@ def mega_moe_pre_dispatch_sm90(x: torch.Tensor,
                                buf_topk_weights: torch.Tensor,
                                num_tokens: int,
                                group_size: int = 128,
-                               routed_scaling_factor: float = 1.0) -> None:
+                               routed_scaling_factor: float = 1.0, *,
+                               migration=None, num_tokens_bound: Optional[int] = None) -> None:
+    """Pass the same migration state and common token bound to the subsequent fused call."""
+    if migration is not None and migration.active(num_tokens_bound, num_tokens):
+        return migration.pre_dispatch(x, topk_idx, topk_weights, num_tokens, group_size, routed_scaling_factor)
     _C.mega_moe_pre_dispatch_sm90(
         x, topk_idx, topk_weights,
         buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights,

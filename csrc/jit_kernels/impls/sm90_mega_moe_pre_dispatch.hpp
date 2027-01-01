@@ -4,6 +4,7 @@
 
 #include "../../utils/exception.hpp"
 #include <format>
+#include <deep_gemm/comm/dynamic_migration.cuh>
 
 namespace deep_gemm {
 
@@ -33,23 +34,32 @@ public:
         float       routed_scaling_factor;
 
         deep_jit::cuda::LaunchOptions launch_args;
+        const comm::MigrationHistogram* histogram = nullptr;
     };
 
     static std::string generate(const Args& args) {
-        return std::format(R"(
+        const auto code = std::format(R"(
 #include <deep_gemm/impls/sm90_mega_moe_pre_dispatch.cuh>
 
 using namespace deep_gemm;
 
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&sm90_mega_moe_pre_dispatch_kernel<
-        {}, {}, {}
+        {}, {}, {}{}
     >);
 }}
-)", args.group_size, args.use_pdl, args.copy_topk);
+)", args.group_size, args.use_pdl, args.copy_topk, args.histogram ? ", true" : "");
+        return args.histogram ? "#define DG_SM90_MIGRATION_HIST 1\n" + code : code;
     }
 
     static void launch(const std::shared_ptr<deep_jit::cuda::Kernel>& kernel, const Args& args) {
+        if (args.histogram) {
+            jit->launch(kernel, args.launch_args, args.x, args.topk_idx, args.topk_weights,
+                        args.buf_x, args.buf_x_sf, args.buf_topk_idx, args.buf_topk_weights,
+                        args.num_tokens, args.padded_max, args.hidden, args.num_groups,
+                        args.top_k, args.routed_scaling_factor, *args.histogram);
+            return;
+        }
         jit->launch(kernel, args.launch_args,
             args.x, args.topk_idx, args.topk_weights,
             args.buf_x, args.buf_x_sf, args.buf_topk_idx, args.buf_topk_weights,
@@ -68,7 +78,8 @@ static void sm90_mega_moe_pre_dispatch(
     const torch::Tensor& buf_topk_weights,
     const int& num_tokens,
     const int& group_size,
-    const float& routed_scaling_factor) {
+    const float& routed_scaling_factor,
+    const comm::MigrationHistogram* histogram = nullptr) {
     DG_HOST_ASSERT(group_size == 128);
     DG_HOST_ASSERT(x.scalar_type() == torch::kBFloat16);
     DG_HOST_ASSERT(x.is_contiguous());
@@ -119,10 +130,10 @@ static void sm90_mega_moe_pre_dispatch(
     const auto pad_slots = (padded_max - num_tokens) * top_k;
     const auto num_pad_blocks = pad_slots == 0 ? 0
         : (pad_slots + num_threads - 1) / num_threads;
-    const auto num_total_blocks = num_tokens + num_pad_blocks;
+    const int num_total_blocks = std::max(histogram ? 1 : 0, num_tokens + num_pad_blocks);
     if (num_total_blocks == 0) return;
 
-    const bool use_pdl = *jit->default_launch_options.enable_pdl;
+    const bool use_pdl = !histogram && *jit->default_launch_options.enable_pdl;
     SM90MegaMoEPreDispatchRuntime::Args args = {
         .group_size = group_size,
         .use_pdl = use_pdl,
@@ -141,11 +152,12 @@ static void sm90_mega_moe_pre_dispatch(
         .top_k = static_cast<uint32_t>(top_k),
         .routed_scaling_factor = routed_scaling_factor,
         .launch_args = make_launch_options(num_total_blocks, num_threads, /*smem_size=*/0,
-                                  /*cluster_dim=*/1, /*enable_pdl=*/use_pdl)
+                                  /*cluster_dim=*/1, /*enable_pdl=*/use_pdl),
+        .histogram = histogram
     };
 
     const auto code = SM90MegaMoEPreDispatchRuntime::generate(args);
-    const auto kernel = jit->compile("sm90_mega_moe_pre_dispatch", code);
+    const auto kernel = jit->compile(histogram ? "sm90_mega_moe_pre_dispatch_hist" : "sm90_mega_moe_pre_dispatch", code);
     SM90MegaMoEPreDispatchRuntime::launch(kernel, args);
 }
 
